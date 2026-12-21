@@ -10,9 +10,9 @@ plugins {
 // The selected Termux libraries are explicitly exempted as Apache-2.0 in
 // termux-app-master/LICENSE.md. They need the host SDK values when built here.
 allprojects {
-    extensions.extraProperties["compileSdkVersion"] = 37
+    extensions.extraProperties["compileSdkVersion"] = 36
     extensions.extraProperties["minSdkVersion"] = 26
-    extensions.extraProperties["targetSdkVersion"] = 37
+    extensions.extraProperties["targetSdkVersion"] = 36
     extensions.extraProperties["ndkVersion"] = "28.2.13676358"
 }
 

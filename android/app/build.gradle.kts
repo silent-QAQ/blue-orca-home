@@ -17,7 +17,7 @@ val localNdk = cargoTarget.resolve("android-ndk-r28c")
 
 android {
     namespace = "com.blueorca.home"
-    compileSdk = 37
+    compileSdk = 36
     ndkVersion = ndkRevision
     if (System.getenv("ANDROID_NDK_HOME") != null || localNdk.isDirectory) {
         ndkPath = System.getenv("ANDROID_NDK_HOME") ?: localNdk.absolutePath
@@ -25,7 +25,7 @@ android {
     defaultConfig {
         applicationId = "com.blueorca.home"
         minSdk = api
-        targetSdk = 37
+        targetSdk = 36
         versionCode = providers.gradleProperty("orcaVersionCode").orElse("11").get().toInt().also {
             require(it in 3..2_100_000_000) { "orcaVersionCode 必须高于已有的 v2 安装包" }
         }
