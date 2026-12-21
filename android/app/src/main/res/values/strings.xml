@@ -1,0 +1,22 @@
+<resources>
+    <string name="app_name">大肥鱼之家</string>
+    <string name="live_wallpaper_name">大肥鱼 Live2D</string>
+    <string name="live_wallpaper_description">大肥鱼之家 Live2D 动态壁纸</string>
+    <string name="welcome">欢迎回家</string>
+    <string name="status_loading">正在读取本机核心…</string>
+    <string name="status_ready">本机核心已就绪</string>
+    <string name="status_failed">暂时无法读取核心</string>
+    <string name="version_label">Rust 核心版本</string>
+    <string name="storage_ready">本地存储已就绪 · v%1$d</string>
+    <string name="storage_date">建库时间 %1$s</string>
+    <string name="storage_error">暂时无法打开本地数据。请检查可用空间后重试。</string>
+    <string name="storage_upgrade">本地数据来自更高版本，请升级应用后重试。</string>
+    <string name="hint">请重试。若仍然失败，请确认安装包支持这台设备的架构。</string>
+    <string name="retry">重新读取</string>
+    <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">#EDF8FC</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:fontFamily">sans</item>
+    </style>
+</resources>

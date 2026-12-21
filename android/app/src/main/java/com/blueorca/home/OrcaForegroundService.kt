@@ -1,0 +1,92 @@
+package com.blueorca.home
+
+import android.Manifest
+import android.app.*
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+
+private const val channelId = "active_tasks"
+private const val notificationId = 702
+private const val stopAction = "com.blueorca.home.STOP_TASKS"
+
+internal fun Context.canNotify(): Boolean {
+    if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return false
+    val manager = getSystemService(NotificationManager::class.java) ?: return false
+    return manager.areNotificationsEnabled() && manager.getNotificationChannel(channelId)?.importance != NotificationManager.IMPORTANCE_NONE
+}
+
+class OrcaForegroundService : Service() {
+    private val home get() = (application as OrcaApplication).home
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val tasks = home.serviceTasks()
+        if (tasks == 0) {
+            stopSelf(startId)
+        } else {
+            home.service = this
+            try {
+                show(tasks)
+                if (intent?.action == stopAction) home.stopAll()
+            } catch (_: RuntimeException) {
+                home.serviceUnavailable()
+                stopSelf(startId)
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    internal fun show(tasks: Int) {
+        check(canNotify())
+        val manager = requireNotNull(getSystemService(NotificationManager::class.java))
+        manager.createNotificationChannel(NotificationChannel(channelId, "后台任务", NotificationManager.IMPORTANCE_LOW))
+        val open = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val stop = PendingIntent.getService(this, 1, Intent(this, OrcaForegroundService::class.java).setAction(stopAction), PendingIntent.FLAG_IMMUTABLE)
+        val chat = tasks and BackgroundTask.Chat.bit != 0
+        val channel = tasks and BackgroundTask.Channel.bit != 0
+        val notification = Notification.Builder(this, channelId)
+            .setSmallIcon(R.drawable.orca)
+            .setContentTitle(getString(R.string.app_name))
+            .setContentText(when {
+                chat && channel -> "正在生成回复，OneBot 渠道运行中"
+                chat -> "正在生成回复，工具审批请返回应用"
+                channel -> "OneBot 渠道运行中"
+                else -> "后台保活已开启，系统仍可能停止应用"
+            })
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setContentIntent(open).setOnlyAlertOnce(true).setOngoing(true)
+            .addAction(Notification.Action.Builder(null, "停止全部任务", stop).build())
+            .build()
+        if (Build.VERSION.SDK_INT >= 29) {
+            var type = if (chat) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
+            if ((channel || tasks and BackgroundTask.KeepAlive.bit != 0) && Build.VERSION.SDK_INT >= 34) {
+                type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
+            }
+            if (type != 0) startForeground(notificationId, notification, type)
+            else startForeground(notificationId, notification)
+        } else startForeground(notificationId, notification)
+    }
+
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!home.enabled(BackgroundTask.KeepAlive)) home.exit()
+        super.onTaskRemoved(rootIntent)
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        home.notice = "系统后台运行时限已到，已请求停止任务。"
+        home.stopAll()
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (home.service === this) {
+            home.service = null
+            if (home.serviceTasks() != 0) home.serviceUnavailable()
+        }
+        super.onDestroy()
+    }
+}

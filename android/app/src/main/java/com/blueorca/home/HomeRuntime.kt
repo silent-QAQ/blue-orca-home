@@ -1,0 +1,357 @@
+package com.blueorca.home
+
+import android.app.Application
+import android.content.Context
+import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
+import androidx.compose.runtime.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import org.json.JSONObject
+
+class OrcaApplication : Application() {
+    internal val home by lazy { HomeRuntime(this) }
+}
+
+internal enum class BackgroundTask(val bit: Int, val label: String) {
+    Chat(1, "后台继续生成"), Channel(2, "后台保持 OneBot 在线"),
+    KeepAlive(4, "空闲时保持后台服务")
+}
+
+// One owner per process. Only the active conversation and an integer policy survive activity recreation.
+// Never persist pending text, tool decisions, credentials or a request that could be replayed.
+internal class HomeRuntime(private val app: Application) {
+    val path = app.filesDir.resolve("blue-orca-home").absolutePath
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val prefs = app.getSharedPreferences("mobile_runtime", Context.MODE_PRIVATE)
+    private val livePrefs = app.getSharedPreferences("live2d", Context.MODE_PRIVATE)
+    private var started = false
+    private var exiting = false
+    var status by mutableStateOf<CoreStatus>(CoreStatus.Loading)
+        private set
+    var visible by mutableStateOf(false)
+        private set
+    var notice by mutableStateOf<String?>(null)
+    var lastSession = prefs.getString("session", null).orEmpty()
+        private set
+    private var current: ChatSession? = null
+    var thread by mutableStateOf<ChatThread?>(null)
+        private set
+    private var threadJob: Job? = null
+    private var policy by mutableIntStateOf(prefs.getInt("background", 0))
+    private var lastLive = 0
+    private var serviceFailed = false
+    var notificationAllowed by mutableStateOf(false)
+        private set
+    private var requested by mutableIntStateOf(0)
+    internal var service: OrcaForegroundService? = null
+    private val serviceIntent get() = Intent(app, OrcaForegroundService::class.java)
+    private val channelLock = Mutex()
+    private var monitor: Job? = null
+    private var foregroundStatusJob: Job? = null
+    var channelSnapshot by mutableStateOf(JSONObject())
+        private set
+    val channelRunning get() = channelSnapshot.optBoolean("running")
+    private var channelStarting = false
+    private var channelStopping = false
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var checkingGithubUpdate = false
+
+    fun start() {
+        exiting = false
+        if (started) return
+        started = true
+        scope.launch {
+            status = CoreStatus.Loading
+            val result = withContext(Dispatchers.IO) { initializeHome(path) }
+            if (result !is CoreStatus.Ready) started = false
+            else if (prefs.getBoolean("unfinished", false)) {
+                notice = "上次运行中断，已从本机读取历史。未完成的对话和工具不会自动重试，渠道需手动启动。"
+            }
+            status = result
+            if (result is CoreStatus.Ready && visible) {
+                syncService()
+                checkGithubUpdate()
+                refreshChannelStatus()
+            }
+        }
+    }
+
+    // Recovery is complete only after the chat snapshot has been read and the
+    // persisted session has either been rebound or replaced with a valid one.
+    // Keeping the marker until then makes a failed storage read explainable on
+    // the next launch instead of silently losing the recovery notice.
+    internal fun completeRecovery() {
+        if (lastLive != 0 || !prefs.getBoolean("unfinished", false)) return
+        prefs.edit().remove("unfinished").apply()
+    }
+
+    fun select(session: ChatSession?, refresh: Boolean) {
+        val previous = current
+        if (previous != null && session != null && previous.id == session.id && previous.persona == session.persona && previous.isolated == session.isolated) {
+            if (refresh) thread?.load()
+            return
+        }
+        if (thread?.turn != null) return
+        forgetConversation()
+        current = session
+        if (session == null) {
+            lastSession = ""
+            prefs.edit().remove("session").apply()
+            return
+        }
+        lastSession = session.id
+        prefs.edit().putString("session", session.id).apply()
+        val job = SupervisorJob(scope.coroutineContext.job)
+        threadJob = job
+        thread = ChatThread(path, session.id, CoroutineScope(scope.coroutineContext + job), { active ->
+            watchNetwork(active)
+            syncService()
+            if (!active && exiting) forgetConversation()
+        }, avatarActions = { if (visible && livePrefs.getBoolean("enabled", true)) availableFishActions(app.assets) else emptyList() },
+            onAvatarAction = { action ->
+                livePrefs.edit().putString("active_action", action)
+                    .putLong("action_nonce", livePrefs.getLong("action_nonce", 0L) + 1).apply()
+            }
+        ).also { it.load() }
+    }
+
+    private fun forgetConversation() {
+        threadJob?.cancel()
+        threadJob = null
+        thread = null
+        current = null
+    }
+
+    fun foreground() {
+        visible = true
+        serviceFailed = false
+        notificationAllowed = app.canNotify()
+        if (status is CoreStatus.Ready) {
+            syncService()
+            checkGithubUpdate()
+            // Re-read the channel after returning from background or process recreation.
+            // The socket may have closed while the last in-memory snapshot still said running.
+            foregroundStatusJob?.cancel()
+            val wasRunning = channelRunning
+            foregroundStatusJob = scope.launch {
+                try {
+                    channel(chatRequest("channel_status"))
+                    if (wasRunning && !channelRunning && !channelStopping) {
+                        notice = notice ?: "OneBot 已停止，请在消息渠道页面手动启动。"
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    if (wasRunning) notice = notice ?: "暂时无法读取 OneBot 状态，请在消息渠道页面刷新。"
+                }
+            }
+        }
+    }
+
+    private fun checkGithubUpdate() {
+        val settings = app.getSharedPreferences("github_updates", Context.MODE_PRIVATE)
+        if (!settings.getBoolean("auto_check", true) || checkingGithubUpdate) return
+        val now = System.currentTimeMillis()
+        if (now - settings.getLong("last_check", 0L) < 24L * 60 * 60 * 1000) return
+        checkingGithubUpdate = true
+        scope.launch {
+            try {
+                val update = withContext(Dispatchers.IO) {
+                    GithubUpdate.latest(settings.getBoolean("accelerate", java.util.Locale.getDefault().country == "CN"))
+                }
+                settings.edit().putLong("last_check", System.currentTimeMillis()).apply()
+                if (update.versionCode > GithubUpdate.currentVersion(app)) {
+                    notice = notice ?: "GitHub 有新版本 ${update.versionName}，可在设置页获取。"
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Network availability is optional; the Settings page always has an explicit retry.
+            } finally { checkingGithubUpdate = false }
+        }
+    }
+
+    fun background() {
+        visible = false
+        foregroundStatusJob?.cancel()
+        foregroundStatusJob = null
+        val allowed = if (app.canNotify()) requested else 0
+        if (allowed and BackgroundTask.Chat.bit == 0 && thread?.turn != null) {
+            notice = "未启用后台生成，已请求停止本轮。已提交的消息仍保存在本机。"
+            thread?.stop()
+        }
+        if (allowed and BackgroundTask.Channel.bit == 0 && (channelRunning || channelStarting)) {
+            notice = "未启用后台渠道，已请求停止 OneBot。返回后可手动启动。"
+            stopChannel()
+        }
+    }
+
+    fun exit() {
+        exiting = true
+        stopAll()
+        if (thread?.turn == null) forgetConversation()
+    }
+
+    fun stopAll() {
+        thread?.stop()
+        stopChannel()
+        if (enabled(BackgroundTask.KeepAlive)) {
+            policy = policy and BackgroundTask.KeepAlive.bit.inv()
+            prefs.edit().putInt("background", policy).apply()
+            syncService()
+        }
+    }
+
+    fun enabled(task: BackgroundTask) = policy and task.bit != 0
+
+    fun setEnabled(task: BackgroundTask, enable: Boolean) {
+        notificationAllowed = app.canNotify()
+        if (enable && !notificationAllowed) return
+        policy = if (enable) policy or task.bit else policy and task.bit.inv()
+        prefs.edit().putInt("background", policy).apply()
+        syncService()
+    }
+
+    private fun syncService() {
+        val chat = if (thread?.turn != null) BackgroundTask.Chat.bit else 0
+        val channel = if (channelRunning || channelStarting) BackgroundTask.Channel.bit else 0
+        val live = chat or channel
+        if (lastLive != live) {
+            lastLive = live
+            prefs.edit().putBoolean("unfinished", live != 0).apply()
+        }
+        if (live == 0) serviceFailed = false
+        val desired = if (notificationAllowed && !serviceFailed) {
+            (live and policy) or (policy and BackgroundTask.KeepAlive.bit)
+        } else 0
+        // Never start a new foreground service after Android has hidden the activity.
+        val next = if (visible) desired else desired and requested
+        if (next == requested) return
+        requested = next
+        if (next == 0) {
+            // A pending start must be handled by onStartCommand, which then stops itself.
+            service?.let { running ->
+                service = null
+                running.stopSelf()
+            }
+        } else {
+            try {
+                service?.show(next) ?: app.startForegroundService(serviceIntent)
+            } catch (_: RuntimeException) {
+                service?.stopSelf()
+                serviceUnavailable()
+            }
+        }
+    }
+
+    internal fun serviceTasks() = requested
+
+    internal fun serviceUnavailable() {
+        serviceFailed = true
+        requested = 0
+        notice = "系统未允许后台运行，离开应用时将停止任务。请检查通知权限与电池设置。"
+        if (!visible) background()
+    }
+
+    // The activity can leave the channel page while an FFI call is in flight. Serialize any
+    // following stop behind start, but never behind a model request or a delivery retry.
+    suspend fun channel(request: JSONObject): JSONObject = scope.async {
+        channelLock.withLock {
+            val op = request.optString("op")
+            val start = op == "channel_start"
+            if (op == "channel_stop") {
+                foregroundStatusJob?.cancel()
+                foregroundStatusJob = null
+                monitor?.cancel()
+                monitor = null
+            }
+            if (start) {
+                check(visible && !exiting && !channelStopping) { "请返回前台后再启动渠道。" }
+                channelStarting = true
+                syncService()
+            }
+            try {
+                val result = JSONObject(orcaCall(path, request))
+                channelSnapshot = result
+                result
+            } finally {
+                if (start) channelStarting = false
+                if (channelRunning && monitor?.isActive != true) monitorChannel()
+                syncService()
+            }
+        }
+    }.await()
+
+    // A restore can replace channel configuration while the activity remains alive.
+    // Refresh the in-memory status together with the SQLite-backed chat snapshot.
+    internal fun dataChanged() {
+        if (status is CoreStatus.Ready && visible) refreshChannelStatus()
+    }
+
+    private fun refreshChannelStatus() {
+        foregroundStatusJob?.cancel()
+        foregroundStatusJob = scope.launch {
+            try {
+                channel(chatRequest("channel_status"))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // The channel page has an explicit retry action; startup must remain usable
+                // even when an old channel endpoint is unavailable.
+            }
+        }
+    }
+
+    private fun monitorChannel() {
+        monitor = scope.launch {
+            while (channelRunning) {
+                delay(if (visible) 2500L else 12000L)
+                if (!channelRunning) break
+                try {
+                    channel(chatRequest("channel_status"))
+                    if (!channelRunning && !channelStopping) notice = "OneBot 已停止，请到消息渠道查看状态。"
+                } catch (e: CancellationException) { throw e }
+                catch (_: Exception) { notice = "暂时无法读取 OneBot 状态。" }
+            }
+        }
+    }
+
+    private fun stopChannel() {
+        if (channelStopping || (!channelStarting && !channelRunning)) return
+        channelStopping = true
+        scope.launch {
+            try { channel(chatRequest("channel_stop")) }
+            catch (e: CancellationException) { throw e }
+            catch (_: Exception) { notice = "未能确认渠道已停止，请到消息渠道检查。" }
+            finally { channelStopping = false }
+        }
+    }
+
+    private fun watchNetwork(active: Boolean) {
+        val manager = app.getSystemService(ConnectivityManager::class.java) ?: return
+        networkCallback?.let { runCatching { manager.unregisterNetworkCallback(it) } }
+        networkCallback = null
+        if (!active) return
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            private var previous: Network? = null
+            override fun onAvailable(network: Network) {
+                if (previous != null && previous != network) changed()
+                previous = network
+            }
+            override fun onLost(network: Network) { if (network == previous) changed() }
+            private fun changed() {
+                val source = this
+                scope.launch {
+                    if (networkCallback === source) notice = "网络连接变化可能中断本轮。应用不会自动重发，请先核对历史。"
+                }
+            }
+        }
+        try {
+            manager.registerDefaultNetworkCallback(callback)
+            networkCallback = callback
+        } catch (_: RuntimeException) { /* Network hints are optional. */ }
+    }
+}

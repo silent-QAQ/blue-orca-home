@@ -1,0 +1,15 @@
+[package]
+name = "bo-llm"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] } # crates.io, MIT OR Apache-2.0
+serde_json = "1" # crates.io, MIT OR Apache-2.0
+tokio = { workspace = true, features = ["time"] } # crates.io, MIT
+
+zeroize = "1" # crates.io, Apache-2.0 OR MIT
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net", "rt", "macros"] }

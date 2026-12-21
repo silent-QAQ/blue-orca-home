@@ -1,0 +1,5 @@
+CREATE TABLE account_secrets (
+    key TEXT PRIMARY KEY NOT NULL,
+    cipher BLOB NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);

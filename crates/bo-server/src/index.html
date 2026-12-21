@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>大肥鱼之家</title>
+  <link rel="stylesheet" href="/console.css">
+  <script defer src="/console.js"></script>
+</head>
+<body>
+  <header>
+    <svg width="40" height="36" viewBox="0 0 40 36" aria-hidden="true"><path fill="#0b7184" d="M1 18Q5 6 20 9C32 12 33 20 36 12Q30 11 30 4Q35 4 37 8L40 4Q41 11 39 13C39 30 14 36 1 18Z"/><path fill="#fff" d="M5 20Q14 28 27 21Q20 30 5 20Z"/><circle cx="10" cy="16" r="2" fill="white"/></svg>
+    <strong>大肥鱼之家</strong><span id="status" role="status">正在连接本机</span>
+    <button id="lock" hidden>锁定并退出</button>
+  </header>
+  <section id="gate" class="card">
+    <h1 id="welcome">本机控制台</h1>
+    <form id="unlock" autocomplete="off" hidden>
+      <label>本机口令<input id="password" type="password" minlength="8" maxlength="128" required autocomplete="off"></label>
+      <label id="repeat">再输入一次<input id="confirm" type="password" maxlength="128" autocomplete="off"></label>
+      <small id="hint"></small>
+      <button id="enter" class="primary">解锁</button>
+    </form>
+    <noscript>请启用浏览器的 JavaScript。</noscript>
+  </section>
+  <main id="workspace" hidden>
+    <aside>
+      <button id="new" class="primary">＋ 新建会话</button>
+      <nav id="sessions" aria-label="会话列表"></nav>
+      <div class="actions">
+        <button id="profiles">人格</button><button id="trash">回收站</button>
+        <button id="media">媒体库</button><button id="plugins">插件</button>
+        <button id="diagnostics">诊断</button><button id="channels">渠道</button>
+        <button id="settings">连接与模型</button>
+      </div>
+    </aside>
+    <section class="chat">
+      <div class="bar"><h2 id="title"></h2><button id="editSession">会话设置</button><button id="memory">记忆</button><select id="model" aria-label="当前聊天模型"></select></div>
+      <div id="scroll">
+        <button id="older" hidden>查看更早的消息</button>
+        <div id="messages"></div>
+        <div id="empty"><h1>今天想聊些什么？</h1><p id="guide"></p><button id="setup">配置聊天模型</button></div>
+        <details id="tools" hidden><summary>工具执行记录</summary><div id="records"></div></details>
+      </div>
+      <div id="approval" role="alert" hidden><p id="detail"></p><pre id="approvalInput" hidden></pre><div id="approvalChoices"></div><button id="deny">拒绝</button> <button id="allow" class="primary">仅允许本次</button></div>
+      <form id="composer">
+        <textarea id="text" rows="3" required maxlength="16000" aria-label="聊天消息" placeholder="输入消息，Enter 发送，Shift + Enter 换行"></textarea>
+        <div id="attachments" class="row" aria-label="本轮附图"></div>
+        <div class="bar"><button type="button" id="attach">附图</button><span id="state" role="status"></span><button class="danger" type="button" id="stop" hidden>停止生成</button><button id="appendTurn" class="primary" type="submit" hidden>补充本轮</button><button id="send" class="primary">发送</button></div>
+      </form>
+    </section>
+  </main>
+  <dialog id="diagnosticPanel" aria-labelledby="diagnosticTitle">
+    <div class="bar"><h2 id="diagnosticTitle">运行诊断</h2><button id="reloadDiagnostics">刷新</button><button data-close>关闭</button></div>
+    <p id="diagnosticSummary" role="status"></p>
+    <small>下载内容包含系统与软件版本、数据条数和筛选后的事件时间、类别、结果。不含对话内容、账号、密钥、地址或路径。分享前请确认。</small>
+    <div class="row">
+      <label>事件类别<select id="logKind"><option value="">全部类别</option></select></label>
+      <label><input type="checkbox" id="logFailures">仅看未成功</label>
+      <button id="downloadDiagnostics" class="primary" disabled>下载诊断 JSON</button>
+    </div>
+    <p id="logCount" role="status"></p>
+    <div id="logEntries" tabindex="0" aria-label="最近事件，按时间倒序"></div>
+    <p class="error" role="alert"></p>
+  </dialog>
+  <dialog id="channel">
+    <div class="bar"><h2>OneBot v11 渠道</h2><button id="reloadChannel">刷新</button><button data-close>关闭</button></div>
+    <div id="channelStatus" role="status"><strong id="botState">读取中…</strong><p id="channelError"></p></div>
+    <p class="error" role="alert"></p>
+    <div id="channelLive" hidden>
+      <p>关闭面板后渠道继续运行。锁定退出或重新解锁控制台时停止。</p>
+      <button id="stopChannel" class="danger">停止渠道</button>
+    </div>
+    <form id="channelForm" autocomplete="off" hidden>
+      <small>需自备 OneBot v11 服务。启动后将使用当前聊天模型自动回复白名单内的消息。名单留空时不接收消息。</small>
+      <label>连接方式<select id="direction"><option value="forward">正向连接</option><option value="reverse">反向监听</option></select></label>
+      <label id="forward">本机 ws 或远程 wss 地址<input id="endpoint" required maxlength="2048" value="ws://127.0.0.1:3001"></label>
+      <label id="reverse" hidden>本机监听端口<input id="port" type="number" required value="6199" min="1" max="65535" disabled><small id="listen"></small></label>
+      <label>访问令牌（仅本次运行有效）<input id="access" type="password" autocomplete="off" required maxlength="1024"></label>
+      <label>私聊白名单<input id="users" placeholder="多个号码用逗号分隔"></label>
+      <label><input type="checkbox" id="groupSwitch">回复白名单群内 @ 机器人的消息</label>
+      <label id="groupBox" hidden>群号白名单<input id="groups" placeholder="多个群号用逗号分隔"></label>
+      <label><input type="checkbox" id="voiceReplies">本次启动使用语音回复</label>
+      <small>启用后每条回复都会交给已绑定的语音合成模型，可能产生费用。合成失败不发送文字。仅当协议端明确拒绝语音时，才改发一次文字。</small>
+      <button id="startChannel" class="primary">启动渠道</button>
+    </form>
+    <h3>最近回执</h3><div id="receipts"></div>
+  </dialog>
+  <dialog id="profilePanel" class="wide" aria-labelledby="profileTitle">
+    <div class="bar"><h2 id="profileTitle">人格管理</h2><button data-close>关闭</button></div>
+    <form id="profileForm">
+      <label>选择人格<select id="profileChoice"></select></label>
+      <label>名称<input id="profileName" maxlength="80" required></label>
+      <label>人格提示词<textarea id="profilePrompt" required rows="8" maxlength="65536"></textarea></label>
+      <small>编辑将影响使用该人格的所有会话。可在会话设置中切换人格。</small>
+      <button class="primary">保存人格</button>
+    </form><p class="error" role="alert"></p>
+  </dialog>
+  <dialog id="trashPanel" aria-labelledby="trashTitle">
+    <div class="bar"><h2 id="trashTitle">会话回收站</h2><button data-close>关闭</button></div>
+    <div id="trashRows"></div><p class="error" role="alert"></p>
+  </dialog>
+  <dialog id="memoryPanel" class="wide" aria-labelledby="memoryTitle">
+    <div class="bar"><h2 id="memoryTitle">记忆</h2><button data-close>关闭</button></div>
+    <div class="row modes"><button id="searchTab">消息检索</button><button id="factsTab">事实</button><button id="diaryTab">日记</button></div>
+    <section id="searchPane">
+      <form id="searchForm" class="bar"><input id="query" type="search" maxlength="256" placeholder="搜索当前会话中的消息" aria-label="关键词" required><button class="primary">检索</button></form>
+      <div id="matches"></div><button id="moreMatches" hidden>更多结果</button>
+    </section>
+    <section id="factsPane" hidden>
+      <form id="factForm">
+        <label>事实内容<textarea id="factText" rows="3" required maxlength="65536"></textarea></label>
+        <label><input type="checkbox" id="shared">所有会话共享</label>
+        <small id="factQuota"></small>
+        <div class="bar"><button class="primary" id="saveFact">添加事实</button><button type="button" id="cancelFact" hidden>取消编辑</button></div>
+      </form><div id="factRows"></div>
+    </section>
+    <section id="diaryPane" hidden>
+      <p>日记会将较早的对话交给日记模型整理，始终保留最近一轮。可在连接与模型中绑定模型。</p>
+      <div class="row"><label><input type="checkbox" id="autoDiary">所有会话自动整理</label><button id="retryDiary">立即整理或重试</button></div>
+      <fieldset id="memoryLimits" disabled>
+        <legend>所有会话的记忆设置</legend>
+        <label>上下文长度（Token）<input id="contextTokens" type="number" required min="1024" max="2097152"></label>
+        <label>共享事实行数<input id="sharedLines" type="number" required min="0" max="1000"></label>
+        <label>召回预算（Token）<input id="recallTokens" type="number" required min="0" max="4000"></label>
+        <p>默认值依次为 12000、100、800。共享事实和召回可分别设为 0 关闭。召回最多使用上下文的三分之一。</p>
+        <button type="button" id="saveMemoryLimits">保存记忆设置</button>
+        <span id="memoryNotice" role="status"></span>
+      </fieldset>
+      <fieldset id="people" disabled>
+        <legend>主人与人物记忆</legend>
+        <label><input type="checkbox" id="autoPeople">本地自动总结</label>
+        <small>每天将前一天的摘要压缩至约 30%。关闭会清除摘要，重开可从聊天原文重建。</small>
+        <label>仅记住这些 QQ 号<input id="rememberQQ" placeholder="多个用逗号分隔，留空记住全部"></label>
+        <label><input type="checkbox" id="pauseQQ">暂停全部 QQ 人物记忆与历史召回</label>
+        <label><input type="checkbox" id="transientQQ">名单外的新消息仅用于本轮，不保存对话原文</label>
+        <small>仅本轮使用文字回复，关闭时名单外仅存档。暂停 QQ 记忆期间，所有 QQ 都按名单外处理。已有存档不会被删除。</small>
+        <small>应用内直接对话默认为主人，单独保留。外部聊天按发送者 QQ 识别主人，不附带主人资料。</small>
+        <div id="ownerFields"></div>
+        <label><input type="checkbox" id="shareOwner">在应用内对话时将以上资料发给模型</label>
+        <button type="button" id="savePeople">保存人物设置</button>
+      </fieldset>
+      <h3>本地人物记忆</h3><div id="dailyRows"></div>
+      <h3>模型日记</h3><div id="diaryRows"></div>
+    </section>
+    <p class="error" role="alert"></p>
+  </dialog>
+  <dialog id="mediaPanel" class="wide" aria-labelledby="mediaTitle">
+    <div class="bar"><h2 id="mediaTitle">媒体库</h2><button id="reloadMedia">刷新</button><button data-close>关闭</button></div>
+    <form id="imageForm">
+      <label>导入本机图片，每张不超过 4 MiB<input type="file" id="imageFile" accept="image/png,image/jpeg,image/webp" required></label>
+      <div class="row"><label><input type="checkbox" id="addAfterImport">导入后附到当前消息</label><button class="primary">导入图片</button></div>
+    </form>
+    <details id="webTools"><summary>网页搜索、阅读与公网图片识别</summary>
+      <form id="webForm" autocomplete="off">
+        <label>操作<select id="webKind"><option value="search">搜索网页</option><option value="read">提取网页正文</option><option value="vision">识别公网图片</option></select></label>
+        <label><span id="webPrompt">关键词</span><input id="webInput" required maxlength="500"></label>
+        <label id="webCountBox">搜索条数（1–10）<input id="webCount" type="number" min="1" max="10" required value="8"></label>
+        <label id="webLengthBox" hidden>正文上限（1–12000 字）<input id="webLength" type="number" min="1" max="12000" required value="5000" disabled></label>
+        <label id="webQuestionBox" hidden>识图问题<textarea id="webQuestion" rows="2" maxlength="4000"></textarea></label>
+        <small id="webHint">搜索词会发送到必应。结果中的网页不会自动打开。</small>
+        <button>确认并请求</button>
+      </form>
+      <div id="webOutput" role="status"></div>
+    </details>
+    <details id="mediaTools"><summary>识图、绘图与语音合成</summary>
+      <form id="mediaForm">
+        <label>用途<select id="mediaKind"><option value="vision">识图</option><option value="image">绘图</option><option value="tts">语音合成</option></select></label>
+        <small id="visionChoice">请在下方选择一张图片</small>
+        <label>问题、绘图描述或朗读内容<textarea id="mediaText" rows="3" maxlength="4000" required></textarea></label>
+        <label id="sizeField" hidden>绘图尺寸<select id="imageSize"><option>1024x1024</option><option>512x512</option><option>256x256</option><option>1536x1024</option><option>1024x1536</option><option>auto</option></select></label>
+        <label id="voiceField" hidden>音色<input id="voice" value="alloy" maxlength="128"></label>
+        <button>使用已绑定的模型</button>
+      </form><p id="mediaResult" role="status"></p>
+    </details>
+    <p class="error" role="alert"></p><p id="mediaStatus" role="status"></p>
+    <div id="mediaRows"></div><button id="moreMedia" hidden>更多媒体</button>
+  </dialog>
+  <dialog id="previewPanel" class="wide" aria-labelledby="previewTitle">
+    <div class="bar"><h2 id="previewTitle">媒体预览</h2><button data-close>关闭</button></div>
+    <div id="previewBody"></div><p class="error" role="alert"></p>
+  </dialog>
+  <dialog id="pluginPanel" class="wide" aria-labelledby="pluginTitle">
+    <div class="bar"><h2 id="pluginTitle">WASM 插件</h2><button id="reloadPlugins">刷新</button><button data-close>关闭</button></div>
+    <button id="examplePlugin">安装回声便签示例</button>
+    <details><summary>从本机安装或更新</summary>
+      <form id="pluginForm">
+        <label>选择本机 package.json<input type="file" id="packageFile" accept="application/json,.json" required></label>
+        <small>包内必须包含清单、WASM、长度和 SHA-256。校验值仅用于检查完整性，请自行核实来源。</small>
+        <label><input id="updatePlugin" type="checkbox">更新同一 ID 的插件，并清除旧授权</label>
+        <button>查看清单并确认</button>
+      </form>
+    </details>
+    <p class="error" role="alert"></p><div id="pluginRows"></div>
+  </dialog>
+  <dialog id="create">
+    <div class="bar"><h2 id="sessionTitle">新建会话</h2><button data-close>关闭</button></div>
+    <form id="sessionForm">
+      <label>会话标题<input id="topic" required maxlength="160" value="新对话"></label>
+      <label>人格<select id="persona" required></select></label>
+      <label><input id="isolated" type="checkbox">按人格隔离历史</label>
+      <button class="primary" id="saveSession">创建会话</button>
+      <button class="danger" type="button" id="trashSession" hidden>移入回收站</button>
+    </form>
+    <p class="error" role="alert"></p>
+  </dialog>
+  <dialog id="config">
+    <div class="bar"><h2>连接与模型</h2><button data-close>完成</button></div>
+    <div class="columns">
+      <form id="connectionForm" autocomplete="off">
+        <h3>模型连接</h3>
+        <label>编辑连接<select id="connection"></select></label>
+        <label>名称<input id="name" maxlength="80" required placeholder="例如，本机服务"></label>
+        <label>OpenAI 兼容地址<input id="url" type="url" required maxlength="2048" placeholder="https://example.org/v1"></label>
+        <label>API 密钥<input id="key" type="password" autocomplete="off" maxlength="4096" placeholder="无密钥可留空"></label>
+        <div class="row"><label><input type="checkbox" id="reveal">显示输入</label><label><input type="checkbox" id="clear">清除已存密钥</label></div>
+        <div class="row"><label>超时（秒）<input id="timeout" type="number" min="1" max="600" required value="60"></label><label><input type="checkbox" id="enabled" checked>启用</label></div>
+        <div class="row"><button id="save" class="primary">保存连接</button><button id="delete" type="button" class="danger">删除</button></div>
+      </form>
+      <form id="modelForm">
+        <h3>模型与用途</h3>
+        <label>模型用途<select id="purpose"><option value="chat">聊天</option><option value="diary">日记</option><option value="embedding">向量化</option><option value="rerank">重排</option><option value="stt">语音识别</option><option value="search">搜索</option><option value="custom">自定义</option><option value="vision">识图</option><option value="image">绘图</option><option value="tts">语音合成</option></select></label>
+        <small id="currentBinding"></small>
+        <small>勾选多个模型并调整顺序，自动保存。聊天、日记遇到连接错误或限流时按顺序尝试。</small>
+        <fieldset id="routeList"></fieldset>
+        <label>已启用的连接<select id="source" required></select></label>
+        <button id="fetch" type="button">拉取模型列表</button>
+        <label>模型名称<input id="modelName" list="options" required maxlength="256" placeholder="从列表选择或手动输入"></label>
+        <datalist id="options"></datalist>
+        <button id="probe" type="button">测试连接</button>
+        <button id="bind" class="primary">保存并用于聊天</button>
+        <small>密钥在本机加密保存。请只连接可信地址，远程服务建议使用 HTTPS。</small>
+        <label>工具权限<select id="permission" disabled><option value="off">关闭</option><option value="ask">每次询问</option><option value="full">完整权限</option></select></label>
+        <details><summary>已保存模型的上下文和思考协议</summary>
+          <label>选择模型<select id="reasonModel"></select></label>
+          <label>模型上下文（Token）<input type="number" id="profileTokens" min="1024" max="2097152" placeholder="留空继承全局"></label>
+          <button type="button" id="saveProfileTokens">保存模型上下文</button>
+          <label>响应字段<input id="responseField" maxlength="128" placeholder="留空自动识别，如 extra.thought"></label>
+          <label>工具续轮回传字段<input id="requestField" maxlength="128" placeholder="默认 reasoning_content"></label>
+          <label><input type="checkbox" id="fillMissing">缺失思考内容时补空</label>
+          <small>仅在服务明确允许空内容时启用。补空会放宽工具执行前的协议检查。</small>
+          <button type="button" id="reasonSave">保存思考设置</button> <button type="button" id="reasonReset">恢复默认</button>
+        </details>
+      </form>
+      <form id="accountForm" autocomplete="off">
+        <h3>大肥鱼共用账号</h3>
+        <small>直接使用 api.dafeiyu.bond 的账号登录，自动创建并保存本机 API 密钥，同步可用模型。</small>
+        <p id="accountInfo"></p>
+        <label>用户名<input id="accountUsername" maxlength="80" autocomplete="username" required></label>
+        <label>密码<input id="accountPassword" type="password" maxlength="256" autocomplete="current-password" required></label>
+        <label>邮箱（仅注册时可选）<input id="accountEmail" type="email" maxlength="120" autocomplete="email"></label>
+        <div class="row"><button type="button" id="accountLogin" class="primary">登录并自动配置</button><button type="button" id="accountRegister">注册并登录</button></div>
+        <div class="row"><button type="button" id="accountSync">同步账号与模型</button><button type="button" id="accountKey">重建 API 密钥</button></div>
+        <button type="button" id="accountLogout" class="danger">退出账号</button>
+      </form>
+    </div>
+    <p class="error" role="alert"></p>
+  </dialog>
+  <p id="notice" role="alert"></p>
+</body>
+</html>

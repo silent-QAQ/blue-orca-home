@@ -1,0 +1,258 @@
+//! Shared command boundary. The platform invokes this on an IO worker.
+#![forbid(unsafe_code)]
+use bo_llm::Endpoint;
+use bo_storage::{archive, chat, providers};
+use serde_json::{Value, json};
+use std::{
+    path::Path,
+    sync::{Arc, RwLock},
+};
+mod account;
+mod channels;
+mod conversation;
+mod plugin_tools;
+mod prompt;
+mod queue;
+#[cfg(any(windows, target_os = "linux"))]
+pub mod sidecar;
+mod tools;
+mod transfer;
+pub use channels::channel;
+pub use queue::stop;
+type Reply = Result<Value, String>;
+type Delta<'a> = dyn Fn(&str, &str) + Send + Sync + 'a;
+pub trait Platform: Send + Sync {
+    fn decrypt(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>>;
+    fn seal(&self, context: Vec<u8>, plaintext: Vec<u8>) -> Option<Vec<u8>>;
+}
+fn field<'a>(req: &'a Value, k: &str) -> Result<&'a str, String> {
+    req[k]
+        .as_str()
+        .filter(|s| !s.trim().is_empty() && !s.contains('\0'))
+        .ok_or_else(|| format!("请检查字段 {k}"))
+}
+fn connect(dir: &Path, id: &str, key: &dyn Platform) -> Result<Endpoint, String> {
+    let p = providers::list(dir)
+        .map_err(|_| "读取连接失败")?
+        .into_iter()
+        .find(|p| p.id == id && p.enabled)
+        .ok_or("连接已停用或不存在")?;
+    if !matches!(p.protocol.as_str(), "openai-compatible" | "openai") {
+        return Err("当前仅支持 OpenAI 兼容协议".into());
+    }
+    let cipher =
+        providers::sealed_key(dir, &p.id, p.revision).map_err(|_| "连接已变更，请重新选择")?;
+    let secret = if let Some(bytes) = cipher {
+        let aad = format!("bo-provider-v1\0{}\0{}\0{}", p.id, p.protocol, p.base_url);
+        key.decrypt(aad.into_bytes(), bytes)
+            .filter(|b| !b.is_empty())
+            .ok_or("密钥无法解密，请重新填写")?
+    } else {
+        Vec::new()
+    };
+    Ok(Endpoint {
+        base_url: p.base_url,
+        key: secret,
+        timeout_seconds: p.timeout_seconds,
+    })
+}
+fn model(
+    dir: &Path,
+    purpose: &str,
+    explicit: Option<&str>,
+    key: &dyn Platform,
+) -> Result<(Endpoint, String), String> {
+    let (ep, name, _, _) = configured_model(dir, purpose, explicit, key)?;
+    Ok((ep, name))
+}
+fn configured_model(
+    dir: &Path,
+    purpose: &str,
+    explicit: Option<&str>,
+    key: &dyn Platform,
+) -> Result<(Endpoint, String, Value, Value), String> {
+    next_model(
+        dir,
+        &mut model_route(dir, purpose, explicit)?.into_iter(),
+        key,
+    )
+}
+fn connect_model(
+    dir: &Path,
+    m: Value,
+    key: &dyn Platform,
+) -> Result<(Endpoint, String, Value, Value), String> {
+    Ok((
+        connect(dir, field(&m, "provider_id")?, key)?,
+        field(&m, "name")?.to_owned(),
+        m["reasoning_compatibility"].clone(),
+        m["profile"].clone(),
+    ))
+}
+// Read metadata separately: a diary that has not reached its threshold needs no key.
+fn model_route(dir: &Path, purpose: &str, explicit: Option<&str>) -> Result<Vec<Value>, String> {
+    let snap = chat::command(dir, &json!({"op":"snapshot"}))?;
+    let models = snap["models"].as_array().ok_or("模型列表无效")?;
+    let ids = if let Some(id) = explicit {
+        vec![json!(id)]
+    } else if let Some(ids) = snap["routes"][purpose].as_array() {
+        ids.clone()
+    } else if models.len() == 1 && snap["configured"][purpose] != true {
+        return Ok(models.clone());
+    } else {
+        return Err(format!("请先设置 {purpose} 用途的可用模型"));
+    };
+    let route: Vec<_> = ids
+        .iter()
+        .filter_map(|id| models.iter().find(|m| m["id"] == *id).cloned())
+        .collect();
+    if route.is_empty() {
+        return Err("模型不可用，请检查连接".into());
+    }
+    Ok(route)
+}
+fn next_model(
+    dir: &Path,
+    route: &mut std::vec::IntoIter<Value>,
+    key: &dyn Platform,
+) -> Result<(Endpoint, String, Value, Value), String> {
+    let mut last = String::from("没有可用模型");
+    for model in route {
+        match connect_model(dir, model, key) {
+            Ok(model) => return Ok(model),
+            Err(err) => last = err,
+        }
+    }
+    Err(last)
+}
+fn run<T>(future: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(2)
+        .build()
+        .map_err(|_| "无法启动运行时")?;
+    rt.block_on(future)
+}
+// Never block a decision or cancellation behind a pending restore.
+static ACCESS: RwLock<()> = RwLock::new(());
+/// Platform-specific provider operations share the restore exclusion boundary.
+pub fn try_profile_access() -> Option<std::sync::RwLockReadGuard<'static, ()>> {
+    ACCESS.try_read().ok()
+}
+/// Each application process owns one active data directory. Work is bounded per
+/// transaction so that restoring data and live conversations can interleave.
+pub fn start_memory_worker(dir: &Path) {
+    static START: std::sync::Once = std::sync::Once::new();
+    START.call_once(|| {
+        let dir = dir.to_owned();
+        let _ = std::thread::Builder::new()
+            .name("orca-memory".into())
+            .spawn(move || {
+                loop {
+                    let pending = try_profile_access().is_some_and(|_guard| {
+                        chat::command(&dir, &json!({"op":"memory_tick"}))
+                            .is_ok_and(|v| v["pending"] == true)
+                    });
+                    std::thread::sleep(if pending {
+                        std::time::Duration::from_millis(100)
+                    } else {
+                        std::time::Duration::from_secs(300)
+                    });
+                }
+            });
+    });
+}
+pub fn execute(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Reply {
+    use bo_storage::diagnostics::{self, Event};
+    let event = match req["op"].as_str() {
+        Some("send") => Some(Event::Chat),
+        Some("probe" | "remote_models") => Some(Event::Model),
+        Some("save_settings") => Some(Event::Settings),
+        Some("channel_stop" | "channel_retry") => Some(Event::Channel),
+        _ => None,
+    };
+    let result = dispatch(dir, req, key, delta);
+    if let Some(event) = event {
+        diagnostics::record(dir, event, result.is_ok());
+    }
+    result
+}
+
+fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Reply {
+    let op = field(&req, "op")?;
+    match op {
+        "approvals" => return Ok(queue::approvals(dir)),
+        "decide" => return queue::decide(dir, &req),
+        "append" => return queue::append(dir, field(&req, "turn_id")?, field(&req, "text")?),
+        "backup_apply_settings" | "backup_discard_settings" => {
+            let _guard = ACCESS
+                .try_write()
+                .map_err(|_| "当前有任务运行，请稍后再试")?;
+            return transfer::decide(dir, &req);
+        }
+        "backup_restore" | "backup_legacy" | "backup_rollback" => {
+            let _guard = ACCESS
+                .try_write()
+                .map_err(|_| "请先结束生成及媒体任务，再恢复数据")?;
+            if bo_channels::command(dir, &json!({"op":"channel_status"}))?["running"] == true {
+                return Err("请先停止渠道".into());
+            }
+            return bo_storage::backup::command(dir, &req);
+        }
+        _ => {}
+    }
+    let _guard = ACCESS.try_read().map_err(|_| "正在恢复数据，请稍后重试")?;
+    match op {
+        "send" => run(conversation::send(dir, &req, key, delta, false)),
+        "remote_models" | "probe" => {
+            let ep = connect(dir, field(&req, "provider_id")?, key)?;
+            run(async {
+                if op == "remote_models" {
+                    Ok(json!(ep.models().await.map_err(|e| e.to_string())?))
+                } else {
+                    ep.probe(field(&req, "name")?)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(json!({"ok":true}))
+                }
+            })
+        }
+        "save_settings" | "get_settings" => archive::settings(dir, &req),
+        "diagnostics" => bo_storage::diagnostics::report(dir),
+        "tool_history" => archive::history(dir, field(&req, "session_id")?),
+        "diaries" => bo_storage::diary::command(dir, &req),
+        "diary_retry" => run(conversation::diary(
+            dir,
+            field(&req, "session_id")?,
+            key,
+            true,
+        )),
+        "backup_export" => transfer::export(dir, &req),
+        "backup_pending_settings" => bo_storage::backup::preferences::pending(dir),
+        "channel_start" => Err("请通过平台启动渠道".into()),
+        op if op.starts_with("channel_") => channels::control(dir, &req),
+        op if op.starts_with("account_") => account::command(dir, &req, key),
+        op if op.starts_with("plugin_") => bo_plugin::command(dir, &req),
+        op if op.starts_with("media_") => {
+            let selected = match op {
+                "media_vision" | "media_tts" | "media_image" => Some(model(
+                    dir,
+                    field(&req, "purpose")?,
+                    req["model_id"].as_str(),
+                    key,
+                )?),
+                _ => None,
+            };
+            let (endpoint, name) = selected
+                .as_ref()
+                .map_or((None, ""), |(e, m)| (Some(e), m.as_str()));
+            run(bo_capabilities::command(dir, &req, endpoint, name))
+        }
+        "memory_tick" | "commit" | "context" | "edit_facts" | "recall_memory"
+        | "inspect_execution" => Err("内部操作不可直接调用".into()),
+        "put_fact" | "delete_fact" if req.get("turn_id").is_some() => {
+            Err("不能从管理接口指定工具轮次".into())
+        }
+        _ => chat::command(dir, &req),
+    }
+}

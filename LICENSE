@@ -1,0 +1,11 @@
+# 大肥鱼之家 / Blue_Orca_home 许可
+
+本项目自有代码与文档采用 **MIT OR Apache-2.0** 双许可，您可以任选其一：
+
+- MIT：见 `LICENSE-MIT`
+- Apache License 2.0：见 `LICENSE-APACHE`
+
+除非您明确选择其中一种，否则按双许可提供。第三方依赖、Android 库、字体及素材的许可见
+`NOTICE` 与 `THIRD_PARTY_NOTICES.md`；各依赖保留其原有版权与许可声明。
+
+本项目为独立清洁室实现，不复用旧项目的代码、文案、前端资源或人格/商店数据。

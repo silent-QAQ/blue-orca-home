@@ -1,0 +1,23 @@
+[package]
+name = "bo-capabilities"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bo-llm = { path = "../bo-llm" }
+# Sources: crates.io. MIT OR Apache-2.0
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+uuid = { version = "1", features = ["v4"] }
+roxmltree = "0.20"
+tokio = { workspace = true, features = ["time", "sync"] } # crates.io, MIT
+scraper = { version = "0.24", default-features = false } # crates.io, ISC
+# crates.io, MIT OR Apache-2.0
+base64 = "0.22"
+# crates.io, (Apache-2.0 OR MIT) AND BSD-3-Clause
+encoding_rs = "0.8"
+
+[dev-dependencies]
+tempfile = "3" # crates.io, MIT OR Apache-2.0

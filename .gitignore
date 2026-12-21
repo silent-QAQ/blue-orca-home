@@ -1,0 +1,13 @@
+/target/
+/android/.gradle/
+/android/.kotlin/
+/android/.idea/
+/android/local.properties
+/android/**/build/
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.key
+*.pem
+/android/signing.properties

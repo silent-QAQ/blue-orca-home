@@ -1,0 +1,9 @@
+# 大肥鱼之家 / Blue_Orca_home NOTICE
+
+- 自有代码与文档：Copyright (c) 2026 Blue_Orca_home contributors，许可 `MIT OR Apache-2.0`（见 `LICENSE`、`LICENSE-MIT`、`LICENSE-APACHE`）。
+- 清洁室声明：本仓库为独立重写实现，不复制、不链接旧项目的 JavaScript/TypeScript 源码、控制台资源、插件、人格或商店数据，也不采用旧项目名称。
+- 第三方依赖：Rust 依赖全部来自 crates.io，按 `Cargo.lock` 锁定；完整包名、版本与许可见 `THIRD_PARTY_NOTICES.md`。其中 MPL-2.0 组件（UniFFI、cssparser、selectors 等）按 MPL-2.0 分发，其对应版本源码可从 crates.io 按 `名称 版本` 获取，许可全文见 https://mozilla.org/MPL/2.0/ 。锁定依赖中不含 AGPL、SSPL 或 GPL 强制传染许可。
+- Android 依赖：AndroidX / Jetpack Compose（Apache-2.0，Google Maven）、JNA 5.17.0（Apache-2.0 OR LGPL-2.1-or-later，Maven Central）、JUnit 4.13.2（EPL-1.0，仅测试）、Termux 固定子模块 `terminal-emulator` 与 `terminal-view`（Apache-2.0 例外，见 `termux-app/LICENSE.md`）。未集成 Termux GPLv3-only 主应用或 `termux-shared` GPL 子目录。构建所需的 Android SDK/NDK 与 Rust 工具链按其各自许可单独分发，不进入发行包源码。
+- 素材：`android/app/src/main/res/drawable/orca.xml` 为本项目自绘矢量图标；界面文案为本项目中性描述，不含旧项目专有文案或品牌标识。
+- 发行检查：发行包仅包含编译产物与本声明文件，不得包含 `.keystore`/`.jks`/`.p12`/`.pem`/`.key`、用户数据库、会话正文、开发密钥或旧运行时（`assets/plugins/`、`assets/node_modules/`、`assets/proot/`）；桌面与 Android 打包脚本已拒收上述内容。
+- 许可审计：发布前用 `cargo deny check licenses`（配置允许白名单，拒绝 AGPL/SSPL/GPL）与 `cargo about` 复核传递依赖，并以实际发行包内容为准更新 `THIRD_PARTY_NOTICES.md`。

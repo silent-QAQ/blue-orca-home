@@ -1,0 +1,24 @@
+id = "demo.echo"
+name = "回声便签"
+version = "1.0.0"
+api = 1
+min_host = "0.1.0"
+runtime = "wasm"
+entry = "plugin.wasm"
+platforms = ["android", "windows", "linux"]
+description = "给输入加上自定义前缀，并将最近一次原文保存在本机。请勿输入密钥。"
+permissions = ["kv", "config"]
+
+[config]
+type = "object"
+properties = { prefix = { type = "string", title = "回声前缀", default = "回声：" } }
+
+[[tools]]
+name = "echo"
+description = "保存原文并返回带前缀的内容"
+danger = "ask"
+
+[[tools]]
+name = "recall"
+description = "读取最近一次保存的原文"
+danger = "ask"

@@ -1,0 +1,13 @@
+id = "demo.inspect"
+name = "宿主能力查询"
+version = "1.0.0"
+api = 1
+runtime = "wasm"
+entry = "plugin.wasm"
+platforms = ["android", "windows", "linux"]
+permissions = ["kv"]
+
+[[tools]]
+name = "inspect"
+description = "输入 api、platform、plugin、clock、limits、permissions 或 kv_usage 查询本插件可见的宿主信息。"
+danger = "ask"

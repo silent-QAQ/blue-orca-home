@@ -1,0 +1,412 @@
+package com.blueorca.home
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.ScrollState
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+@Composable
+internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: () -> Unit) {
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.widthIn(max = 580.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SidebarButton()
+            TextButton(onClick = back) { Text("返回聊天") }
+            Text("设置", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+        }
+        Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(scroll).padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            SettingsGroup("通用", listOf(AppPage.Preferences, AppPage.Privacy), open)
+            GithubUpdateSettings()
+            SettingsGroup("应用信息", listOf(AppPage.About), open)
+        }
+    }
+}
+
+@Composable
+private fun GithubUpdateSettings() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = rememberCoroutineScope()
+    val preferences = remember(context) { context.getSharedPreferences("github_updates", android.content.Context.MODE_PRIVATE) }
+    var accelerate by remember {
+        mutableStateOf(preferences.getBoolean("accelerate", java.util.Locale.getDefault().country == "CN"))
+    }
+    var autoCheck by remember { mutableStateOf(preferences.getBoolean("auto_check", true)) }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    ChatCard {
+        Text("GitHub 更新", fontWeight = FontWeight.Bold)
+        Text("检查最新版；下载后校验 SHA-256、应用包名、版本号和签名证书，再交给 Android 安装。安装需要你在系统界面确认。", color = chatMuted)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("国内 GitHub 下载加速（第三方代理，失败回退官方地址）", Modifier.weight(1f))
+            Switch(accelerate, {
+                accelerate = it
+                preferences.edit().putBoolean("accelerate", it).apply()
+            }, enabled = !busy)
+        }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("应用打开时自动检查（每天最多一次）", Modifier.weight(1f))
+            Switch(autoCheck, {
+                autoCheck = it
+                preferences.edit().putBoolean("auto_check", it).apply()
+            }, enabled = !busy)
+        }
+        Button(onClick = {
+            if (busy) return@Button
+            if (android.os.Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
+                runCatching {
+                    context.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                        .setData(android.net.Uri.parse("package:${context.packageName}")))
+                    status = "请允许本应用安装自己下载的更新，返回后再次点击检查更新。"
+                }.onFailure { status = "无法打开安装权限设置，请在系统设置中允许安装未知应用。" }
+                return@Button
+            }
+            busy = true
+            status = "正在查询 GitHub 最新发布…"
+            scope.launch {
+                try {
+                    val update = withContext(kotlinx.coroutines.Dispatchers.IO) { GithubUpdate.latest(accelerate) }
+                    if (update.versionCode <= GithubUpdate.currentVersion(context)) {
+                        status = "当前已是最新版本（${update.versionName}）。"
+                    } else {
+                        status = "正在下载 ${update.versionName} 并验证签名…"
+                        val apk = withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            GithubUpdate.downloadAndVerify(context, update, accelerate)
+                        }
+                        GithubUpdate.launchInstaller(context, apk)
+                        status = "更新包验证通过，已交给 Android 安装。"
+                    }
+                } catch (e: Exception) {
+                    status = e.message?.take(240) ?: "更新检查或下载失败。"
+                } finally { busy = false }
+            }
+        }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+            Text(if (busy) "正在处理…" else "检查并获取 GitHub 更新")
+        }
+        if (status.isNotBlank()) Text(status, color = chatMuted)
+    }
+}
+
+@Composable
+private fun SettingsGroup(label: String, pages: List<AppPage>, open: (AppPage) -> Unit) {
+    Text(label, color = chatMuted, style = MaterialTheme.typography.labelLarge)
+    Surface(color = Color.White, shape = MaterialTheme.shapes.large) {
+        Column {
+            pages.forEachIndexed { index, page ->
+                if (index != 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp))
+                Row(Modifier.fillMaxWidth().clickable { open(page) }.padding(horizontal = 20.dp, vertical = 17.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Text(page.title, Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                    Text("›", Modifier.clearAndSetSemantics {}, color = chatMuted, style = MaterialTheme.typography.titleLarge)
+                }
+            }
+        }
+    }
+}
+
+private val permissions = listOf("off" to "关闭", "ask" to "逐次询问", "full" to "完全允许")
+
+@Composable
+internal fun ConversationSettings(path: String, back: () -> Unit) {
+    val scope = rememberCoroutineScope()
+    var revision by remember { mutableStateOf<Long?>(null) }
+    var permission by remember { mutableStateOf("off") }
+    var autoDiary by remember { mutableStateOf(false) }
+    var thinking by remember { mutableStateOf(false) }
+    var tokens by remember { mutableStateOf("") }
+    var sharedLines by remember { mutableStateOf("") }
+    var recallTokens by remember { mutableStateOf("") }
+    var confirm by remember { mutableStateOf(false) }
+    var busy by remember { mutableStateOf(false) }
+    var issue by remember { mutableStateOf<String?>(null) }
+    val limit = tokens.toIntOrNull() ?: 0
+    val lines = sharedLines.toIntOrNull() ?: -1
+    val recall = recallTokens.toIntOrNull() ?: -1
+    val valid = limit in 1024..2097152 && lines in 0..1000 && recall in 0..4000
+    fun update(save: Boolean) {
+        if (busy) return
+        busy = true
+        issue = null
+        scope.launch {
+            try {
+                if (save) {
+                    orcaCall(path, chatRequest("save_settings", "revision" to revision, "permission" to permission,
+                        "auto_diary" to autoDiary, "thinking" to thinking, "context_tokens" to limit,
+                        "facts_max_lines" to lines, "recall_tokens" to recall))
+                    back()
+                } else {
+                    val settings = JSONObject(orcaCall(path, chatRequest("get_settings")))
+                    permission = settings.getString("permission")
+                    autoDiary = settings.getBoolean("auto_diary")
+                    thinking = settings.getBoolean("thinking")
+                    tokens = settings.getInt("context_tokens").toString()
+                    sharedLines = settings.optInt("facts_max_lines", 100).toString()
+                    recallTokens = settings.optInt("recall_tokens", 800).toString()
+                    revision = settings.getLong("revision")
+                }
+            } catch (e: Exception) { issue = chatError(e) }
+            finally { busy = false }
+        }
+    }
+    LaunchedEffect(path) { update(false) }
+    BackHandler { if (!busy) back() }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.widthIn(max = 580.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SidebarButton()
+            TextButton(onClick = back, enabled = !busy) { Text("返回") }
+            Text(AppPage.Preferences.title, Modifier.weight(1f), fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleMedium)
+            TextButton(onClick = { update(false) }, enabled = !busy) { Text("刷新") }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+            if (revision != null) {
+                ChatCard {
+                    Text("工具权限", fontWeight = FontWeight.Bold)
+                    ChatChoice("权限", permission, permissions, !busy) { permission = it }
+                    Text(when (permission) {
+                        "off" -> "不允许模型调用工具。"
+                        "ask" -> "需要审批时弹窗展示操作详情，超时自动拒绝。"
+                        else -> "允许模型直接调用已开放的工具，操作前可能不再询问。"
+                    }, color = chatMuted)
+                }
+                ChatCard {
+                    Text("模型默认值", fontWeight = FontWeight.Bold)
+                    Text("在模型库中单独设置的上下文和思考模式优先。", color = chatMuted,
+                        style = MaterialTheme.typography.bodySmall)
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("默认开启思考", Modifier.weight(1f))
+                        Switch(thinking, { thinking = it }, enabled = !busy)
+                    }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("自动生成日记", Modifier.weight(1f))
+                        Switch(autoDiary, { autoDiary = it }, enabled = !busy)
+                    }
+                    Text("生成日记时会将相关对话发送给模型，可能消耗额度。", color = chatMuted,
+                        style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(tokens, { tokens = it }, Modifier.fillMaxWidth(), enabled = !busy,
+                        singleLine = true, isError = limit !in 1024..2097152, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("上下文长度（Token）") }, supportingText = { Text("1024 至 2097152，默认 12000") })
+                }
+                ChatCard {
+                    Text("记忆", fontWeight = FontWeight.Bold)
+                    OutlinedTextField(sharedLines, { sharedLines = it }, Modifier.fillMaxWidth(), enabled = !busy,
+                        singleLine = true, isError = lines !in 0..1000, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("共享事实行数") }, supportingText = { Text("0 至 1000，默认 100。设为 0 可隐藏共享事实，仍保留本会话的独立事实。") })
+                    OutlinedTextField(recallTokens, { recallTokens = it }, Modifier.fillMaxWidth(), enabled = !busy,
+                        singleLine = true, isError = recall !in 0..4000, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        label = { Text("记忆召回预算（Token）") }, supportingText = {
+                            Text("0 至 4000，默认 800。设为 0 可关闭召回。实际用量最多为上下文长度的三分之一。")
+                        })
+                }
+                Button(onClick = { if (permission == "full") confirm = true else update(true) },
+                    enabled = !busy && valid && permissions.any { it.first == permission }, modifier = Modifier.fillMaxWidth()) {
+                    Text("保存以上对话设置")
+                }
+                PeopleSettings(path)
+                Live2dSettings()
+            }
+        }
+    }
+    if (confirm) ChatConfirm("确认完全允许？", "模型可以直接写入当前会话的事实。聊天中的第三方插件仍须逐次确认，联网权限每次单独选择。",
+        "确认开启", { confirm = false }) { confirm = false; update(true) }
+}
+
+private data class ToolApproval(
+    val id: String, val session: String, val name: String, val detail: String,
+    val input: String?, val permissions: List<String>
+)
+
+@Composable
+internal fun ApprovalDialog(path: String, channelRunning: Boolean) {
+    val turns by activeTurns.collectAsState()
+    if (turns <= 0 && !channelRunning) return
+    var pending by remember(path) { mutableStateOf<ToolApproval?>(null) }
+    var submitting by remember { mutableStateOf(false) }
+    var generation by remember { mutableIntStateOf(0) }
+    var issue by remember { mutableStateOf<String?>(null) }
+    var pollFailed by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+    // Restart polling after a decision so stale in-flight results cannot reopen the old dialog.
+    LaunchedEffect(path, submitting, generation) {
+        if (submitting) return@LaunchedEffect
+        val current = generation
+        while (isActive) {
+            try {
+                val first = JSONArray(orcaCall(path, chatRequest("approvals"))).optJSONObject(0)
+                if (current != generation) return@LaunchedEffect
+                val next = first?.let {
+                    val choices = it.optJSONArray("permissions") ?: JSONArray()
+                    ToolApproval(it.getString("id"), it.getString("session_id"), it.getString("name"),
+                        it.getString("detail"), it.optJSONObject("plugin")?.getString("input"),
+                        List(choices.length()) { index -> choices.getString(index) })
+                }
+                if (pending?.id != next?.id) issue = null
+                pending = next
+                pollFailed = false
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                pollFailed = true
+            }
+            delay(if (pollFailed) 2000L else 600L)
+        }
+    }
+    val request = pending
+    if (request == null) {
+        if (pollFailed) Box(Modifier.fillMaxWidth().safeDrawingPadding().padding(12.dp)) {
+            Surface(color = MaterialTheme.colorScheme.errorContainer, shape = MaterialTheme.shapes.medium) {
+                Text("无法获取工具审批，正在重试。", Modifier.padding(12.dp))
+            }
+        }
+        return
+    }
+    var selected by remember(request.id) { mutableStateOf(emptySet<String>()) }
+    fun decide(allow: Boolean) {
+        if (submitting || pending?.id != request.id) return
+        submitting = true
+        generation++
+        issue = null
+        scope.launch {
+            try {
+                val approved = if (allow) JSONArray(selected.toList()) else JSONArray()
+                orcaCall(path, chatRequest("decide", "id" to request.id, "allow" to allow, "approved" to approved))
+                pending = null
+            } catch (e: Exception) { issue = chatError(e) }
+            finally { submitting = false }
+        }
+    }
+    key(request.id) {
+        AlertDialog(onDismissRequest = { decide(false) }, properties = DialogProperties(dismissOnClickOutside = false),
+            title = { Text("允许此次工具调用？") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(request.name, fontWeight = FontWeight.Bold)
+                    Text("会话编号 ${request.session}", color = chatMuted, style = MaterialTheme.typography.bodySmall)
+                    Text(request.detail)
+                    request.input?.let { input ->
+                        Text("提交给插件的内容（JSON 字符串）", fontWeight = FontWeight.Bold)
+                        Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.small) {
+                            Text(JSONObject.quote(input), Modifier.fillMaxWidth().padding(10.dp))
+                        }
+                        if (request.permissions.isNotEmpty()) Text("勾选本次允许的权限", fontWeight = FontWeight.Bold)
+                        request.permissions.forEach { permission ->
+                            val checked = permission in selected
+                            Row(Modifier.fillMaxWidth().clickable(enabled = !submitting) {
+                                selected = if (checked) selected - permission else selected + permission
+                            }, verticalAlignment = Alignment.CenterVertically) {
+                                Checkbox(checked = checked, onCheckedChange = null, enabled = !submitting)
+                                Text(when (permission) {
+                                    "kv" -> "读写插件独立存储"
+                                    "config" -> "读取插件设置"
+                                    else -> "联网访问 " + permission.removePrefix("net:")
+                                }, Modifier.padding(8.dp))
+                            }
+                        }
+                    }
+                    Text("仅适用于本次调用。超时或按返回键将拒绝。", color = chatMuted)
+                    if (pollFailed) Text("审批状态暂时无法更新。", color = MaterialTheme.colorScheme.error)
+                    issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                }
+            },
+            dismissButton = { TextButton(onClick = { decide(false) }, enabled = !submitting) { Text("拒绝") } },
+            confirmButton = { TextButton(onClick = { decide(true) }, enabled = !submitting && !pollFailed) { Text("允许一次") } })
+    }
+}
+
+@Composable
+private fun PeopleSettings(path: String) {
+    val scope = rememberCoroutineScope()
+    val fields = mapOf("qq" to "主人 QQ 号", "wechat" to "微信号", "bilibili_uid" to "哔哩哔哩 UID",
+        "phone" to "手机号", "address" to "住址", "birthday" to "生日（YYYY-MM-DD）")
+    val values = remember(path) { mutableStateMapOf<String, String>() }
+    var revision by remember(path) { mutableStateOf<Long?>(null) }
+    var enabled by remember { mutableStateOf(true) }
+    var share by remember { mutableStateOf(false) }
+    var pauseQQ by remember(path) { mutableStateOf(false) }
+    var transientQQ by remember(path) { mutableStateOf(false) }
+    var allow by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    fun update(save: Boolean) {
+        if (busy) return
+        busy = true
+        scope.launch {
+            try {
+                val ids = allow.split(Regex("[,，、\\s]+")).filter { it.isNotBlank() }.distinct()
+                val req = if (save) chatRequest("save_people", "owner" to JSONObject(values.mapValues { it.value.trim() }),
+                    "qq_paused" to pauseQQ, "qq_transient" to transientQQ,
+                    "qq_allowlist" to JSONArray(ids), "share_owner" to share, "enabled" to enabled, "revision" to revision)
+                    else chatRequest("get_people")
+                val cfg = JSONObject(orcaCall(path, req))
+                revision = cfg.getLong("revision")
+                enabled = cfg.getBoolean("enabled")
+                share = cfg.getBoolean("share_owner")
+                pauseQQ = cfg.getBoolean("qq_paused")
+                transientQQ = cfg.getBoolean("qq_transient")
+                val list = cfg.getJSONArray("qq_allowlist")
+                allow = List(list.length()) { list.getString(it) }.joinToString(", ")
+                fields.keys.forEach { values[it] = cfg.getJSONObject("owner").string(it) }
+                status = if (save) "人物设置已保存" else ""
+            } catch (e: Exception) { status = chatError(e) }
+            finally { busy = false }
+        }
+    }
+    LaunchedEffect(path) { update(false) }
+    ChatCard {
+        Text("主人与人物记忆", fontWeight = FontWeight.Bold)
+        Text("应用内直接对话默认为主人。QQ 按消息发送者识别，外部聊天不会附带主人资料。", color = chatMuted)
+        if (revision != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("本地自动总结", Modifier.weight(1f))
+                Switch(enabled, { enabled = it; status = "" }, enabled = !busy)
+            }
+            Text("每天将前一天的摘要压缩至约 30%，保留聊天原文。关闭会清除自动摘要，重开可从历史重建。", color = chatMuted)
+            OutlinedTextField(allow, { allow = it; status = "" }, Modifier.fillMaxWidth(), enabled = !busy,
+                label = { Text("仅记住这些 QQ 号") }, supportingText = { Text("多个用逗号分隔；留空记住全部。应用主人单独保留。") })
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("暂停全部 QQ 人物记忆与历史召回", Modifier.weight(1f))
+                Switch(pauseQQ, { pauseQQ = it; status = "" }, enabled = !busy)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("名单外的新消息仅用于本轮，不保存对话原文", Modifier.weight(1f))
+                Switch(transientQQ, { transientQQ = it; status = "" }, enabled = !busy)
+            }
+            Text("仅本轮使用文字回复，关闭时名单外仅存档。暂停 QQ 记忆期间，所有 QQ 都按名单外处理。已有存档不会被删除。", color = chatMuted)
+            fields.forEach { (key, label) ->
+                OutlinedTextField(values[key].orEmpty(), { values[key] = it; status = "" }, Modifier.fillMaxWidth(),
+                    enabled = !busy, singleLine = true, label = { Text(label) })
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("应用内对话时将以上资料发给模型", Modifier.weight(1f))
+                Switch(share, { share = it; status = "" }, enabled = !busy)
+            }
+        }
+        if (status.isNotBlank()) Text(status)
+        Row {
+            FilledTonalButton(onClick = { update(true) }, enabled = !busy && revision != null) { Text("保存人物设置") }
+            TextButton(onClick = { update(false) }, enabled = !busy) { Text("重新读取") }
+        }
+    }
+}

@@ -1,0 +1,88 @@
+name: Signed Android release
+
+on:
+  push:
+    tags:
+      - "v*-build[0-9]*"
+
+permissions:
+  contents: write
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Install Android and Rust targets
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+          rustup target add aarch64-linux-android x86_64-linux-android i686-linux-android
+          cargo install cargo-ndk --locked --version 4.1.2 --root target/tools
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37" "build-tools;37.0.0" "ndk;28.2.13676358"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
+      - name: Build signed Android release
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -eu
+          test -n "$ANDROID_KEYSTORE_BASE64"
+          test -n "$ANDROID_KEYSTORE_PASSWORD"
+          test -n "$ANDROID_KEY_ALIAS"
+          test -n "$ANDROID_KEY_PASSWORD"
+          echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
+          trap 'rm -f android/app/release-keystore.jks' EXIT
+          cd android
+          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+      - name: Prepare checksummed release metadata
+        id: package
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p release
+          cp android/app/build/outputs/apk/release/app-release.apk release/blue-orca-home-android.apk
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          import re
+          tag = os.environ["TAG"]
+          match = re.search(r"-build([1-9][0-9]{0,9})$", tag)
+          if not match:
+              raise SystemExit("Release tag must end in -build<versionCode>.")
+          gradle = json.loads(Path("android/app/build/outputs/apk/release/output-metadata.json").read_text(encoding="utf-8"))
+          apk_version = gradle["elements"][0]["versionCode"]
+          if apk_version != int(match.group(1)):
+              raise SystemExit(f"Tag versionCode {match.group(1)} does not match APK versionCode {apk_version}.")
+          apk = Path("release/blue-orca-home-android.apk")
+          digest = hashlib.sha256(apk.read_bytes()).hexdigest()
+          metadata = {
+              "packageName": "com.blueorca.home",
+              "versionName": gradle["elements"][0]["versionName"],
+              "versionCode": apk_version,
+              "apk": apk.name,
+              "sha256": digest,
+          }
+          Path("release/update.json").write_text(json.dumps(metadata, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          Path("release/SHA256SUMS.txt").write_text(f"{digest}  {apk.name}\n", encoding="ascii")
+          PY
+          echo "version=$TAG" >> "$GITHUB_OUTPUT"
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: 大肥鱼之家 ${{ steps.package.outputs.version }}
+          generate_release_notes: true
+          files: |
+            release/blue-orca-home-android.apk
+            release/update.json
+            release/SHA256SUMS.txt
