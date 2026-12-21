@@ -55,6 +55,6 @@ jobs:
           cargo install cargo-ndk --locked --version 4.1.2 --root target/tools
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-      - run: sh ./gradlew --no-daemon :app:testDebugUnitTest
+      - run: bash ./gradlew --no-daemon :app:testDebugUnitTest
         working-directory: android
       - run: python tools/package_release.py android

@@ -45,7 +45,7 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
           trap 'rm -f android/app/release-keystore.jks' EXIT
           cd android
-          ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
+          bash ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleRelease
       - name: Prepare checksummed release metadata
         id: package
         env:
