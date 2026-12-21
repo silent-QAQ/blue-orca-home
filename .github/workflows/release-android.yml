@@ -21,6 +21,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "17"
+      - name: Apply AGP 9 compatible ProGuard defaults to Termux libraries
+        run: |
+          sed -i 's/proguard-android\.txt/proguard-android-optimize.txt/g' \
+            termux-app/terminal-emulator/build.gradle termux-app/terminal-view/build.gradle
       - name: Install Android and Rust targets
         run: |
           rustup toolchain install stable --profile minimal
