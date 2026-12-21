@@ -49,7 +49,7 @@ jobs:
           echo "$ANDROID_KEYSTORE_BASE64" | base64 --decode > android/app/release-keystore.jks
           trap 'rm -f android/app/release-keystore.jks' EXIT
           cd android
-          export ORCA_KEYSTORE_PATH=app/release-keystore.jks
+          export ORCA_KEYSTORE_PATH=release-keystore.jks
           export ORCA_KEYSTORE_PASSWORD="$ANDROID_KEYSTORE_PASSWORD"
           export ORCA_KEY_ALIAS="$ANDROID_KEY_ALIAS"
           export ORCA_KEY_PASSWORD="$ANDROID_KEY_PASSWORD"
