@@ -25,6 +25,7 @@ private data class AccountState(
     val quota: String = "",
     val hasKey: Boolean = false,
     val server: String = "",
+    val selectedGroup: String = "",
 )
 
 private fun AccountState(json: JSONObject): AccountState {
@@ -36,6 +37,7 @@ private fun AccountState(json: JSONObject): AccountState {
         quota = json.opt("quota")?.toString().orEmpty(),
         hasKey = json.optBoolean("has_key"),
         server = json.string("server"),
+        selectedGroup = json.string("selected_group"),
     )
 }
 
@@ -53,6 +55,7 @@ internal fun AccountPage(path: String, exit: () -> Unit) {
     var confirmReset by remember { mutableStateOf(false) }
     var confirmLogout by remember { mutableStateOf(false) }
     var remoteModels by remember { mutableStateOf<List<String>?>(null) }
+    var groups by remember { mutableStateOf<List<String>>(emptyList()) }
 
     fun run(op: String, extra: Map<String, Any?> = emptyMap(), after: (JSONObject) -> Unit = {}) {
         if (busy) return
@@ -79,6 +82,12 @@ internal fun AccountPage(path: String, exit: () -> Unit) {
         scope.launch {
             try {
                 state = AccountState(JSONObject(orcaCall(path, chatRequest("account_status"))))
+                if (state.loggedIn) {
+                    val rows = org.json.JSONArray(orcaCall(path, chatRequest("account_groups")))
+                    groups = rows.let {
+                        List(it.length()) { index -> it.optString(index) }
+                    }
+                } else groups = emptyList()
             } catch (e: Exception) {
                 issue = chatError(e)
             } finally {
@@ -111,6 +120,16 @@ internal fun AccountPage(path: String, exit: () -> Unit) {
                         color = chatMuted, style = MaterialTheme.typography.bodySmall)
                     Text("账号：${state.username}")
                     Text("分组：${state.group.ifBlank { "-" }}　额度：${state.quota.ifBlank { "-" }}")
+                    if (groups.isNotEmpty()) {
+                        ChatChoice("模型列表分组", state.selectedGroup, groups.map { it to it }, !busy) { group ->
+                            run("account_select_group", mapOf("group" to group)) {
+                                remoteModels = null
+                                message = "已切换到 $group，导入 ${it.optInt("models_imported")} 个模型"
+                            }
+                        }
+                        Text("此选项只筛选并同步模型列表。实际调用仍由 API 密钥所属分组决定。",
+                            color = chatMuted, style = MaterialTheme.typography.bodySmall)
+                    }
                     Text(if (state.hasKey) "API 密钥：已自动创建并启用" else "API 密钥：尚未创建",
                         color = if (state.hasKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
                     HorizontalDivider(Modifier.padding(vertical = 4.dp))
@@ -143,7 +162,7 @@ internal fun AccountPage(path: String, exit: () -> Unit) {
             } else {
                 ChatCard {
                     Text("登录大肥鱼账号", fontWeight = FontWeight.Bold)
-                    Text("使用 api.dafeiyu.bond 的账号直接登录。登录后将自动创建专属 API 密钥、配置模型连接并导入可用模型，无需手动填写密钥。",
+                    Text("使用 api.mcour.homes:26555 的账号直接登录。登录后将自动创建专属 API 密钥、配置模型连接并导入可用模型，无需手动填写密钥。",
                         color = chatMuted, style = MaterialTheme.typography.bodySmall)
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         FilterChip(registering, { registering = false; issue = null }, enabled = !busy,

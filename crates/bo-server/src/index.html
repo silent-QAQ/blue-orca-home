@@ -244,8 +244,10 @@
       </form>
       <form id="accountForm" autocomplete="off">
         <h3>大肥鱼共用账号</h3>
-        <small>直接使用 api.dafeiyu.bond 的账号登录，自动创建并保存本机 API 密钥，同步可用模型。</small>
+        <small>直接使用 api.mcour.homes:26555 的账号登录，自动创建并保存本机 API 密钥，同步可用模型。</small>
         <p id="accountInfo"></p>
+        <label>模型列表分组<select id="accountGroup" disabled><option value="">登录后读取可用分组</option></select></label>
+        <small>此选项只筛选并同步模型列表。实际调用仍由 API 密钥所属分组决定。</small>
         <label>用户名<input id="accountUsername" maxlength="80" autocomplete="username" required></label>
         <label>密码<input id="accountPassword" type="password" maxlength="256" autocomplete="current-password" required></label>
         <label>邮箱（仅注册时可选）<input id="accountEmail" type="email" maxlength="120" autocomplete="email"></label>

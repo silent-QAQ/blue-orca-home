@@ -32,11 +32,18 @@ fn field<'a>(req: &'a Value, k: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("请检查字段 {k}"))
 }
 fn connect(dir: &Path, id: &str, key: &dyn Platform) -> Result<Endpoint, String> {
-    let p = providers::list(dir)
-        .map_err(|_| "读取连接失败")?
-        .into_iter()
-        .find(|p| p.id == id && p.enabled)
-        .ok_or("连接已停用或不存在")?;
+    let p = if id == account::PROVIDER_ID {
+        account::managed_provider(dir, key, false)?
+    } else {
+        providers::list(dir)
+            .map_err(|_| "读取连接失败")?
+            .into_iter()
+            .find(|p| p.id == id && p.enabled)
+            .ok_or("连接已停用或不存在")?
+    };
+    if !p.enabled {
+        return Err("连接已停用或不存在".into());
+    }
     if !matches!(p.protocol.as_str(), "openai-compatible" | "openai") {
         return Err("当前仅支持 OpenAI 兼容协议".into());
     }

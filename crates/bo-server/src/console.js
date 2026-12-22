@@ -518,11 +518,39 @@ for (const id of ['setup','settings']) on(id,'click', async () => {
 async function accountStatus() {
   const info = await command('account_status');
   const user = info.user || {};
+  const groupSelect = $('accountGroup');
+  if (info.logged_in) {
+    const groups = await command('account_groups');
+    groupSelect.replaceChildren(...groups.map(group => {
+      const option = document.createElement('option');
+      option.value = group;
+      option.textContent = group;
+      return option;
+    }));
+    groupSelect.value = info.selected_group || '';
+    groupSelect.disabled = groups.length === 0;
+  } else {
+    groupSelect.replaceChildren(new Option('登录后读取可用分组', ''));
+    groupSelect.disabled = true;
+  }
   $('accountInfo').textContent = info.logged_in
     ? `已登录：${user.username || ''} · 分组 ${info.group || '-'} · 额度 ${info.quota ?? '-'} · ${info.has_key ? 'API 密钥已自动配置' : '尚未创建密钥'}`
     : '尚未登录大肥鱼共用账号';
   return info;
 }
+on('accountGroup','change', async () => {
+  const group = $('accountGroup').value;
+  if (!group) return;
+  $('accountGroup').disabled = true;
+  try {
+    await accountAction('account_select_group', {group});
+  } catch (error) {
+    notice(error.message || '切换模型分组失败', true);
+    await accountStatus();
+  } finally {
+    $('accountGroup').disabled = false;
+  }
+});
 async function accountAction(op, extra = {}) {
   const username = $('accountUsername').value.trim();
   const password = $('accountPassword').value;
@@ -541,7 +569,8 @@ async function accountAction(op, extra = {}) {
   await accountStatus();
   notice(op === 'account_login' || op === 'account_register'
     ? `已登录并自动配置，导入 ${result.models_imported || 0} 个模型`
-    : op === 'account_ensure_key' ? '已重新创建并保存 API 密钥' : '账号与模型已同步');
+    : op === 'account_ensure_key' ? '已重新创建并保存 API 密钥'
+    : op === 'account_select_group' ? `已切换分组，导入 ${result.models_imported || 0} 个模型` : '账号与模型已同步');
 }
 on('accountLogin','click', () => accountAction('account_login'));
 on('accountRegister','click', () => accountAction('account_register'));

@@ -9,6 +9,7 @@ pub const ACCESS_TOKEN: &str = "access_token";
 pub const REFRESH_TOKEN: &str = "refresh_token";
 const PROFILE_KEY: &str = "account_profile_json";
 const SERVER_KEY: &str = "account_server";
+const GROUP_KEY: &str = "account_selected_group";
 
 fn db(dir: &Path) -> Result<rusqlite::Connection, Error> {
     let db = open(dir)?;
@@ -67,6 +68,14 @@ fn clear_setting(dir: &Path, key: &str) -> Result<(), Error> {
 
 pub fn server(dir: &Path) -> Result<Option<String>, Error> {
     setting(dir, SERVER_KEY)
+}
+
+pub fn selected_group(dir: &Path) -> Result<Option<String>, Error> {
+    setting(dir, GROUP_KEY)
+}
+
+pub fn set_selected_group(dir: &Path, group: &str) -> Result<(), Error> {
+    set_setting(dir, GROUP_KEY, group)
 }
 
 pub fn set_server(dir: &Path, server: &str) -> Result<(), Error> {

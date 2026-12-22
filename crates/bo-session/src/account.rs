@@ -1,4 +1,4 @@
-//! Shared-account client for api.dafeiyu.bond (new-api protocol).
+//! Shared-account client for api.mcour.homes (new-api protocol).
 //! Uses the same credentials as the web console and provisions an application
 //! API key automatically so chat/drawing/TTS/STT work without manual setup.
 use crate::Platform;
@@ -14,9 +14,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub const SERVER: &str = "https://api.dafeiyu.bond";
-const API_BASE: &str = "https://api.dafeiyu.bond/v1";
-const PROVIDER_ID: &str = "dafeiyu_account";
+pub const SERVER: &str = "https://api.mcour.homes:26555";
+const API_BASE: &str = "https://api.mcour.homes:26555/v1";
+const LEGACY_SERVER: &str = "https://api.dafeiyu.bond";
+pub(crate) const PROVIDER_ID: &str = "dafeiyu_account";
 const TOKEN_NAME: &str = "大肥鱼之家自动密钥";
 const REFRESH_COOKIE: &str = "new_api_refresh";
 const MAX_MODELS: usize = 200;
@@ -29,12 +30,12 @@ fn client() -> Result<Client, String> {
         .map_err(|_| "无法初始化网络客户端".into())
 }
 
-fn aad(field: &str) -> Vec<u8> {
-    format!("bo-account-v1\0{}\0{}", SERVER, field).into_bytes()
+fn aad(server: &str, field: &str) -> Vec<u8> {
+    format!("bo-account-v1\0{}\0{}", server, field).into_bytes()
 }
 
 fn seal_token(key: &dyn Platform, field: &str, plain: &str) -> Result<Vec<u8>, String> {
-    key.seal(aad(field), plain.as_bytes().to_vec())
+    key.seal(aad(SERVER, field), plain.as_bytes().to_vec())
         .filter(|bytes| !bytes.is_empty())
         .ok_or_else(|| "系统密钥不可用，未能保存账号凭据".into())
 }
@@ -43,13 +44,19 @@ fn unseal_token(
     key: &dyn Platform,
     field: &str,
     cipher: Vec<u8>,
-) -> Result<Zeroizing<String>, String> {
-    let bytes = key
-        .decrypt(aad(field), cipher)
-        .filter(|b| !b.is_empty())
-        .ok_or_else(|| "账号凭据无法解密，请重新登录".to_owned())?;
+) -> Result<(Zeroizing<String>, bool), String> {
+    let (bytes, migrated) = if let Some(bytes) = key.decrypt(aad(SERVER, field), cipher.clone()) {
+        (bytes, false)
+    } else if let Some(bytes) = key.decrypt(aad(LEGACY_SERVER, field), cipher) {
+        (bytes, true)
+    } else {
+        return Err("账号凭据无法解密，请重新登录".into());
+    };
+    if bytes.is_empty() {
+        return Err("账号凭据无法解密，请重新登录".into());
+    }
     let text = String::from_utf8(bytes).map_err(|_| "账号凭据无效，请重新登录".to_owned())?;
-    Ok(Zeroizing::new(text))
+    Ok((Zeroizing::new(text), migrated))
 }
 
 fn stored_token(
@@ -58,7 +65,14 @@ fn stored_token(
     field: &str,
 ) -> Result<Option<Zeroizing<String>>, String> {
     match account::secret(dir, field).map_err(|_| "读取账号凭据失败".to_owned())? {
-        Some(cipher) => unseal_token(key, field, cipher).map(Some),
+        Some(cipher) => {
+            let (token, migrated) = unseal_token(key, field, cipher)?;
+            if migrated {
+                account::put_secret(dir, field, &seal_token(key, field, &token)?)
+                    .map_err(|_| "无法迁移账号凭据，请重新登录".to_owned())?;
+            }
+            Ok(Some(token))
+        }
         None => Ok(None),
     }
 }
@@ -208,6 +222,30 @@ async fn authed_get(
     Err("登录已过期，请重新登录".into())
 }
 
+async fn user_models(
+    client: &Client,
+    dir: &Path,
+    key: &dyn Platform,
+    group: &str,
+) -> Result<Vec<Value>, String> {
+    let group = group.trim();
+    if group.is_empty() || group.len() > 128 || group.chars().any(char::is_control) {
+        return Err("请选择有效的中转站分组".into());
+    }
+    let token = access_token(client, dir, key).await?;
+    let response = client
+        .request(Method::GET, format!("{SERVER}/api/user/models"))
+        .bearer_auth(token.as_str())
+        .query(&[("group", group)])
+        .send()
+        .await
+        .map_err(|_| "无法读取中转站模型列表".to_owned())?;
+    Ok(envelope(response).await?["data"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default())
+}
+
 fn status(dir: &Path) -> Result<Value, String> {
     let profile = account::profile(dir).map_err(|_| "读取账号信息失败".to_owned())?;
     let logged_in = profile.as_ref().is_some_and(|p| p["user"].is_object())
@@ -233,10 +271,17 @@ fn status(dir: &Path) -> Result<Value, String> {
         "provider_id": PROVIDER_ID,
         "provider_base_url": API_BASE,
         "key_name": TOKEN_NAME,
+        "selected_group": account::selected_group(dir)
+            .map_err(|_| "读取账号分组失败".to_owned())?
+            .unwrap_or_default(),
     }))
 }
 
-fn managed_provider(dir: &Path) -> Result<Provider, String> {
+pub(crate) fn managed_provider(
+    dir: &Path,
+    key: &dyn Platform,
+    activate: bool,
+) -> Result<Provider, String> {
     let mut p = providers::list(dir)
         .map_err(|_| "读取连接失败".to_owned())?
         .into_iter()
@@ -251,13 +296,34 @@ fn managed_provider(dir: &Path) -> Result<Provider, String> {
             revision: 0,
             has_key: false,
         });
-    if p.revision == 0 || !p.enabled || p.base_url != API_BASE || p.protocol != "openai-compatible"
+    if p.revision == 0
+        || (activate && !p.enabled)
+        || p.base_url != API_BASE
+        || p.protocol != "openai-compatible"
     {
         if p.revision > 0 {
-            p.enabled = true;
+            let cipher = providers::sealed_key(dir, &p.id, p.revision)
+                .map_err(|_| "连接已变更，请刷新后重试".to_owned())?;
+            let secret = cipher
+                .map(|cipher| {
+                    key.decrypt(provider_context(&p), cipher)
+                        .filter(|bytes| !bytes.is_empty())
+                        .ok_or_else(|| "旧版大肥鱼密钥无法解密，请重新同步账号".to_owned())
+                })
+                .transpose()?;
+            p.enabled = p.enabled || activate;
             p.base_url = API_BASE.into();
             p.protocol = "openai-compatible".into();
-            providers::save(dir, &p, SecretUpdate::Keep)
+            let change = secret
+                .map(|secret| {
+                    key.seal(provider_context(&p), secret)
+                        .filter(|bytes| !bytes.is_empty())
+                        .ok_or_else(|| "系统密钥不可用，无法迁移 API 密钥".to_owned())
+                        .map(SecretUpdate::Replace)
+                })
+                .transpose()?
+                .unwrap_or(SecretUpdate::Keep);
+            providers::save(dir, &p, change)
                 .map_err(|_| "无法更新大肥鱼连接，请重新填写密钥".to_owned())?;
         } else {
             providers::save(dir, &p, SecretUpdate::Keep)
@@ -354,28 +420,33 @@ async fn provision(
     dir: &Path,
     key: &dyn Platform,
     force_key: bool,
+    group: &str,
 ) -> Result<Value, String> {
-    let p = managed_provider(dir)?;
+    let group = group.trim();
+    if group.is_empty() || group.len() > 128 || group.chars().any(char::is_control) {
+        return Err("请选择有效的中转站分组".into());
+    }
+    let models = user_models(client, dir, key, group).await?;
+    let p = managed_provider(dir, key, true)?;
     let cipher = providers::sealed_key(dir, &p.id, p.revision)
         .map_err(|_| "连接已变更，请刷新后重试".to_owned())?;
     let key_created = force_key || cipher.is_none();
-    if key_created {
+    {
         let secret = remote_key(client, dir, key, force_key).await?;
-        let sealed = key
-            .seal(provider_context(&p), secret.into_bytes())
-            .ok_or("系统密钥不可用，未能保存 API 密钥")?;
-        let updated = providers::list(dir)
-            .map_err(|_| "读取连接失败".to_owned())?
-            .into_iter()
-            .find(|row| row.id == p.id)
-            .ok_or("连接不存在")?;
-        providers::save(dir, &updated, SecretUpdate::Replace(sealed))
-            .map_err(|_| "无法保存自动创建的密钥".to_owned())?;
+        if key_created || force_key {
+            let sealed = key
+                .seal(provider_context(&p), secret.into_bytes())
+                .ok_or("系统密钥不可用，未能保存 API 密钥")?;
+            let updated = providers::list(dir)
+                .map_err(|_| "读取连接失败".to_owned())?
+                .into_iter()
+                .find(|row| row.id == p.id)
+                .ok_or("连接不存在")?;
+            providers::save(dir, &updated, SecretUpdate::Replace(sealed))
+                .map_err(|_| "无法保存自动创建的密钥".to_owned())?;
+        }
     }
-    let models = authed_get(client, dir, key, "/api/user/models").await?["data"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
+    account::set_selected_group(dir, group).map_err(|_| "无法保存中转站分组".to_owned())?;
     let mut imported = 0usize;
     let mut names = Vec::new();
     for model in models.iter().take(MAX_MODELS) {
@@ -424,6 +495,34 @@ pub fn command(dir: &Path, req: &Value, key: &dyn Platform) -> Result<Value, Str
     let op = req["op"].as_str().unwrap_or_default();
     match op {
         "account_status" => status(dir),
+        "account_groups" => run(async {
+            let client = client()?;
+            let data = authed_get(&client, dir, key, "/api/user/self/groups").await?;
+            let groups = data["data"]
+                .as_object()
+                .ok_or("中转站未返回可用分组")?
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            Ok(json!(groups))
+        }),
+        "account_select_group" => {
+            let group = req["group"].as_str().unwrap_or("").trim().to_owned();
+            if group.is_empty() || group.len() > 128 || group.chars().any(char::is_control) {
+                return Err("请选择有效的中转站分组".into());
+            }
+            run(async {
+                let client = client()?;
+                let data = authed_get(&client, dir, key, "/api/user/self/groups").await?;
+                if !data["data"]
+                    .as_object()
+                    .is_some_and(|groups| groups.contains_key(&group))
+                {
+                    return Err("该分组不可用或无权访问".into());
+                }
+                provision(&client, dir, key, false, &group).await
+            })
+        }
         "account_login" | "account_register" => {
             let username = req["username"].as_str().unwrap_or("").trim().to_owned();
             let password = req["password"].as_str().unwrap_or("").to_owned();
@@ -474,7 +573,23 @@ pub fn command(dir: &Path, req: &Value, key: &dyn Platform) -> Result<Value, Str
                     &data["user"],
                     data["access_expires_at"].clone(),
                 )?;
-                provision(&client, dir, key, false).await
+                let group_data = authed_get(&client, dir, key, "/api/user/self/groups").await?;
+                let groups = group_data["data"]
+                    .as_object()
+                    .ok_or("中转站未返回可用分组")?;
+                let group = account::selected_group(dir)
+                    .ok()
+                    .flatten()
+                    .filter(|selected| groups.contains_key(selected))
+                    .or_else(|| {
+                        data["user"]["group"]
+                            .as_str()
+                            .filter(|candidate| groups.contains_key(*candidate))
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| groups.keys().next().cloned())
+                    .ok_or("账号没有可用的中转站分组")?;
+                provision(&client, dir, key, false, &group).await
             })
         }
         "account_sync" | "account_ensure_key" => {
@@ -489,7 +604,23 @@ pub fn command(dir: &Path, req: &Value, key: &dyn Platform) -> Result<Value, Str
                     &json!({"server": SERVER, "user": data, "access_expires_at": expires}),
                 )
                 .map_err(|_| "保存账号信息失败".to_owned())?;
-                provision(&client, dir, key, force).await
+                let group_data = authed_get(&client, dir, key, "/api/user/self/groups").await?;
+                let groups = group_data["data"]
+                    .as_object()
+                    .ok_or("中转站未返回可用分组")?;
+                let group = account::selected_group(dir)
+                    .ok()
+                    .flatten()
+                    .filter(|selected| groups.contains_key(selected))
+                    .or_else(|| {
+                        data["group"]
+                            .as_str()
+                            .filter(|candidate| groups.contains_key(*candidate))
+                            .map(str::to_owned)
+                    })
+                    .or_else(|| groups.keys().next().cloned())
+                    .ok_or("账号没有可用的中转站分组")?;
+                provision(&client, dir, key, force, &group).await
             })
         }
         "account_api" => {
@@ -508,11 +639,10 @@ pub fn command(dir: &Path, req: &Value, key: &dyn Platform) -> Result<Value, Str
             run(async {
                 let client = client()?;
                 if path.starts_with("/v1/") {
-                    let p = providers::list(dir)
-                        .map_err(|_| "读取连接失败".to_owned())?
-                        .into_iter()
-                        .find(|p| p.id == PROVIDER_ID)
-                        .ok_or("尚未创建密钥")?;
+                    let p = managed_provider(dir, key, false)?;
+                    if !p.enabled {
+                        return Err("连接已停用，请先同步账号".into());
+                    }
                     let cipher = providers::sealed_key(dir, &p.id, p.revision)
                         .map_err(|_| "连接已变更".to_owned())?
                         .ok_or("尚未创建密钥")?;
@@ -528,6 +658,12 @@ pub fn command(dir: &Path, req: &Value, key: &dyn Platform) -> Result<Value, Str
                         .await
                         .map_err(|_| "无法连接大肥鱼中转站".to_owned())?;
                     return envelope(response).await;
+                }
+                if path == "/api/user/models" {
+                    let group = account::selected_group(dir)
+                        .map_err(|_| "读取账号分组失败".to_owned())?
+                        .ok_or("请先选择中转站分组")?;
+                    return Ok(json!({"data": user_models(&client, dir, key, &group).await?}));
                 }
                 authed_get(&client, dir, key, path).await
             })
@@ -556,5 +692,107 @@ pub fn command(dir: &Path, req: &Value, key: &dyn Platform) -> Result<Value, Str
             status(dir)
         }
         _ => Err("未知账号操作".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct TestPlatform {
+        sealed_contexts: Mutex<Vec<Vec<u8>>>,
+        decrypted_contexts: Mutex<Vec<Vec<u8>>>,
+        accepted_contexts: Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl TestPlatform {
+        fn accepting(context: Vec<u8>) -> Self {
+            Self {
+                sealed_contexts: Mutex::new(Vec::new()),
+                decrypted_contexts: Mutex::new(Vec::new()),
+                accepted_contexts: Mutex::new(vec![context]),
+            }
+        }
+    }
+
+    impl Platform for TestPlatform {
+        fn decrypt(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>> {
+            if envelope != vec![1; 45] || !self.accepted_contexts.lock().unwrap().contains(&context)
+            {
+                return None;
+            }
+            self.decrypted_contexts.lock().unwrap().push(context);
+            Some(b"synthetic-key".to_vec())
+        }
+
+        fn seal(&self, context: Vec<u8>, plaintext: Vec<u8>) -> Option<Vec<u8>> {
+            if plaintext != b"synthetic-key" {
+                return None;
+            }
+            self.sealed_contexts.lock().unwrap().push(context);
+            self.accepted_contexts
+                .lock()
+                .unwrap()
+                .push(self.sealed_contexts.lock().unwrap().last()?.clone());
+            Some(vec![1; 45])
+        }
+    }
+
+    #[test]
+    fn managed_provider_migrates_legacy_url_and_preserves_disabled_state() {
+        let dir = tempfile::tempdir().unwrap();
+        bo_storage::initialize(dir.path()).unwrap();
+        let old = Provider {
+            id: PROVIDER_ID.into(),
+            name: "大肥鱼中转站".into(),
+            protocol: "openai-compatible".into(),
+            base_url: "https://api.dafeiyu.bond/v1".into(),
+            enabled: false,
+            timeout_seconds: 120,
+            revision: 0,
+            has_key: false,
+        };
+        providers::save(dir.path(), &old, SecretUpdate::Replace(vec![1; 45])).unwrap();
+
+        let platform = TestPlatform::accepting(provider_context(&old));
+        let migrated = managed_provider(dir.path(), &platform, false).unwrap();
+
+        assert_eq!(migrated.base_url, API_BASE);
+        assert!(!migrated.enabled);
+        assert!(migrated.has_key);
+        assert_eq!(
+            platform.decrypted_contexts.lock().unwrap().as_slice(),
+            &[provider_context(&old)]
+        );
+        assert_eq!(
+            platform.sealed_contexts.lock().unwrap().as_slice(),
+            &[provider_context(&migrated)]
+        );
+    }
+
+    #[test]
+    fn stored_account_token_is_resealed_under_the_new_server_namespace() {
+        let dir = tempfile::tempdir().unwrap();
+        bo_storage::initialize(dir.path()).unwrap();
+        account::put_secret(dir.path(), account::ACCESS_TOKEN, &[1; 45]).unwrap();
+        let platform = TestPlatform::accepting(aad(LEGACY_SERVER, account::ACCESS_TOKEN));
+
+        let token = stored_token(dir.path(), &platform, account::ACCESS_TOKEN)
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(token.as_str(), "synthetic-key");
+        assert_eq!(
+            platform.sealed_contexts.lock().unwrap().as_slice(),
+            &[aad(SERVER, account::ACCESS_TOKEN)]
+        );
+        assert_eq!(
+            stored_token(dir.path(), &platform, account::ACCESS_TOKEN)
+                .unwrap()
+                .unwrap()
+                .as_str(),
+            "synthetic-key"
+        );
     }
 }
