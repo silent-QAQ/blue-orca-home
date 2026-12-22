@@ -26,7 +26,7 @@ android {
         applicationId = "com.blueorca.home"
         minSdk = api
         targetSdk = 36
-        versionCode = providers.gradleProperty("orcaVersionCode").orElse("11").get().toInt().also {
+        versionCode = providers.gradleProperty("orcaVersionCode").orElse("12").get().toInt().also {
             require(it in 3..2_100_000_000) { "orcaVersionCode 必须高于已有的 v2 安装包" }
         }
         versionName = providers.gradleProperty("orcaVersionName").orElse("0.1.0").get()
