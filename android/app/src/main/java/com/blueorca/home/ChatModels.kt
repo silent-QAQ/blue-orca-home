@@ -68,6 +68,9 @@ internal fun ModelCenter(path: String, initialPurpose: String, openConnections: 
                         })
                 }
             }
+            Text("这里配置 API 连接、模型参数和各用途绑定；识图、绘图、语音及网页操作请到「媒体与联网」实际使用。",
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                color = chatMuted, style = MaterialTheme.typography.bodySmall)
             if (store.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
             val message = store.error ?: note
             if (message.isNotEmpty()) {

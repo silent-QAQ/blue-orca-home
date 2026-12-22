@@ -142,8 +142,10 @@ internal fun MediaPage(path: String, back: () -> Unit) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             SidebarButton()
             TextButton(onClick = back) { Text("返回") }
-            Text("媒体与联网", style = MaterialTheme.typography.titleLarge)
+            Text("媒体与联网", Modifier.weight(1f), style = MaterialTheme.typography.titleLarge)
         }
+        Text("在模型页配置连接和绑定；这里实际调用识图、绘图、语音、搜索与网页阅读。",
+            color = chatMuted, style = MaterialTheme.typography.bodySmall)
         Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
             for (next in MediaAction.entries) FilterChip(selected = next == action, enabled = !busy,
                 onClick = { switch(next) }, label = { Text(next.title) })

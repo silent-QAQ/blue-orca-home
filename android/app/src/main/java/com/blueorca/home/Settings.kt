@@ -36,8 +36,28 @@ internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: ()
         Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(scroll).padding(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             SettingsGroup("通用", listOf(AppPage.Preferences, AppPage.Privacy), open)
+            SettingsGroup("显示与壁纸", listOf(AppPage.Appearance), open)
             GithubUpdateSettings()
             SettingsGroup("应用信息", listOf(AppPage.About), open)
+        }
+    }
+}
+
+@Composable
+internal fun AppearanceSettings(back: () -> Unit) {
+    BackHandler { back() }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().imePadding().padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.widthIn(max = 580.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SidebarButton()
+            TextButton(onClick = back) { Text("返回设置") }
+            Text(AppPage.Appearance.title, Modifier.weight(1f), fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleLarge)
+        }
+        Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().weight(1f)
+            .verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Live2dSettings()
         }
     }
 }
@@ -226,7 +246,6 @@ internal fun ConversationSettings(path: String, back: () -> Unit) {
                     Text("保存以上对话设置")
                 }
                 PeopleSettings(path)
-                Live2dSettings()
             }
         }
     }

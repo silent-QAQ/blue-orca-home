@@ -60,15 +60,22 @@ internal fun Live2dSettings() {
         }
     }
     ChatCard {
+        Text("桌面与锁屏壁纸", style = androidx.compose.material3.MaterialTheme.typography.titleMedium,
+            fontWeight = androidx.compose.ui.text.font.FontWeight.Bold)
+        Text("点击下方按钮打开 Android 系统预览，再在系统页面选择设为桌面，或同时设为桌面和锁屏。",
+            color = chatMuted)
+        HorizontalDivider(Modifier.padding(vertical = 2.dp))
         Text("Live2D 形象与背景")
         Text("当前内置形象为大肥鱼；可替换背景图片。暂不支持导入其他 Cubism 模型包。", color = chatMuted)
         Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
-            Text("应用内显示 Live2D 并向聊天模型提供动作", Modifier.weight(1f))
+            Text("在聊天页显示 Live2D 并提供动作", Modifier.weight(1f))
             Switch(enabled, {
                 enabled = it
                 prefs.edit().putBoolean("enabled", it).apply()
             })
         }
+        Text("此开关控制应用内聊天形象，不影响系统壁纸设置。", color = chatMuted,
+            style = androidx.compose.material3.MaterialTheme.typography.bodySmall)
         Text("动作来自本机解析的动作参数清单。模型最多输出一个受限动作标记，由本地渲染器执行；服务端渠道不接收动作指令。", color = chatMuted)
         TextButton(onClick = { chooseBackground.launch(arrayOf("image/png", "image/jpeg", "image/webp")) },
             modifier = Modifier.fillMaxWidth()) { Text("选择背景图片（最多 16 MiB）") }
@@ -81,7 +88,7 @@ internal fun Live2dSettings() {
             } catch (_: Exception) {
                 status = "无法打开系统壁纸预览，请从系统壁纸列表选择“大肥鱼 Live2D”。"
             }
-        }, modifier = Modifier.fillMaxWidth()) { Text("设为桌面与锁屏 Live2D 壁纸") }
+        }, modifier = Modifier.fillMaxWidth()) { Text("打开系统壁纸预览与设置") }
         if (status.isNotBlank()) Text(status)
     }
 }
