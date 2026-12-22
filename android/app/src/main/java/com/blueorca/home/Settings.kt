@@ -37,8 +37,57 @@ internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: ()
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             SettingsGroup("通用", listOf(AppPage.Preferences, AppPage.Privacy), open)
             SettingsGroup("显示与壁纸", listOf(AppPage.Appearance), open)
+            BallSettings()
             GithubUpdateSettings()
             SettingsGroup("应用信息", listOf(AppPage.About), open)
+        }
+    }
+}
+
+@Composable
+private fun BallSettings() {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val home = (context.applicationContext as OrcaApplication).home
+    var issue by remember { mutableStateOf("") }
+    val notify = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission()
+    ) { ok ->
+        if (ok && context.canNotify()) home.setEnabled(BackgroundTask.Ball, true)
+        else issue = "请在后台运行与隐私中开启通知。"
+    }
+    fun enable() {
+        if (context.canNotify()) home.setEnabled(BackgroundTask.Ball, true)
+        else if (android.os.Build.VERSION.SDK_INT >= 33) notify.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+        else issue = "请在后台运行与隐私中开启通知。"
+    }
+    val overlay = androidx.activity.compose.rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult()
+    ) {
+        if (android.provider.Settings.canDrawOverlays(context)) enable()
+        else issue = "请允许大肥鱼之家显示在其他应用上层。"
+    }
+    ChatCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("悬浮球", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+            Switch(home.enabled(BackgroundTask.Ball), { on ->
+                issue = ""
+                if (!on) home.setEnabled(BackgroundTask.Ball, false)
+                else if (android.provider.Settings.canDrawOverlays(context)) enable()
+                else runCatching {
+                    overlay.launch(android.content.Intent(android.provider.Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        android.net.Uri.parse("package:${context.packageName}")))
+                }.onFailure { issue = "请在系统设置中允许悬浮窗。" }
+            })
+        }
+        Text("拖动调整位置，点按展开菜单。长按直接使用系统语音识别，识别后发给当前会话并朗读回复。隐藏后重新打开应用即可恢复。", color = chatMuted)
+        if (issue.isNotEmpty()) Text(issue, color = chatMuted)
+        Row {
+            VisualPicker(Visual.Ball, "更换球图标") { issue = "图标已更新" }
+            TextButton(onClick = {
+                context.visualFile(Visual.Ball).delete()
+                context.livePrefs().edit().putLong("ball_revision", System.nanoTime()).apply()
+                issue = ""
+            }) { Text("恢复默认图标") }
         }
     }
 }
@@ -54,6 +103,8 @@ internal fun AppearanceSettings(back: () -> Unit) {
             Text(AppPage.Appearance.title, Modifier.weight(1f), fontWeight = FontWeight.Bold,
                 style = MaterialTheme.typography.titleLarge)
         }
+        val home = (androidx.compose.ui.platform.LocalContext.current.applicationContext as OrcaApplication).home
+        if (home.visible) FishBackground(Modifier.widthIn(max = 580.dp).fillMaxWidth().fillMaxHeight(.28f), false, preview = true)
         Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().weight(1f)
             .verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {

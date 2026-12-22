@@ -82,7 +82,7 @@ internal fun PrivacySettings(home: HomeRuntime, back: () -> Unit) {
             ChatCard {
                 Text("后台运行", fontWeight = FontWeight.Bold)
                 Text("通知是用户可见的后台服务入口。常驻选项会让服务在没有聊天和渠道任务时继续显示通知，以提高进程存活机会；Android 或厂商仍可停止它。", color = chatMuted)
-                BackgroundTask.entries.forEach { task ->
+                BackgroundTask.entries.filter { it != BackgroundTask.Ball }.forEach { task ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(task.label, Modifier.weight(1f))
                         Switch(home.enabled(task), { enabled ->
@@ -110,7 +110,7 @@ internal fun PrivacySettings(home: HomeRuntime, back: () -> Unit) {
             }
             ChatCard {
                 Text("系统后台权限引导", fontWeight = FontWeight.Bold)
-                Text("这些特殊访问权限由系统管理，按需开启即可。悬浮窗目前只提供权限入口，应用还没有悬浮窗界面。", color = chatMuted)
+                Text("这些特殊访问权限由系统管理，按需开启即可。悬浮球可在设置首页开启。", color = chatMuted)
                 Text("电池优化：${if (batteryExempt) "已允许后台不受常规电池优化限制" else "仍受系统电池优化管理"}")
                 OutlinedButton(onClick = {
                     try {

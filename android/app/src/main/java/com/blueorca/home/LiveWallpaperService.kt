@@ -19,32 +19,35 @@ class LiveWallpaperService : WallpaperService() {
         override fun onSurfaceCreated(holder: SurfaceHolder) {
             super.onSurfaceCreated(holder)
             holder.setFormat(PixelFormat.RGBA_8888)
-            renderer = FishRenderer(assets, worker) {}
+            val current = FishRenderer(this@LiveWallpaperService, worker) {}
+            renderer = current
+            val visible = isVisible
             val frame = holder.surfaceFrame
             worker.post {
-                renderer?.start(holder.surface, frame.width().coerceAtLeast(1), frame.height().coerceAtLeast(1), prefs)
+                current.setVisible(visible)
+                current.start(holder.surface, frame.width().coerceAtLeast(1), frame.height().coerceAtLeast(1), prefs)
             }
         }
 
         override fun onSurfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {
             super.onSurfaceChanged(holder, format, width, height)
-            worker.post { renderer?.resize(width, height) }
+            renderer?.let { current -> worker.post { current.resize(width, height) } }
         }
 
         override fun onVisibilityChanged(visible: Boolean) {
             super.onVisibilityChanged(visible)
-            worker.post { renderer?.setVisible(visible) }
+            renderer?.let { current -> worker.post { current.setVisible(visible) } }
         }
 
         override fun onSurfaceDestroyed(holder: SurfaceHolder) {
-            worker.removeCallbacksAndMessages(null)
-            worker.post { renderer?.close(); renderer = null }
+            renderer?.let { current -> worker.post { current.close() } }
+            renderer = null
             super.onSurfaceDestroyed(holder)
         }
 
         override fun onDestroy() {
-            worker.removeCallbacksAndMessages(null)
-            worker.post { renderer?.close(); renderer = null }
+            renderer?.let { current -> worker.post { current.close() } }
+            renderer = null
             thread.quitSafely()
             super.onDestroy()
         }

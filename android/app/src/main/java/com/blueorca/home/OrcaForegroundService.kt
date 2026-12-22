@@ -20,6 +20,8 @@ internal fun Context.canNotify(): Boolean {
 }
 
 class OrcaForegroundService : Service() {
+    private var ball: FloatingBall? = null
+    internal fun suspendBall(hidden: Boolean) { ball?.suspendDisplay(hidden) }
     private val home get() = (application as OrcaApplication).home
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -48,6 +50,7 @@ class OrcaForegroundService : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, OrcaForegroundService::class.java).setAction(stopAction), PendingIntent.FLAG_IMMUTABLE)
         val chat = tasks and BackgroundTask.Chat.bit != 0
         val channel = tasks and BackgroundTask.Channel.bit != 0
+        val showBall = tasks and BackgroundTask.Ball.bit != 0
         val notification = Notification.Builder(this, channelId)
             .setSmallIcon(R.drawable.orca)
             .setContentTitle(getString(R.string.app_name))
@@ -55,6 +58,7 @@ class OrcaForegroundService : Service() {
                 chat && channel -> "正在生成回复，OneBot 渠道运行中"
                 chat -> "正在生成回复，工具审批请返回应用"
                 channel -> "OneBot 渠道运行中"
+                showBall -> "悬浮球已开启 · 长按语音对话"
                 else -> "后台保活已开启，系统仍可能停止应用"
             })
             .setVisibility(Notification.VISIBILITY_PRIVATE)
@@ -63,16 +67,31 @@ class OrcaForegroundService : Service() {
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             var type = if (chat) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
-            if ((channel || tasks and BackgroundTask.KeepAlive.bit != 0) && Build.VERSION.SDK_INT >= 34) {
+            if ((channel || showBall || tasks and BackgroundTask.KeepAlive.bit != 0) && Build.VERSION.SDK_INT >= 34) {
                 type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             }
             if (type != 0) startForeground(notificationId, notification, type)
             else startForeground(notificationId, notification)
         } else startForeground(notificationId, notification)
+        if (showBall && ball == null) {
+            try { ball = FloatingBall(this, home).also { it.show() } }
+            catch (_: RuntimeException) {
+                home.notice = "无法显示悬浮球，请检查悬浮窗权限。"
+                home.hideBall()
+            }
+        } else if (!showBall) {
+            ball?.close()
+            ball = null
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        ball?.collapse()
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!home.enabled(BackgroundTask.KeepAlive)) home.exit()
+        if (!home.enabled(BackgroundTask.KeepAlive) && ball == null && rootIntent?.component?.className != QuickChatActivity::class.java.name) home.exit()
         super.onTaskRemoved(rootIntent)
     }
 
@@ -83,6 +102,8 @@ class OrcaForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        ball?.close()
+        ball = null
         if (home.service === this) {
             home.service = null
             if (home.serviceTasks() != 0) home.serviceUnavailable()

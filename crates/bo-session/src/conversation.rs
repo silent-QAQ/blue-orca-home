@@ -157,12 +157,12 @@ pub async fn send(
                 list.iter()
                     .filter_map(Value::as_str)
                     .filter(|name| {
-                        matches!(
-                            *name,
-                            "blink" | "look_left" | "look_right" | "nod" | "shake_head"
-                        )
+                        (1..=24).contains(&name.chars().count())
+                            && name.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || c == '_' || ('一'..='龥').contains(&c)
+                            })
                     })
-                    .take(5)
+                    .take(32)
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();

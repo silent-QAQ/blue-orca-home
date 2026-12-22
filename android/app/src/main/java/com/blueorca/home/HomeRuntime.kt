@@ -17,7 +17,7 @@ class OrcaApplication : Application() {
 
 internal enum class BackgroundTask(val bit: Int, val label: String) {
     Chat(1, "后台继续生成"), Channel(2, "后台保持 OneBot 在线"),
-    KeepAlive(4, "空闲时保持后台服务")
+    KeepAlive(4, "空闲时保持后台服务"), Ball(8, "显示悬浮球")
 }
 
 // One owner per process. Only the active conversation and an integer policy survive activity recreation.
@@ -58,6 +58,17 @@ internal class HomeRuntime(private val app: Application) {
     private var channelStopping = false
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var checkingGithubUpdate = false
+    private var ballHidden = false
+    fun hideBall() {
+        ballHidden = true
+        syncService()
+    }
+
+    fun restoreBall() {
+        ballHidden = false
+        notificationAllowed = app.canNotify()
+        if (status is CoreStatus.Ready && visible) syncService()
+    }
 
     fun start() {
         exiting = false
@@ -110,11 +121,8 @@ internal class HomeRuntime(private val app: Application) {
             watchNetwork(active)
             syncService()
             if (!active && exiting) forgetConversation()
-        }, avatarActions = { if (visible && livePrefs.getBoolean("enabled", true)) availableFishActions(app.assets) else emptyList() },
-            onAvatarAction = { action ->
-                livePrefs.edit().putString("active_action", action)
-                    .putLong("action_nonce", livePrefs.getLong("action_nonce", 0L) + 1).apply()
-            }
+        }, avatarActions = { if (livePrefs.getBoolean("enabled", true)) livePrefs.actions().filter { it.enabled }.map { it.id } else emptyList() },
+            onAvatarAction = { action -> livePrefs.trigger(action) }
         ).also { it.load() }
     }
 
@@ -127,6 +135,7 @@ internal class HomeRuntime(private val app: Application) {
 
     fun foreground() {
         visible = true
+        ballHidden = false
         serviceFailed = false
         notificationAllowed = app.canNotify()
         if (status is CoreStatus.Ready) {
@@ -196,6 +205,7 @@ internal class HomeRuntime(private val app: Application) {
     }
 
     fun stopAll() {
+        hideBall()
         thread?.stop()
         stopChannel()
         if (enabled(BackgroundTask.KeepAlive)) {
@@ -210,6 +220,7 @@ internal class HomeRuntime(private val app: Application) {
     fun setEnabled(task: BackgroundTask, enable: Boolean) {
         notificationAllowed = app.canNotify()
         if (enable && !notificationAllowed) return
+        if (task == BackgroundTask.Ball && enable) ballHidden = false
         policy = if (enable) policy or task.bit else policy and task.bit.inv()
         prefs.edit().putInt("background", policy).apply()
         syncService()
@@ -224,8 +235,9 @@ internal class HomeRuntime(private val app: Application) {
             prefs.edit().putBoolean("unfinished", live != 0).apply()
         }
         if (live == 0) serviceFailed = false
+        val ball = if (!ballHidden && android.provider.Settings.canDrawOverlays(app)) policy and BackgroundTask.Ball.bit else 0
         val desired = if (notificationAllowed && !serviceFailed) {
-            (live and policy) or (policy and BackgroundTask.KeepAlive.bit)
+            (live and policy) or (policy and BackgroundTask.KeepAlive.bit) or ball
         } else 0
         // Never start a new foreground service after Android has hidden the activity.
         val next = if (visible) desired else desired and requested

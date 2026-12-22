@@ -6,6 +6,10 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <queries>
+        <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
+    </queries>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <application
         android:name=".OrcaApplication"
@@ -18,8 +22,12 @@
         <service android:name=".OrcaForegroundService" android:exported="false"
             android:foregroundServiceType="dataSync|specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-enabled ongoing notification service for an active OneBot v11 connection or optional background runtime; explicitly user controlled and stoppable" />
+                android:value="User-enabled floating chat controls, active OneBot connection or optional background runtime, stoppable via notification" />
         </service>
+        <service android:name=".ScreenFrameService" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <activity android:name=".QuickChatActivity" android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.quick" android:launchMode="singleTask"
+            android:theme="@style/QuickTheme" android:windowSoftInputMode="adjustResize" />
         <service android:name=".LiveWallpaperService" android:label="@string/live_wallpaper_name"
             android:permission="android.permission.BIND_WALLPAPER" android:exported="true">
             <intent-filter><action android:name="android.service.wallpaper.WallpaperService" /></intent-filter>

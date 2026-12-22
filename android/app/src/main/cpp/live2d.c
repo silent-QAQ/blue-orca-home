@@ -9,7 +9,7 @@
 #include "PurismCoreBundle.h"
 
 #define JNI(name) Java_com_blueorca_home_FishRenderer_##name
-#define TEX_COUNT 4
+#define TEX_COUNT 3
 
 typedef struct {
     void *moc_data, *model_data;
@@ -18,7 +18,6 @@ typedef struct {
     GLint scale, opacity, masking;
     int *order, *params;
     int param_count;
-    int has_background;
 } Fish;
 
 static void destroy(Fish *fish) {
@@ -115,7 +114,6 @@ JNIEXPORT void JNICALL JNI(bindTexture)(JNIEnv *env, jobject self, jlong handle,
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    if (index == 3) fish->has_background = 1;
 }
 
 static void mesh(Fish *fish, int i) {
@@ -145,20 +143,7 @@ JNIEXPORT jboolean JNICALL JNI(draw)(JNIEnv *env, jobject self, jlong handle, ji
         if ((unsigned)orders[i] >= (unsigned)count) return JNI_FALSE;
         fish->order[orders[i]] = i;
     }
-    glViewport(0, 0, w, h);
-    glClear(GL_COLOR_BUFFER_BIT);
-    if (fish->has_background) {
-        static const GLfloat pos[] = {-1.f,-1.f, 1.f,-1.f, -1.f,1.f, 1.f,1.f};
-        static const GLfloat uv[] = {0.f,1.f, 1.f,1.f, 0.f,0.f, 1.f,0.f};
-        glDisable(GL_STENCIL_TEST);
-        glBindTexture(GL_TEXTURE_2D, fish->textures[3]);
-        glUniform1f(fish->opacity, 1.f);
-        glUniform1i(fish->masking, 0);
-        glUniform2f(fish->scale, 1.f, 1.f);
-        glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, pos);
-        glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, 0, uv);
-        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
-    }
+    glUseProgram(fish->program);
     // Fit the visible idle silhouette (symmetric margins for turning and breathing).
     float unit = fminf(w / 1.02f, h / 1.26f);
     glUniform2f(fish->scale, 2 * unit / w, 2 * unit / h);

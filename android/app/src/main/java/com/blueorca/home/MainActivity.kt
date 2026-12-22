@@ -54,7 +54,7 @@ import androidx.compose.ui.unit.sp
 private val Ink = Color(0xFF16384A)
 private val Teal = Color(0xFF006D70)
 private val Mist = Color(0xFFF3F7F9)
-private val palette = lightColorScheme(
+internal val palette = lightColorScheme(
     primary = Teal, onPrimary = Color.White, onSurface = Ink, onBackground = Ink,
     background = Mist, surface = Color.White, primaryContainer = Color(0xFFDAF1ED),
     onPrimaryContainer = Color(0xFF064C4C), secondary = Color(0xFF375B74),
@@ -86,13 +86,18 @@ class MainActivity : ComponentActivity() {
         home.foreground()
     }
 
+    override fun onNewIntent(intent: android.content.Intent) {
+        super.onNewIntent(intent)
+        home.restoreBall()
+    }
+
     override fun onStop() {
         if (!isChangingConfigurations) home.background()
         super.onStop()
     }
 
     override fun onDestroy() {
-        if (isFinishing) home.exit()
+        if (isFinishing && home.serviceTasks() and BackgroundTask.Ball.bit == 0) home.exit()
         super.onDestroy()
     }
 }

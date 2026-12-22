@@ -1,4 +1,10 @@
 <resources>
+    <style name="QuickTheme" parent="AppTheme">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">false</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
     <string name="app_name">大肥鱼之家</string>
     <string name="live_wallpaper_name">大肥鱼 Live2D</string>
     <string name="live_wallpaper_description">大肥鱼之家 Live2D 动态壁纸</string>

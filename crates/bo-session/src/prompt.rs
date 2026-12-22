@@ -205,12 +205,6 @@ impl Input<'_> {
         let actions = rows(&ctx["avatar_actions"])
             .iter()
             .filter_map(Value::as_str)
-            .filter(|name| {
-                matches!(
-                    *name,
-                    "blink" | "look_left" | "look_right" | "nod" | "shake_head"
-                )
-            })
             .collect::<Vec<_>>();
         if !actions.is_empty() {
             system.push_str(&format!(

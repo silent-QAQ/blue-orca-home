@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.res.AssetManager
 import android.graphics.BitmapFactory
 import android.graphics.SurfaceTexture
-import android.view.Surface
 import android.opengl.EGL14.*
 import android.opengl.EGLConfig
 import android.opengl.GLES20
@@ -19,7 +18,6 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
@@ -30,10 +28,9 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 private const val ROOT = "live2d/dafeiyu"
-internal fun availableFishActions(assets: AssetManager) = IdleMotion(assets).actions
 
 @Composable
-internal fun FishBackground(modifier: Modifier, dimmed: Boolean) {
+internal fun FishBackground(modifier: Modifier, dimmed: Boolean, preview: Boolean = false) {
     val context = androidx.compose.ui.platform.LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("live2d", Context.MODE_PRIVATE) }
     var liveEnabled by remember(prefs) { mutableStateOf(prefs.getBoolean("enabled", true)) }
@@ -46,7 +43,7 @@ internal fun FishBackground(modifier: Modifier, dimmed: Boolean) {
     }
     var fallback by remember { mutableStateOf(false) }
     Box(modifier.alpha(if (dimmed) 0.62f else 1f), contentAlignment = Alignment.Center) {
-        if (fallback || !liveEnabled) Image(painterResource(R.drawable.dafeiyu), null, Modifier.fillMaxSize(0.7f))
+        if (fallback || (!liveEnabled && !preview)) Image(painterResource(R.drawable.dafeiyu), null, Modifier.fillMaxSize(0.7f))
         else AndroidView(factory = { FishView(it) { fallback = true } }, modifier = Modifier.fillMaxSize())
     }
 }
@@ -66,7 +63,7 @@ private class FishView(context: Context, private val failed: () -> Unit) :
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
         val thread = HandlerThread("Dafeiyu-GL").apply { start() }
         worker = Handler(thread.looper)
-        renderer = FishRenderer(context.assets, worker) {
+        renderer = FishRenderer(context, worker) {
             post { if (surfaceTexture === surface) failed() }
         }
         val current = renderer
@@ -110,24 +107,18 @@ internal class IdleMotion(assets: AssetManager) {
             "ParamBreath" -> "ParamBodyAngleY"
             else -> it
         }
-    }.toTypedArray() + arrayOf("ParamEyeLOpen", "ParamEyeROpen", "Param80", "Param81", "Param82", "Param83")
-    val actions = buildList {
-        if ("ParamEyeLOpen" in ids && "ParamEyeROpen" in ids) add("blink")
-        if ("ParamAngleX2" in ids) { add("look_left"); add("look_right"); add("shake_head") }
-        if ("ParamAngleY2" in ids) add("nod")
-    }
+    }.toTypedArray() + extras.toTypedArray()
     private val values = FloatArray(ids.size)
-    private var action = ""
+    private var action: FishAction? = null
     private var actionStart = 0.0
 
-    fun setAction(name: String) {
-        if (name in actions) {
-            action = name
-            actionStart = SystemClock.uptimeMillis() / 1000.0
-        }
+    fun setAction(next: FishAction?, seconds: Double) {
+        action = next
+        actionStart = seconds
     }
 
-    fun sample(seconds: Double): FloatArray {
+    fun sample(seconds: Double, gyro: FishGyro): FloatArray {
+        values.fill(0f)
         val t = (seconds % duration).toFloat()
         tracks.forEachIndexed { i, track ->
             var end = 3
@@ -141,39 +132,32 @@ internal class IdleMotion(assets: AssetManager) {
         values[tracks.size + 1] = eye
         // A short phase lag from the base to the tip of the tail.
         repeat(4) { i -> values[tracks.size + 2 + i] = .16f * sin(seconds * 1.6 - i * .45).toFloat() }
-        val elapsed = seconds - actionStart
-        val phase = (elapsed / .55).coerceIn(0.0, 1.0)
-        when (action) {
-            "blink" -> {
-                val close = if (phase < .5) phase * 2 else (1 - phase) * 2
-                values[tracks.size] = close.toFloat()
-                values[tracks.size + 1] = close.toFloat()
-            }
-            "look_left", "look_right", "nod", "shake_head" -> {
-                val key = if (action == "nod") "ParamAngleY2" else "ParamAngleX2"
-                val index = ids.indexOf(key)
-                if (index >= 0) {
-                    val direction = if (action == "look_left" || action == "shake_head") -1f else 1f
-                    val magnitude = if (action == "nod") 10f else 16f
-                    values[index] = (sin(phase * Math.PI * 2) * (1 - phase) * magnitude * direction).toFloat()
-                }
-            }
+        values[ids.indexOf("ParamAngleX2")] += gyro.x
+        values[ids.indexOf("ParamAngleY2")] += gyro.y
+        values[ids.indexOf("ParamEyeBallX")] = gyro.x / 24
+        values[ids.indexOf("ParamEyeBallY")] = gyro.y / 20
+        action?.let {
+            val phase = (seconds - actionStart) * 1000 / it.duration
+            if (phase >= 1) action = null else it.applyTo(ids, values, phase)
         }
-        if (phase >= 1.0) action = ""
         return values
     }
 }
 
 internal class FishRenderer(
-    private val assets: AssetManager, private val worker: Handler, private val failed: () -> Unit
+    app: Context, private val worker: Handler, private val failed: () -> Unit
 ) : Runnable {
+    private val assets = app.assets
+    private val gyro = FishGyro(app.getSystemService(android.hardware.SensorManager::class.java), worker)
+    private val layer = SceneLayer(worker) { backgroundError() }
+    private var revision = Long.MIN_VALUE
     private var display = EGL_NO_DISPLAY
     private var surface = EGL_NO_SURFACE
     private var context = EGL_NO_CONTEXT
     private var handle = 0L
     private var width = 0
     private var height = 0
-    private var startTime = 0L
+
     private lateinit var motion: IdleMotion
     private lateinit var prefs: android.content.SharedPreferences
     private var lastActionNonce = 0L
@@ -209,16 +193,7 @@ internal class FishRenderer(
                     check(GLES20.glGetError() == GLES20.GL_NO_ERROR) { "纹理加载失败" }
                 } finally { bitmap.recycle() }
             }
-            prefs.getString("background_path", null)?.let { path ->
-                decodeBackground(path)?.let { bitmap ->
-                    try {
-                        bindTexture(handle, 3)
-                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
-                        check(GLES20.glGetError() == GLES20.GL_NO_ERROR) { "背景加载失败" }
-                    } finally { bitmap.recycle() }
-                }
-            }
-            startTime = SystemClock.uptimeMillis()
+            lastActionNonce = prefs.getLong("action_nonce", 0L)
             resize(w, h)
         } catch (e: LinkageError) { fallback(e) }
           catch (e: Exception) { fallback(e) }
@@ -234,6 +209,8 @@ internal class FishRenderer(
 
     fun setVisible(value: Boolean) {
         visible = value
+        if (!visible) gyro.listen(false)
+        layer.setVisible(visible)
         worker.removeCallbacks(this)
         if (visible && handle != 0L && width > 0 && height > 0) worker.post(this)
     }
@@ -241,16 +218,25 @@ internal class FishRenderer(
     override fun run() {
         if (!visible || handle == 0L) return
         val now = SystemClock.uptimeMillis()
-        val action = prefs.getString("active_action", "").orEmpty()
+        val next = prefs.getLong("background_revision", 0)
+        if (revision != next) {
+            revision = next
+            try { layer.load(prefs.getString("background_path", null).orEmpty(), visible) }
+            catch (_: Exception) { backgroundError() }
+            catch (_: OutOfMemoryError) { backgroundError() }
+        }
+        gyro.listen(prefs.getBoolean("gyro", false))
         val nonce = prefs.getLong("action_nonce", 0L)
         if (nonce != lastActionNonce) {
             lastActionNonce = nonce
-            motion.setAction(action)
+            val name = prefs.getString("active_action", null)
+            motion.setAction(prefs.actions().find { it.id == name && it.enabled }, now / 1000.0)
         }
-        val values = motion.sample(now / 1000.0)
+        val values = motion.sample(now / 1000.0, gyro)
+        try { layer.draw(width, height) } catch (_: RuntimeException) { backgroundError() }
         if (!draw(handle, width, height, values) || !eglSwapBuffers(display, surface)) {
             fallback(IllegalStateException("模型绘制失败"))
-        } else if (ValueAnimator.areAnimatorsEnabled()) worker.postAtTime(this, now + 50L)
+        } else worker.postAtTime(this, now + if (ValueAnimator.areAnimatorsEnabled()) 50L else 250L)
     }
 
     private fun fallback(error: Throwable) {
@@ -260,7 +246,10 @@ internal class FishRenderer(
     }
 
     fun close() {
+        worker.removeCallbacks(this)
+        gyro.listen(false)
         if (display == EGL_NO_DISPLAY) return
+        layer.close()
         if (handle != 0L) release(handle)
         handle = 0L
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)
@@ -271,15 +260,8 @@ internal class FishRenderer(
         display = EGL_NO_DISPLAY
     }
 
-    private fun decodeBackground(path: String): android.graphics.Bitmap? {
-        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(path, options)
-        if (options.outWidth <= 0 || options.outHeight <= 0) return null
-        options.inJustDecodeBounds = false
-        options.inSampleSize = 1
-        while (options.outWidth / options.inSampleSize > 2048 || options.outHeight / options.inSampleSize > 2048) {
-            options.inSampleSize *= 2
-        }
-        return BitmapFactory.decodeFile(path, options)
+    private fun backgroundError() {
+        layer.close()
+        prefs.edit().putLong("background_failed", revision).apply()
     }
 }

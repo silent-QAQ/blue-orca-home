@@ -704,6 +704,29 @@ fn failover_before_output_rebuilds_profile_and_labels_app_owner() {
 }
 
 #[test]
+fn custom_avatar_only_accepts_registered_names_and_hides_markers() {
+    let f = Fixture::new(vec![answer("[[live2d:unknown]][[live2d:开心点头]]你好")]);
+    f.bind("local");
+    let mut request = f.send("custom-motion", "测试");
+    request["avatar_actions"] = json!([
+        "nod",
+        "blink",
+        "tilt",
+        "stars",
+        "wink",
+        "开心点头",
+        "bad]]\ninject"
+    ]);
+    let reply = f.run(request);
+    let prompt = f.request()["messages"][0]["content"].to_string();
+    assert!(prompt.contains("开心点头"));
+    assert!(!prompt.contains("inject"));
+    assert_eq!(reply["avatar_action"], "开心点头");
+    assert_eq!(reply["content"], "你好");
+    assert!(!f.history().to_string().contains("[[live2d:"));
+}
+
+#[test]
 fn rate_limit_switches_models_once_and_records_one_exchange() {
     let f = Fixture::new(vec![Reply::RateLimited, answer("[[live2d:nod]]备用答复")]);
     let a = f.bind("primary");
