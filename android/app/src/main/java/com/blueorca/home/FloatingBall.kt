@@ -33,7 +33,7 @@ internal class FloatingBall(private val service: Context, private val home: Home
     private val metrics get() = service.resources.displayMetrics
     private fun dp(n: Int) = (metrics.density * n).roundToInt()
     private val size = dp(56)
-    private val root = FrameLayout(service)
+    private val root = RingWindow(service)
     private val icon = object : ImageView(service) {
         private val circle = Path()
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -133,13 +133,16 @@ internal class FloatingBall(private val service: Context, private val home: Home
                 BallMenu.Entry("截图") { popup("capture") }, BallMenu.Entry("打开") {
                     service.startActivity(Intent(service, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }, BallMenu.Entry("隐藏") { home.hideBall() }) + BallMenu.entries()
-            val diameter = minOf(dp(56), side / 4)
-            val r = (side - diameter) / 2
+            val diameter = side / 4
+            val r = side * LABEL_RADIUS / 2
             items.forEachIndexed { i, entry ->
                 val angle = 2 * PI * i / items.size - PI / 2
                 val button = TextView(service).apply {
-                    text = entry.title; textSize = 13f; gravity = Gravity.CENTER
-                    background = circle("#006D70"); setTextColor(Color.WHITE)
+                    text = entry.title
+                    gravity = Gravity.CENTER
+                    setTextColor(Color.WHITE)
+                    setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, side * if (entry.title.length > 3) .046f else .056f)
+                    setPadding(0, (side * .095f).roundToInt(), 0, 0)
                     contentDescription = if (i == 3) "打开大肥鱼之家" else entry.title
                     setOnClickListener {
                         layout(false)
@@ -147,10 +150,13 @@ internal class FloatingBall(private val service: Context, private val home: Home
                     }
                 }
                 root.addView(button, FrameLayout.LayoutParams(diameter, diameter).apply {
-                    leftMargin = (r + cos(angle) * r).roundToInt(); topMargin = (r + sin(angle) * r).roundToInt()
+                    leftMargin = ((side - diameter) / 2 + cos(angle) * r).roundToInt()
+                    topMargin = ((side - diameter) / 2 + sin(angle) * r).roundToInt()
                 })
             }
         }
-        root.addView(icon, FrameLayout.LayoutParams(size, size, Gravity.CENTER))
+        val ballSize = if (open) (side * .36f).roundToInt() else size
+        root.addView(icon, FrameLayout.LayoutParams(ballSize, ballSize, Gravity.CENTER))
+        root.invalidate()
     }
 }
