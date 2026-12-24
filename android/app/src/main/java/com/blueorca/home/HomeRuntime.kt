@@ -165,14 +165,14 @@ internal class HomeRuntime(private val app: Application) {
 
     private fun checkGithubUpdate() {
         val settings = app.getSharedPreferences("github_updates", Context.MODE_PRIVATE)
-        if (!settings.getBoolean("auto_check", true) || checkingGithubUpdate) return
+        if (!settings.getBoolean("auto_check", true) || checkingGithubUpdate || UpdateDownload.state.value.busy) return
         val now = System.currentTimeMillis()
         if (now - settings.getLong("last_check", 0L) < 24L * 60 * 60 * 1000) return
         checkingGithubUpdate = true
         scope.launch {
             try {
                 val update = withContext(Dispatchers.IO) {
-                    GithubUpdate.latest(settings.getBoolean("accelerate", java.util.Locale.getDefault().country == "CN"))
+                    GithubUpdate.latest()
                 }
                 settings.edit().putLong("last_check", System.currentTimeMillis()).apply()
                 if (update.versionCode > GithubUpdate.currentVersion(app)) {

@@ -33,7 +33,7 @@ $env:ORCA_KEY_PASSWORD = "<本机备份的密码>"
 
 ## 应用内更新
 
-应用前台启动时每天最多自动检查一次 GitHub 最新 Release。设置页也能手动检查并获取更新。拉取前核对 package name、版本号、GitHub API 提供的 SHA-256、包签名证书和大小限制。国内加速选项通过 `gh-proxy.com` 下载大型 APK，失败后回退 GitHub 官方下载地址；发布元数据优先从 GitHub API 获取。代理只负责传输，APK 校验失败时不会交给系统安装。
+应用前台启动时每天最多自动检查一次 GitHub 最新 Release。设置页也能手动检查并获取更新。拉取前核对 package name、版本号、GitHub API 提供的 SHA-256、包签名证书和大小限制。手动下载由应用进程持有，切换页面或旋转屏幕后返回设置可查看进度、速度、预计时间与校验结果。完成后点击安装，不会在其他页面弹出安装器；终止应用进程后需要重新检查。开启自动测速时，并行读取 GitHub 官方、gh-proxy.com、ghfast.top、ghproxy.net、gh-proxy.org 各最多 256 KiB 的 APK 数据，按实测速度排序，失败后换源从头下载。关闭后只走官方。元数据从 GitHub API 获取，接口限流时尝试官方 Release 的 update.json。
 
 验证成功后仍由 Android 安装器展示确认界面。用户需允许“大肥鱼之家安装未知应用”；应用不能绕过 Android 的安装确认。
 

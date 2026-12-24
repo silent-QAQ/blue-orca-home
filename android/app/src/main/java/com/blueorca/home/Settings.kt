@@ -118,65 +118,64 @@ internal fun AppearanceSettings(back: () -> Unit) {
 @Composable
 private fun GithubUpdateSettings() {
     val context = androidx.compose.ui.platform.LocalContext.current
-    val scope = rememberCoroutineScope()
-    val preferences = remember(context) { context.getSharedPreferences("github_updates", android.content.Context.MODE_PRIVATE) }
-    var accelerate by remember {
-        mutableStateOf(preferences.getBoolean("accelerate", java.util.Locale.getDefault().country == "CN"))
-    }
-    var autoCheck by remember { mutableStateOf(preferences.getBoolean("auto_check", true)) }
-    var busy by remember { mutableStateOf(false) }
-    var status by remember { mutableStateOf("") }
+    val prefs = remember(context) { context.getSharedPreferences("github_updates", android.content.Context.MODE_PRIVATE) }
+    var auto by remember { mutableStateOf(prefs.getBoolean("auto_check", true)) }
+    var accelerate by remember { mutableStateOf(prefs.getBoolean("accelerate", true)) }
+    val state by UpdateDownload.state.collectAsState()
+    var installMessage by remember(state.apk) { mutableStateOf("") }
     ChatCard {
         Text("GitHub 更新", fontWeight = FontWeight.Bold)
-        Text("检查最新版；下载后校验 SHA-256、应用包名、版本号和签名证书，再交给 Android 安装。安装需要你在系统界面确认。", color = chatMuted)
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("国内 GitHub 下载加速（第三方代理，失败回退官方地址）", Modifier.weight(1f))
-            Switch(accelerate, {
-                accelerate = it
-                preferences.edit().putBoolean("accelerate", it).apply()
-            }, enabled = !busy)
+            Text("每天自动检查更新", Modifier.weight(1f))
+            Switch(auto, { auto = it; prefs.edit().putBoolean("auto_check", it).apply() })
         }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Text("应用打开时自动检查（每天最多一次）", Modifier.weight(1f))
-            Switch(autoCheck, {
-                autoCheck = it
-                preferences.edit().putBoolean("auto_check", it).apply()
-            }, enabled = !busy)
+            Text("自动测速选源", Modifier.weight(1f))
+            Switch(accelerate, { accelerate = it; prefs.edit().putBoolean("accelerate", it).apply() }, enabled = !state.busy)
         }
-        Button(onClick = {
-            if (busy) return@Button
-            if (android.os.Build.VERSION.SDK_INT >= 26 && !context.packageManager.canRequestPackageInstalls()) {
-                runCatching {
-                    context.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
-                        .setData(android.net.Uri.parse("package:${context.packageName}")))
-                    status = "请允许本应用安装自己下载的更新，返回后再次点击检查更新。"
-                }.onFailure { status = "无法打开安装权限设置，请在系统设置中允许安装未知应用。" }
-                return@Button
+        Text(if (accelerate) "下载前比较 GitHub 官方和 4 个加速源，测速最多读取 1.25 MiB。" else "仅使用 GitHub 官方下载。",
+            color = chatMuted, style = MaterialTheme.typography.bodySmall)
+        if (state.message.isNotBlank()) Text(state.message, fontWeight = FontWeight.Medium)
+        if (state.version.isNotBlank()) Text(state.version, color = chatMuted)
+        if (state.total > 0L) {
+            val fraction = (state.bytes.toDouble() / state.total).coerceIn(0.0, 1.0)
+            LinearProgressIndicator(progress = { fraction.toFloat() }, modifier = Modifier.fillMaxWidth())
+            Text("${(fraction * 100).toInt()}%  ·  ${updateSize(state.bytes)} / ${updateSize(state.total)}")
+            if (state.rate > 0) {
+                val seconds = (state.total - state.bytes + state.rate - 1) / state.rate
+                Text("${updateSize(state.rate)}/s  ·  预计还需 ${seconds/60} 分 ${seconds%60} 秒", color = chatMuted)
             }
-            busy = true
-            status = "正在查询 GitHub 最新发布…"
-            scope.launch {
-                try {
-                    val update = withContext(kotlinx.coroutines.Dispatchers.IO) { GithubUpdate.latest(accelerate) }
-                    if (update.versionCode <= GithubUpdate.currentVersion(context)) {
-                        status = "当前已是最新版本（${update.versionName}）。"
-                    } else {
-                        status = "正在下载 ${update.versionName} 并验证签名…"
-                        val apk = withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            GithubUpdate.downloadAndVerify(context, update, accelerate)
+        } else if (state.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (state.busy) {
+            Text("切换页面不会中断，完成后可回到这里安装。", style = MaterialTheme.typography.bodySmall, color = chatMuted)
+            OutlinedButton(onClick = UpdateDownload::cancel, enabled = !state.cancelling) { Text("取消更新") }
+        } else {
+            state.apk?.let { apk ->
+                Button(onClick = {
+                    try {
+                        if (!context.packageManager.canRequestPackageInstalls()) {
+                            context.startActivity(android.content.Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES)
+                                .setData(android.net.Uri.parse("package:${context.packageName}")))
+                            installMessage = "允许安装后返回这里，再点安装即可，无需重新下载。"
+                        } else {
+                            GithubUpdate.launchInstaller(context, apk)
+                            installMessage = "请在 Android 安装器中确认。"
                         }
-                        GithubUpdate.launchInstaller(context, apk)
-                        status = "更新包验证通过，已交给 Android 安装。"
-                    }
-                } catch (e: Exception) {
-                    status = e.message?.take(240) ?: "更新检查或下载失败。"
-                } finally { busy = false }
+                    } catch (_: Exception) { installMessage = "无法打开安装器，请检查安装权限或重新获取更新。" }
+                }, modifier = Modifier.fillMaxWidth()) { Text("安装已验证的更新") }
+                if (installMessage.isNotEmpty()) Text(installMessage, color = chatMuted)
             }
-        }, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-            Text(if (busy) "正在处理…" else "检查并获取 GitHub 更新")
+            OutlinedButton(onClick = { UpdateDownload.start(context.applicationContext, accelerate) }, modifier = Modifier.fillMaxWidth()) {
+                Text(if (state.apk == null) "检查并获取 GitHub 更新" else "重新检查更新")
+            }
         }
-        if (status.isNotBlank()) Text(status, color = chatMuted)
     }
+}
+
+private fun updateSize(bytes: Long): String = when {
+    bytes < 1024 -> "$bytes B"
+    bytes < 1024 * 1024 -> java.lang.String.format(java.util.Locale.ROOT, "%.1f KiB", bytes / 1024.0)
+    else -> java.lang.String.format(java.util.Locale.ROOT, "%.2f MiB", bytes / 1048576.0)
 }
 
 @Composable

@@ -4,7 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
-import android.net.Uri
+import android.os.SystemClock
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import java.util.concurrent.atomic.AtomicInteger
 import android.os.Build
 import androidx.core.content.FileProvider
 import org.json.JSONObject
@@ -27,67 +32,131 @@ internal object GithubUpdate {
     private const val API = "https://api.github.com/repos/silent-QAQ/blue-orca-home/releases/latest"
     private const val APK_NAME = "blue-orca-home-android.apk"
     private const val MAX_APK = 160L * 1024 * 1024
-    private const val MIRROR = "https://gh-proxy.com/"
+    private const val REPO = "https://github.com/silent-QAQ/blue-orca-home/releases/"
+    private const val SAMPLE = 256 * 1024
+    private data class Route(val name: String, val prefix: String = "")
+    private val official = Route("GitHub 官方")
+    private val routes = listOf(official) + listOf("gh-proxy.com", "ghfast.top", "ghproxy.net", "gh-proxy.org")
+        .map { Route(it, "https://$it/") }
 
     fun currentVersion(context: Context): Long {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
         return if (Build.VERSION.SDK_INT >= 28) info.longVersionCode else @Suppress("DEPRECATION") info.versionCode.toLong()
     }
 
-    fun latest(accelerate: Boolean): GithubReleaseUpdate {
-        val root = JSONObject(readText(API, 1_000_000, accelerate))
-        val tag = root.optString("tag_name")
-        val code = parseBuildCode(tag) ?: error("发布标签缺少 build 版本号")
-        val assets = root.optJSONArray("assets") ?: error("发布包列表为空")
-        val apk = (0 until assets.length()).map { assets.getJSONObject(it) }
-            .firstOrNull { it.optString("name") == APK_NAME } ?: error("最新发布没有 Android 安装包")
-        val digest = apk.optString("digest").removePrefix("sha256:").lowercase()
-        val url = apk.optString("browser_download_url")
-        val size = apk.optLong("size", -1)
-        require(digest.matches(Regex("[0-9a-f]{64}"))) { "GitHub 未提供有效的 SHA-256" }
-        require(size in 1..MAX_APK) { "APK 大小无效或超过 160 MiB" }
-        require(url.startsWith("https://github.com/silent-QAQ/blue-orca-home/releases/download/")) {
-            "发布包下载地址不属于目标仓库"
+    // Only GitHub supplies trusted release metadata. Its release attachment also works
+    // when the public API quota is exhausted on a shared network.
+    fun latest(): GithubReleaseUpdate {
+        val raw = try { readText(API, 1_000_000) } catch (_: java.io.IOException) {
+            val meta = JSONObject(readText(REPO + "latest/download/update.json", 16_384))
+            require(meta.getString("packageName") == "com.blueorca.home" && meta.getString("apk") == APK_NAME) { "更新清单不匹配" }
+            val tag = "v${meta.getString("versionName")}-build${meta.getLong("versionCode")}"
+            // The small update manifest has no size; retrieve it from GitHub itself.
+            val url = releaseUrl(tag)
+            val size = open(url, MAX_APK, head = true).let { c ->
+                try { c.contentLengthLong } finally { c.disconnect() }
+            }
+            return release(tag, size, meta.getString("sha256"), url)
         }
-        val versionName = tag.removePrefix("v").substringBefore("-build")
-        return GithubReleaseUpdate(tag, code, versionName, size, digest, url)
+        val root = JSONObject(raw)
+        val apk = root.getJSONArray("assets").let { assets ->
+            (0 until assets.length()).map { assets.getJSONObject(it) }.firstOrNull { it.optString("name") == APK_NAME }
+        } ?: error("最新发布没有 Android 安装包")
+        return release(root.getString("tag_name"), apk.getLong("size"), apk.optString("digest").removePrefix("sha256:"),
+            apk.getString("browser_download_url"))
+    }
+
+    private fun releaseUrl(tag: String): String {
+        require(tag.matches(Regex("v[0-9A-Za-z._+-]{1,80}-build[1-9][0-9]{0,9}"))) { "发布标签格式不正确" }
+        return "${REPO}download/$tag/$APK_NAME"
+    }
+
+    private fun release(tag: String, size: Long, hash: String, url: String): GithubReleaseUpdate {
+        require(url == releaseUrl(tag)) { "发布包地址与 GitHub 版本不匹配" }
+        require(size in 1..MAX_APK) { "APK 大小无效或超过 160 MiB" }
+        require(hash.matches(Regex("[0-9A-Fa-f]{64}"))) { "未收到有效的 SHA-256" }
+        return GithubReleaseUpdate(tag, requireNotNull(parseBuildCode(tag)), tag.removePrefix("v").substringBefore("-build"),
+            size, hash.lowercase(), url)
     }
 
     fun parseBuildCode(tag: String): Long? =
         Regex("-build([1-9][0-9]{0,9})$").find(tag)?.groupValues?.get(1)?.toLongOrNull()
 
-    fun downloadAndVerify(context: Context, update: GithubReleaseUpdate, accelerate: Boolean): File {
+    private suspend fun measure(route: Route, update: GithubReleaseUpdate): Long {
+        val count = minOf(update.size, SAMPLE.toLong()).toInt()
+        val start = SystemClock.elapsedRealtime()
+        val c = open(route.prefix + update.downloadUrl, update.size, sample = count)
+        try {
+            validateResponse(c, update.size, count)
+            val data = ByteArray(count)
+            c.inputStream.use { input ->
+                var n = 0
+                while (n < count) {
+                    currentCoroutineContext().ensureActive()
+                    check(SystemClock.elapsedRealtime() - start < 5000) { "测速超时" }
+                    val got = input.read(data, n, count - n)
+                    check(got > 0) { "测速数据不完整" }
+                    n += got
+                }
+            }
+            check(count >= 4 && data[0] == 80.toByte() && data[1] == 75.toByte() && data[2] == 3.toByte() && data[3] == 4.toByte()) { "不是 APK 文件" }
+            return count * 1000L / (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
+        } finally { c.disconnect() }
+    }
+
+    private suspend fun ranked(update: GithubReleaseUpdate, report: (UpdateState) -> Unit): List<Route> = coroutineScope {
+        val done = AtomicInteger()
+        val version = "${update.versionName} · 构建 ${update.versionCode}"
+        report(UpdateState("正在测速 0/${routes.size}", version))
+        val results = routes.map { route ->
+            async(Dispatchers.IO) {
+                val speed = try { measure(route, update) }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { 0L }
+                synchronized(done) { report(UpdateState("正在测速 ${done.incrementAndGet()}/${routes.size}", version)) }
+                route to speed
+            }
+        }.awaitAll()
+        // Some otherwise usable CDNs reject byte ranges. Always keep the official full GET.
+        (results.filter { it.second > 0 }.sortedByDescending { it.second }.map { it.first } + official).distinct()
+    }
+
+    suspend fun downloadAndVerify(context: Context, update: GithubReleaseUpdate, accelerate: Boolean,
+                                  report: (UpdateState) -> Unit): File {
         require(update.versionCode > currentVersion(context)) { "发布版本没有高于当前版本" }
         val dir = File(context.filesDir, "updates").apply { mkdirs() }
         require(dir.isDirectory && !dir.isSymbolicLinkCompat()) { "更新目录不可用" }
+        val candidates = if (accelerate) ranked(update, report) else listOf(official)
         val temp = File.createTempFile("download-", ".part", dir)
+        val version = "${update.versionName} · 构建 ${update.versionCode}"
         try {
-            val candidates = if (accelerate) listOf(MIRROR + update.downloadUrl, update.downloadUrl)
-                else listOf(update.downloadUrl)
-            var last: Exception? = null
-            for (candidate in candidates) {
+            for ((index, route) in candidates.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                val title = if (index == 0) "正在下载 · ${route.name}" else "线路失败，切换至 ${route.name}（${index+1}/${candidates.size}）"
+                val active = UpdateState(title, version, total = update.size)
+                report(active)
                 try {
-                    download(candidate, temp, update.size)
-                    val actual = sha256(temp)
-                    require(actual == update.sha256) { "APK SHA-256 不匹配" }
-                    verifyPackage(context, temp, update.versionCode)
-                    val installed = File(dir, APK_NAME)
-                    if (installed.exists()) installed.delete()
-                    check(temp.renameTo(installed)) { "无法保存已验证的更新包" }
-                    return installed
-                } catch (e: Exception) {
-                    last = e
-                    temp.delete()
-                    if (candidate != candidates.last()) {
-                        // Retry with the official release URL after an accelerated route fails.
-                        if (!temp.createNewFile()) error("无法创建更新临时文件")
+                    download(route.prefix + update.downloadUrl, temp, update.size) { bytes, speed ->
+                        report(active.copy(bytes = bytes, rate = speed))
                     }
+                    report(active.copy(message = "正在校验 SHA-256", bytes = update.size))
+                    require(sha256(temp) == update.sha256) { "APK SHA-256 不匹配" }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) {
+                    currentCoroutineContext().ensureActive()
+                    if (index == candidates.lastIndex) throw e
+                    continue
                 }
+                currentCoroutineContext().ensureActive()
+                report(active.copy(message = "正在核对包名、版本和签名", bytes = update.size))
+                verifyPackage(context, temp, update.versionCode)
+                currentCoroutineContext().ensureActive()
+                val apk = File(dir, APK_NAME)
+                check(temp.renameTo(apk)) { "无法保存已验证的更新包" }
+                return apk
             }
-            throw last ?: IllegalStateException("下载更新失败")
-        } finally {
-            temp.delete()
-        }
+            error("下载更新失败")
+        } finally { temp.delete() }
     }
 
     fun launchInstaller(context: Context, apk: File) {
@@ -99,63 +168,89 @@ internal object GithubUpdate {
         })
     }
 
-    private fun readText(url: String, limit: Int, accelerate: Boolean): String {
-        val choices = if (accelerate) listOf(url, MIRROR + url) else listOf(url)
-        var last: Exception? = null
-        for (choice in choices) try {
-            val connection = open(choice, limit)
-            try {
-                val bytes = ByteArrayOutputStream()
-                connection.inputStream.use { input ->
-                    val buffer = ByteArray(16 * 1024)
-                    while (true) {
-                        val count = input.read(buffer)
-                        if (count < 0) break
-                        require(bytes.size() + count <= limit) { "GitHub 发布信息超过大小限制" }
-                        bytes.write(buffer, 0, count)
-                    }
-                }
-                return bytes.toString(Charsets.UTF_8.name())
-            } finally { connection.disconnect() }
-        } catch (e: Exception) { last = e }
-        throw last ?: IllegalStateException("无法读取 GitHub 发布信息")
-    }
-
-    private fun open(address: String, limit: Int): HttpURLConnection {
-        require(address.startsWith("https://")) { "拒绝非 HTTPS 更新地址" }
-        val connection = URL(address).openConnection() as HttpURLConnection
-        connection.instanceFollowRedirects = true
-        connection.connectTimeout = 15_000
-        connection.readTimeout = 30_000
-        connection.setRequestProperty("User-Agent", "Blue-Orca-Home-Android")
-        connection.setRequestProperty("Accept", "application/vnd.github+json")
-        connection.connect()
-        require(connection.url.protocol == "https") { "更新服务发生不安全跳转" }
-        check(connection.responseCode in 200..299) { "GitHub 返回 HTTP ${connection.responseCode}" }
-        val length = connection.getHeaderFieldLong("Content-Length", -1)
-        require(length <= limit.toLong()) { "更新响应超过大小限制" }
-        return connection
-    }
-
-    private fun download(address: String, output: File, expectedSize: Long) {
-        val connection = open(address, MAX_APK.toInt())
+    private fun readText(url: String, limit: Int): String {
+        val c = open(url, limit.toLong())
         try {
-            require(connection.getHeaderFieldLong("Content-Length", expectedSize) in 1..MAX_APK) { "APK 响应大小无效" }
-            connection.inputStream.use { input ->
+            val bytes = ByteArrayOutputStream()
+            c.inputStream.use { input ->
+                val buffer = ByteArray(16 * 1024)
+                while (true) {
+                    val count = input.read(buffer)
+                    if (count < 0) break
+                    require(bytes.size() + count <= limit) { "GitHub 发布信息超过大小限制" }
+                    bytes.write(buffer, 0, count)
+                }
+            }
+            return bytes.toString(Charsets.UTF_8.name())
+        } finally { c.disconnect() }
+    }
+
+    private fun open(address: String, limit: Long, sample: Int = 0, head: Boolean = false): HttpURLConnection {
+        var url = URL(address)
+        repeat(6) {
+            require(url.protocol == "https" && url.userInfo == null) { "拒绝不安全的更新地址" }
+            val c = url.openConnection() as HttpURLConnection
+            var keep = false
+            try {
+                c.instanceFollowRedirects = false
+                c.useCaches = false
+                c.connectTimeout = if (sample > 0) 2500 else 10000
+                c.readTimeout = if (sample > 0) 2500 else 15000
+                c.setRequestProperty("User-Agent", "Blue-Orca-Home-Android")
+                c.setRequestProperty("Accept-Encoding", "identity")
+                c.setRequestProperty("Accept", if (address == API) "application/vnd.github+json" else "*/*")
+                if (head) c.requestMethod = "HEAD"
+                if (sample > 0) c.setRequestProperty("Range", "bytes=0-${sample-1}")
+                val code = c.responseCode
+                if (code in listOf(301,302,303,307,308)) {
+                    url = URL(url, c.getHeaderField("Location") ?: error("缺少更新跳转地址"))
+                } else {
+                    if (code != 200 && !(sample > 0 && code == 206)) throw java.io.IOException("下载服务返回 HTTP $code")
+                    require(c.contentLengthLong <= limit) { "更新响应超过大小限制" }
+                    keep = true
+                    return c
+                }
+            } finally { if (!keep) c.disconnect() }
+        }
+        throw java.io.IOException("更新地址跳转次数过多")
+    }
+
+    private fun validateResponse(c: HttpURLConnection, expected: Long, sample: Int = 0) {
+        require(c.contentType?.startsWith("text/", ignoreCase = true) != true) { "下载源未返回安装包" }
+        val partial = c.responseCode == 206
+        if (partial) require(sample > 0 && c.getHeaderField("Content-Range") == "bytes 0-${sample-1}/$expected") { "测速范围错误" }
+        val length = if (partial) sample.toLong() else expected
+        require(c.contentLengthLong == -1L || c.contentLengthLong == length) { "APK 响应大小不匹配" }
+    }
+
+    private suspend fun download(address: String, output: File, expected: Long, progress: (Long, Long) -> Unit) {
+        val c = open(address, expected)
+        try {
+            validateResponse(c, expected)
+            c.inputStream.use { input ->
                 output.outputStream().use { target ->
                     val buffer = ByteArray(64 * 1024)
                     var total = 0L
+                    var previous = 0L
+                    var last = SystemClock.elapsedRealtime()
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
-                        require(total <= MAX_APK && total <= expectedSize) { "APK 超过声明大小" }
+                        require(total <= expected) { "APK 超过声明大小" }
                         target.write(buffer, 0, count)
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - last >= 400 || total == expected) {
+                            progress(total, (total-previous)*1000/(now-last).coerceAtLeast(1))
+                            previous = total
+                            last = now
+                        }
                     }
-                    check(total == expectedSize) { "APK 下载不完整" }
+                    check(total == expected) { "APK 下载不完整" }
                 }
             }
-        } finally { connection.disconnect() }
+        } finally { c.disconnect() }
     }
 
     private fun sha256(file: File): String {
@@ -199,4 +294,57 @@ internal object GithubUpdate {
     private fun File.isSymbolicLinkCompat(): Boolean = try {
         android.system.Os.lstat(absolutePath).let { (it.st_mode and android.system.OsConstants.S_IFMT) == android.system.OsConstants.S_IFLNK }
     } catch (_: Exception) { false }
+}
+
+internal data class UpdateState(
+    val message: String = "", val version: String = "", val bytes: Long = 0, val total: Long = 0,
+    val rate: Long = 0, val busy: Boolean = true, val cancelling: Boolean = false, val apk: File? = null
+)
+
+// Process owner: leaving Settings only detaches the observer, never the transfer or its file.
+internal object UpdateDownload {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val current = MutableStateFlow(UpdateState(busy = false))
+    val state = current.asStateFlow()
+    private var job: Job? = null
+
+    fun start(app: Context, accelerate: Boolean) {
+        if (current.value.busy) return
+        val saved = current.value.takeIf { it.apk?.isFile == true }
+        current.value = UpdateState("正在查询 GitHub 最新发布…")
+        job = scope.launch {
+            try {
+                val update = withContext(Dispatchers.IO) { GithubUpdate.latest() }
+                app.getSharedPreferences("github_updates", Context.MODE_PRIVATE).edit()
+                    .putLong("last_check", System.currentTimeMillis()).apply()
+                val version = "${update.versionName} · 构建 ${update.versionCode}"
+                if (update.versionCode <= GithubUpdate.currentVersion(app)) {
+                    current.value = UpdateState("当前已是最新版本", version, busy = false)
+                    return@launch
+                }
+                val file = withContext(Dispatchers.IO) {
+                    GithubUpdate.downloadAndVerify(app, update, accelerate) { value ->
+                        current.update { if (it.cancelling) it else value }
+                    }
+                }
+                current.value = UpdateState("更新包验证通过", version, update.size, update.size, busy = false, apk = file)
+            } catch (_: CancellationException) {
+                current.value = saved ?: UpdateState("已取消更新", busy = false)
+            } catch (e: Exception) {
+                val reason = when (e) {
+                    is java.net.SocketTimeoutException -> "连接超时，请换个网络后重试。"
+                    is java.net.UnknownHostException -> "无法连接下载源，请检查网络。"
+                    is IllegalArgumentException, is IllegalStateException -> e.message?.take(120) ?: "请重试。"
+                    else -> "请检查网络及剩余存储空间后重试。"
+                }
+                current.value = (saved ?: UpdateState(busy = false)).copy(message = "本次更新失败：$reason")
+            }
+        }
+    }
+
+    fun cancel() {
+        if (!current.value.busy) return
+        current.update { it.copy(cancelling = true, message = "正在取消…", rate = 0) }
+        job?.cancel()
+    }
 }
