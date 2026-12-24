@@ -34,10 +34,16 @@ internal object GithubUpdate {
     private const val MAX_APK = 160L * 1024 * 1024
     private const val REPO = "https://github.com/silent-QAQ/blue-orca-home/releases/"
     private const val SAMPLE = 256 * 1024
-    private data class Route(val name: String, val prefix: String = "")
+    private const val PROBE_MS = 5000L
+    private data class Route(val name: String, val prefix: String = "", val stripScheme: Boolean = false) {
+        fun address(url: String) = prefix + if (stripScheme) url.removePrefix("https://") else url
+    }
     private val official = Route("GitHub 官方")
-    private val routes = listOf(official) + listOf("gh-proxy.com", "ghfast.top", "ghproxy.net", "gh-proxy.org")
-        .map { Route(it, "https://$it/") }
+    private val routes = listOf(official) + listOf(
+        "gh-proxy.com", "ghfast.top", "ghproxy.net", "gh-proxy.org", "fastgit.cc", "gh.monlor.com",
+    ).map { Route(it, "https://$it/") } + Route("api.gitproxy.dev", "https://api.gitproxy.dev/", stripScheme = true)
+    val mirrorCount = routes.size - 1
+    val sampleBudgetBytes = SAMPLE.toLong() * routes.size
 
     fun currentVersion(context: Context): Long {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
@@ -85,7 +91,7 @@ internal object GithubUpdate {
     private suspend fun measure(route: Route, update: GithubReleaseUpdate): Long {
         val count = minOf(update.size, SAMPLE.toLong()).toInt()
         val start = SystemClock.elapsedRealtime()
-        val c = open(route.prefix + update.downloadUrl, update.size, sample = count)
+        val c = open(route.address(update.downloadUrl), update.size, sample = count, deadline = start + PROBE_MS)
         try {
             validateResponse(c, update.size, count)
             val data = ByteArray(count)
@@ -93,14 +99,15 @@ internal object GithubUpdate {
                 var n = 0
                 while (n < count) {
                     currentCoroutineContext().ensureActive()
-                    check(SystemClock.elapsedRealtime() - start < 5000) { "测速超时" }
+                    check(SystemClock.elapsedRealtime() - start < PROBE_MS) { "测速超时" }
                     val got = input.read(data, n, count - n)
                     check(got > 0) { "测速数据不完整" }
                     n += got
                 }
             }
             check(count >= 4 && data[0] == 80.toByte() && data[1] == 75.toByte() && data[2] == 3.toByte() && data[3] == 4.toByte()) { "不是 APK 文件" }
-            return count * 1000L / (SystemClock.elapsedRealtime() - start).coerceAtLeast(1)
+            val elapsed = SystemClock.elapsedRealtime() - start
+            return if (elapsed <= PROBE_MS) count * 1000L / elapsed.coerceAtLeast(1) else 0L
         } finally { c.disconnect() }
     }
 
@@ -136,7 +143,7 @@ internal object GithubUpdate {
                 val active = UpdateState(title, version, total = update.size)
                 report(active)
                 try {
-                    download(route.prefix + update.downloadUrl, temp, update.size) { bytes, speed ->
+                    download(route.address(update.downloadUrl), temp, update.size) { bytes, speed ->
                         report(active.copy(bytes = bytes, rate = speed))
                     }
                     report(active.copy(message = "正在校验 SHA-256", bytes = update.size))
@@ -185,7 +192,8 @@ internal object GithubUpdate {
         } finally { c.disconnect() }
     }
 
-    private fun open(address: String, limit: Long, sample: Int = 0, head: Boolean = false): HttpURLConnection {
+    private fun open(address: String, limit: Long, sample: Int = 0, head: Boolean = false,
+                     deadline: Long = 0L): HttpURLConnection {
         var url = URL(address)
         repeat(6) {
             require(url.protocol == "https" && url.userInfo == null) { "拒绝不安全的更新地址" }
@@ -194,8 +202,13 @@ internal object GithubUpdate {
             try {
                 c.instanceFollowRedirects = false
                 c.useCaches = false
-                c.connectTimeout = if (sample > 0) 2500 else 10000
-                c.readTimeout = if (sample > 0) 2500 else 15000
+                val probeTimeout = if (sample > 0) {
+                    val remaining = deadline - SystemClock.elapsedRealtime()
+                    check(remaining > 0) { "测速超时" }
+                    minOf(remaining, 2500L).toInt()
+                } else null
+                c.connectTimeout = probeTimeout ?: 10000
+                c.readTimeout = probeTimeout ?: 15000
                 c.setRequestProperty("User-Agent", "Blue-Orca-Home-Android")
                 c.setRequestProperty("Accept-Encoding", "identity")
                 c.setRequestProperty("Accept", if (address == API) "application/vnd.github+json" else "*/*")

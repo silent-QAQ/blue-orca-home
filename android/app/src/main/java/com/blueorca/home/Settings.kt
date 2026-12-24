@@ -133,7 +133,7 @@ private fun GithubUpdateSettings() {
             Text("自动测速选源", Modifier.weight(1f))
             Switch(accelerate, { accelerate = it; prefs.edit().putBoolean("accelerate", it).apply() }, enabled = !state.busy)
         }
-        Text(if (accelerate) "下载前比较 GitHub 官方和 4 个加速源，测速最多读取 1.25 MiB。" else "仅使用 GitHub 官方下载。",
+        Text(if (accelerate) "下载前比较 GitHub 官方和 ${GithubUpdate.mirrorCount} 个加速源，测速最多读取 ${updateSize(GithubUpdate.sampleBudgetBytes)}。" else "仅使用 GitHub 官方下载。",
             color = chatMuted, style = MaterialTheme.typography.bodySmall)
         if (state.message.isNotBlank()) Text(state.message, fontWeight = FontWeight.Medium)
         if (state.version.isNotBlank()) Text(state.version, color = chatMuted)
