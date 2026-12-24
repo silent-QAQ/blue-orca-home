@@ -15,6 +15,49 @@ fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) {
 }
 
 #[test]
+fn restore_v8_does_not_reintroduce_the_managed_relay() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    crate::initialize(dir).unwrap();
+    let db = crate::open(dir).unwrap();
+    let policy = crate::chat::memory::portable(&db).unwrap();
+    let records = [
+        json!(["blue-orca-home", 1, 8, 1]),
+        json!([
+            "providers",
+            "dafeiyu_account",
+            "relay",
+            "openai-compatible",
+            "https://api.dafeiyu.bond/v1",
+            60,
+            1,
+            "t",
+            "t"
+        ]),
+        json!(["models", "m", "dafeiyu_account", "mock"]),
+        json!(["model_bindings", "chat", "m", 0]),
+        json!(["personas", "default", "default", "", 1]),
+        json!(["sessions", "s", "history", "t", "t", "default", null, 0]),
+        json!(["memory_policy", policy]),
+    ];
+    let body: String = records.iter().map(|row| format!("{row},\n")).collect();
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    write(
+        dir,
+        IMPORT,
+        format!("[\n{body}{}\n]\n", json!(["end", digest])),
+    );
+    let counts = run(dir, "backup_restore", None, &[]).unwrap();
+    for name in ["providers", "models", "model_bindings"] {
+        assert_eq!(counts[name], 0);
+    }
+    assert!(crate::providers::list(dir).unwrap().is_empty());
+    assert_eq!(title(dir), "history");
+}
+
+#[test]
 fn restore_intersects_rules_and_roundtrips_only_portable_model_settings() {
     use crate::chat::command;
     let from = tempdir().unwrap();

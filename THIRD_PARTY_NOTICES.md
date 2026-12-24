@@ -6,7 +6,13 @@
 - 大肥鱼：用户提供的 `大肥鱼live2d/`，随附说明署名狐宫静。APK 包含 `.moc3`、原始待机动作、等比缩小至最长边 2048 的三张纹理及静态预览图。素材独立于工程源码许可，公开分发前需确认作者的授权范围。
 - 模型与显示层分离的设计参考 [live2d-widget](https://github.com/stevenjoezhang/live2d-widget)，未引入其网页脚本或其他角色素材。
 
-生成依据：`Cargo.lock`（version 4）与 crates.io 各包 `Cargo.toml` 的 `license` 字段；锁定依赖共 340 个 crates.io 包，全部有明确许可，无 AGPL、SSPL 或 GPL 强制传染许可。
+## Android 语音输入
+
+本地：Alpha Cephei 的 `com.alphacephei:vosk-android:0.3.75`（Maven Central）及 [vosk-model-small-cn-0.22](https://alphacephei.com/vosk/models)（Apache-2.0）。原始 ZIP SHA-256 `3af8b0e7e0f835ae9d414ce5df580237a3cfb08d586c9fbbb0f7ff29ad5b14ba`，许可随 APK 放在 `assets/speech/LICENSE-APACHE.txt`。
+
+在线：参考用户提供的 `nanowhisper-main`（jicaiinc/NanoWhisper，Apache-2.0）录音流程及 OpenAI 兼容转写协议，使用 Android AudioRecord 和宿主 Rust 媒体层实现，不包含桌面运行时或密钥。multipart 新增依赖为 mime_guess 2.0.5（MIT）和 unicase 2.9.0（MIT OR Apache-2.0）。
+
+生成依据：`Cargo.lock`（version 4）与 crates.io 各包 `Cargo.toml` 的 `license` 字段；锁定依赖共 342 个 crates.io 包，全部有明确许可，无 AGPL、SSPL 或 GPL 强制传染许可。
 发行前请以 `cargo-deny`/`cargo-about` 对实际发行包再次核对，并保留各依赖原始版权与许可文件。
 
 ## Rust / crates.io（按许可分组）
@@ -127,7 +133,7 @@ bytemuck 1.25.2、tinyvec 1.13.3
 
 - `androidx.activity:activity-compose:1.10.1` — Apache-2.0（Google Maven）
 - `androidx.compose:compose-bom:2025.05.01` 及 `foundation`、`material3` — Apache-2.0（Google Maven）
-- `net.java.dev.jna:jna:5.17.0`（aar/jar）— Apache-2.0 OR LGPL-2.1-or-later（Maven Central）；本项目按 Apache-2.0 使用
+- `net.java.dev.jna:jna:5.18.1`（aar/jar）— Apache-2.0 OR LGPL-2.1-or-later（Maven Central）；本项目按 Apache-2.0 使用
 - `termux-app-master/terminal-emulator` — Apache-2.0（Termux 主仓库 LICENSE.md 明确列出的 Apache 2.0 例外；包含终端模拟器与 JNI PTY）
 - `termux-app-master/terminal-view` — Apache-2.0（Termux 主仓库 LICENSE.md 明确列出的 Apache 2.0 例外）
 

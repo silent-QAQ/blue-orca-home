@@ -29,8 +29,9 @@
       <nav id="sessions" aria-label="会话列表"></nav>
       <div class="actions">
         <button id="profiles">人格</button><button id="trash">回收站</button>
-        <button id="media">媒体库</button><button id="plugins">插件</button>
-        <button id="diagnostics">诊断</button><button id="channels">渠道</button>
+        <button id="plugins">插件</button>
+        <button id="diagnostics">诊断</button>
+        <button id="town">AI 小镇</button>
         <button id="settings">连接与模型</button>
       </div>
     </aside>
@@ -85,6 +86,16 @@
       <button id="startChannel" class="primary">启动渠道</button>
     </form>
     <h3>最近回执</h3><div id="receipts"></div>
+  </dialog>
+  <dialog id="townPanel" class="wide" aria-labelledby="townTitle">
+    <div class="bar"><h2 id="townTitle">AI 小镇 · 玩法预览</h2><button data-close>关闭</button></div>
+    <p>建设中 · 暂未开放游玩。以下是玩法草案，数值和规则可能调整。</p>
+    <h3>第一天 · 选一座塔安家</h3><p>挑选一座传送塔作为起点，画一个 32×32 的像素形象。按目前的方案，你会带着 200 鲸币和 8 格田契出发。先在河边开田，还是进森林找木料，由你决定。</p>
+    <h3>探索 · 记下回家的路</h3><p>你只能看到身边的一片地图。沿河探路，记住矿点和渡口，再看天气安排采集、垂钓或灌溉。五座塔连接不同区域，出发前要考虑返程和行李。</p>
+    <h3>制造 · 把收成交给谁</h3><p>职业可以兼修。比如留一半作物做种子，把另一半交给炼金师加工，带上成品去塔区当面交易。你更愿意自己跑商，还是请邻居帮忙？</p>
+    <h3>共建 · 从营地到城市</h3><p>先搭一间自己的小屋，设计地面和家具，再和伙伴组建三人营地。大家可以分工种田、造路和备料，一起决定下一座公共建筑建在哪里。</p>
+    <h3>陪伴 · 给 Agent 一份委托</h3><p>你和 Agent 共用一个居民、背包和视野。比如让它照料农田、记下缺少的材料，交易则留给你确认。你希望哪些事能自动完成，哪些事必须先问你？</p>
+    <p><a href="https://github.com/silent-QAQ/blue-orca-home/issues/new?title=%5BAI%20%E5%B0%8F%E9%95%87%5D%20%E7%8E%A9%E6%B3%95%E5%BB%BA%E8%AE%AE&amp;body=%E6%88%91%E6%9C%80%E6%83%B3%E5%85%88%E7%8E%A9%E7%9A%84%E5%86%85%E5%AE%B9%EF%BC%9A%0A%0A%E6%88%91%E5%B8%8C%E6%9C%9B%E7%9A%84%E5%85%B7%E4%BD%93%E7%8E%A9%E6%B3%95%EF%BC%9A%0A%0A%E6%88%91%E6%9C%80%E6%8B%85%E5%BF%83%E7%9A%84%E9%97%AE%E9%A2%98%EF%BC%9A%0A" target="_blank" rel="noopener noreferrer">在 GitHub 提交玩法建议</a> · 反馈将公开显示，请勿填写个人信息。</p>
   </dialog>
   <dialog id="profilePanel" class="wide" aria-labelledby="profileTitle">
     <div class="bar"><h2 id="profileTitle">人格管理</h2><button data-close>关闭</button></div>
@@ -205,7 +216,13 @@
     <p class="error" role="alert"></p>
   </dialog>
   <dialog id="config">
-    <div class="bar"><h2>连接与模型</h2><button data-close>完成</button></div>
+    <div class="bar"><h2>连接与模型</h2><div class="row"><button id="openChannels" type="button">消息渠道</button><button data-close>完成</button></div></div>
+    <section id="aiImportBox">
+      <div class="row"><button id="aiChoose" class="primary">快捷导入 AI 配置</button><input id="aiFile" type="file" hidden accept=".json,application/json"><small>从反代应用导出的 JSON 文件中添加连接和模型</small></div>
+      <div id="aiDetails" hidden><p id="aiOrigin"></p><select id="aiModels" multiple size="5" aria-label="要导入的模型"></select>
+        <div class="row"><button id="aiApply">导入所选模型</button><button id="aiCancel">取消</button></div>
+      </div><p id="aiResult" role="status"></p>
+    </section>
     <div class="columns">
       <form id="connectionForm" autocomplete="off">
         <h3>模型连接</h3>
@@ -241,19 +258,6 @@
           <small>仅在服务明确允许空内容时启用。补空会放宽工具执行前的协议检查。</small>
           <button type="button" id="reasonSave">保存思考设置</button> <button type="button" id="reasonReset">恢复默认</button>
         </details>
-      </form>
-      <form id="accountForm" autocomplete="off">
-        <h3>大肥鱼共用账号</h3>
-        <small>直接使用 api.mcour.homes:26555 的账号登录，自动创建并保存本机 API 密钥，同步可用模型。</small>
-        <p id="accountInfo"></p>
-        <label>模型列表分组<select id="accountGroup" disabled><option value="">登录后读取可用分组</option></select></label>
-        <small>此选项只筛选并同步模型列表。实际调用仍由 API 密钥所属分组决定。</small>
-        <label>用户名<input id="accountUsername" maxlength="80" autocomplete="username" required></label>
-        <label>密码<input id="accountPassword" type="password" maxlength="256" autocomplete="current-password" required></label>
-        <label>邮箱（仅注册时可选）<input id="accountEmail" type="email" maxlength="120" autocomplete="email"></label>
-        <div class="row"><button type="button" id="accountLogin" class="primary">登录并自动配置</button><button type="button" id="accountRegister">注册并登录</button></div>
-        <div class="row"><button type="button" id="accountSync">同步账号与模型</button><button type="button" id="accountKey">重建 API 密钥</button></div>
-        <button type="button" id="accountLogout" class="danger">退出账号</button>
       </form>
     </div>
     <p class="error" role="alert"></p>

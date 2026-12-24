@@ -1,7 +1,7 @@
 //! Local plugin management, only for trusted UI requests. The model and guest
 //! never receive this command surface. The host sets `session_permissions`.
 //! SHA-256 covers the exact UTF-8 plugin.toml, one NUL, and raw plugin.wasm.
-//! The digest detects corruption, not authorship. Only local imports are enabled.
+//! Local packages require user confirmation; market packages also require a host-pinned digest.
 #![forbid(unsafe_code)]
 mod package;
 mod runtime;
@@ -139,7 +139,12 @@ fn dispatch(dir: &Path, req: &Value, policy: Option<Policy>) -> Result<Value> {
             } else {
                 Package::from_request(req)?
             };
-            install(&tx, package, sample, op == "plugin_update")?
+            let source = if sample {
+                "example"
+            } else {
+                field(req, "source")?
+            };
+            install(&tx, package, source, op == "plugin_update")?
         }
         _ => {
             let id = field(req, "id")?;
@@ -234,7 +239,7 @@ fn dispatch(dir: &Path, req: &Value, policy: Option<Policy>) -> Result<Value> {
     Ok(response)
 }
 
-fn install(db: &Connection, package: Package, sample: bool, update: bool) -> Result<Value> {
+fn install(db: &Connection, package: Package, source: &str, update: bool) -> Result<Value> {
     let m = package.verify()?;
     let current: Option<(String, String)> = db
         .query_row(
@@ -262,7 +267,6 @@ fn install(db: &Connection, package: Package, sample: bool, update: bool) -> Res
         (false, None) => "enabled",
     };
     runtime::execute(&m, &package.wasm, Invocation::default(), None)?;
-    let source = if sample { "example" } else { "local" };
     // Unsigned local updates must reauthorize even previously granted rights.
     db.execute("INSERT INTO plugins(id,manifest,wasm,sha256,source,status) VALUES (?1,?2,?3,?4,?5,?6)
         ON CONFLICT(id) DO UPDATE SET manifest=excluded.manifest,wasm=excluded.wasm,sha256=excluded.sha256,source=excluded.source,status=excluded.status,last_error=NULL,granted='[]'",

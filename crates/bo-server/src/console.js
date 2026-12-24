@@ -33,7 +33,7 @@ async function request(path, data) {
   if (r.status === 401) { location.reload(); throw Error('请重新解锁'); }
   if (!r.ok) {
     const reason = await r.json().catch(() => ({}));
-    throw Error(reason.error || '本机请求失败，请检查服务');
+    throw Object.assign(Error(reason.error || reason.message || '本机请求失败，请检查服务'), {status:r.status});
   }
   return path === 'chat' ? r : r.json();
 }
@@ -159,6 +159,7 @@ on('trash','click', async () => {
   if (!snapshot.trash.length) $('trashRows').textContent = '回收站为空';
   $('trashPanel').showModal();
 });
+on('town','click', () => $('townPanel').showModal());
 function editProfile() {
   const p = snapshot.personas.find(item => item.id === $('profileChoice').value);
   $('profileName').value = p?.name || '';
@@ -329,7 +330,7 @@ function writing(active) {
   $('stop').disabled = false;
   $('appendTurn').hidden = !active;
   $('text').placeholder = active ? '输入补充内容，Enter 追加到本轮' : '输入消息，Enter 发送，Shift + Enter 换行';
-  for (const field of ['new','settings','model','older','memory','editSession','profiles','trash','media','attach','plugins']) $(field).disabled = active;
+  for (const field of ['new','settings','model','older','memory','editSession','profiles','trash','attach','plugins']) $(field).disabled = active;
   $('attachments').hidden = active;
   for (const button of $('sessions').children) button.disabled = active;
   $('state').textContent = active ? '正在生成…' : '';
@@ -513,75 +514,6 @@ for (const id of ['setup','settings']) on(id,'click', async () => {
   $('permission').disabled = true;
   $('permission').value = (await command('get_settings')).permission;
   $('permission').disabled = false;
-  accountStatus().catch(() => {});
-});
-async function accountStatus() {
-  const info = await command('account_status');
-  const user = info.user || {};
-  const groupSelect = $('accountGroup');
-  if (info.logged_in) {
-    const groups = await command('account_groups');
-    groupSelect.replaceChildren(...groups.map(group => {
-      const option = document.createElement('option');
-      option.value = group;
-      option.textContent = group;
-      return option;
-    }));
-    groupSelect.value = info.selected_group || '';
-    groupSelect.disabled = groups.length === 0;
-  } else {
-    groupSelect.replaceChildren(new Option('登录后读取可用分组', ''));
-    groupSelect.disabled = true;
-  }
-  $('accountInfo').textContent = info.logged_in
-    ? `已登录：${user.username || ''} · 分组 ${info.group || '-'} · 额度 ${info.quota ?? '-'} · ${info.has_key ? 'API 密钥已自动配置' : '尚未创建密钥'}`
-    : '尚未登录大肥鱼共用账号';
-  return info;
-}
-on('accountGroup','change', async () => {
-  const group = $('accountGroup').value;
-  if (!group) return;
-  $('accountGroup').disabled = true;
-  try {
-    await accountAction('account_select_group', {group});
-  } catch (error) {
-    notice(error.message || '切换模型分组失败', true);
-    await accountStatus();
-  } finally {
-    $('accountGroup').disabled = false;
-  }
-});
-async function accountAction(op, extra = {}) {
-  const username = $('accountUsername').value.trim();
-  const password = $('accountPassword').value;
-  const email = $('accountEmail').value.trim();
-  const payload = {...extra};
-  if (op === 'account_login' || op === 'account_register') {
-    if (!username || !password) throw Error('请输入用户名和密码');
-    payload.username = username;
-    payload.password = password;
-    if (op === 'account_register' && email) payload.email = email;
-  }
-  const result = await command(op, payload);
-  $('accountPassword').value = '';
-  await refresh();
-  configure($('connection').value);
-  await accountStatus();
-  notice(op === 'account_login' || op === 'account_register'
-    ? `已登录并自动配置，导入 ${result.models_imported || 0} 个模型`
-    : op === 'account_ensure_key' ? '已重新创建并保存 API 密钥'
-    : op === 'account_select_group' ? `已切换分组，导入 ${result.models_imported || 0} 个模型` : '账号与模型已同步');
-}
-on('accountLogin','click', () => accountAction('account_login'));
-on('accountRegister','click', () => accountAction('account_register'));
-on('accountSync','click', () => accountAction('account_sync'));
-on('accountKey','click', async () => {
-  if (!window.confirm('创建新的 API 密钥并替换本机已保存的密钥？')) return;
-  await accountAction('account_ensure_key', {force:true});
-});
-on('accountLogout','click', async () => {
-  if (!window.confirm('退出大肥鱼共用账号？本机已保存的 API 密钥会保留，可继续使用。')) return;
-  await accountAction('account_logout');
 });
 on('permission','change', async () => {
   const permission = $('permission').value;
@@ -634,6 +566,10 @@ on('fetch','click', async () => {
   notice(`获取到 ${list.length} 个模型，亦可手动填写`);
 });
 on('probe','click', async () => {
+  if ($('purpose').value === 'tts') {
+    const row = await command('probe',{...modelFields(),purpose:'tts'});
+    return previewMedia(row.id);
+  }
   await command('probe',modelFields());
   notice('模型连接测试成功');
 });
@@ -770,17 +706,18 @@ async function updateChannel(op = 'channel_status', fields = {}) {
     buttons.forEach(button => { button.disabled = false; });
   }
 }
-on('channels','click', async () => {
-  $('channel').showModal();
-  channelMode();
-  await updateChannel();
-});
 $('channel').onclose = () => {
   clearTimeout(channelTimer);
   $('access').value = '';
 };
 on('reloadChannel','click', () => updateChannel());
 on('stopChannel','click', () => updateChannel('channel_stop'));
+on('openChannels','click', async () => {
+  $('config').close();
+  $('channel').showModal();
+  channelMode();
+  await updateChannel();
+});
 on('channelForm','submit', async () => {
   const ids = input => $(input).value.split(/[，,\s]+/).filter(Boolean);
   const accessToken = $('access').value;
@@ -1100,7 +1037,7 @@ function mediaMode() {
   $('mediaResult').textContent = '';
 }
 let mediaVisit = 0;
-for (const id of ['attach','media']) on(id,'click', async () => {
+for (const id of ['attach']) on(id,'click', async () => {
   mediaVisit++;
   selectedImage = null;
   $('imageForm').reset();
@@ -1230,7 +1167,8 @@ function pluginCard(p,output) {
   const reference = {id:p.id,expected_sha256:p.sha256};
   const state = {enabled:'已启用',disabled:'已停用',faulted:'故障'}[p.status];
   const title = `${p.name} · ${p.version} · ${state}`;
-  const card = group('entry plugin',make('h3',title),make('small',`${p.id} · ${p.source === 'example' ? '随附示例' : '本机导入'}`),make('p',p.description));
+  const source = p.source === 'example' ? '随附示例' : p.source === 'market' ? '云端市场' : '本机导入';
+  const card = group('entry plugin',make('h3',title),make('small',`${p.id} · ${source}`),make('p',p.description));
   const digest = make('details');
   digest.append(make('summary','包校验值'),make('p',`SHA-256 ${p.sha256}`));
   card.append(digest);
@@ -1343,3 +1281,43 @@ on('pluginForm','submit', async () => {
 });
 
 start().catch(e => notice(e.message));
+
+{
+  let config, revision, generation = 0;
+  function clearImport() {
+    generation++;
+    config = undefined;
+    $('aiFile').value = $('aiResult').textContent = '';
+    $('aiDetails').hidden = true;
+    $('aiModels').replaceChildren();
+  }
+  $('config').addEventListener('close', clearImport);
+  $('aiCancel').onclick = clearImport;
+  $('aiChoose').onclick = () => { clearImport(); $('aiFile').click(); };
+  on('aiFile','change',async () => {
+    const file = $('aiFile').files[0], visit = generation;
+    if (!file) return;
+    if (file.size > 96 * 1024) throw Error('配置文件不能超过 96 KiB');
+    let input;
+    try { input = JSON.parse(await file.text()); } catch { throw Error('请选择有效的 AI 配置文件'); }
+    const info = await command('ai_preview',{config:input});
+    if (visit !== generation) return;
+    config = input;
+    revision = info.revision;
+    $('aiOrigin').textContent = info.name + ' · ' + info.base_url + ' · ' + info.models.length + ' 个模型' + (revision ? '，将更新此连接密钥' : '');
+    $('aiModels').replaceChildren(...info.models.map(m => new Option((info.tts.includes(m) ? '语音 · ' : '') + m,m,true,true)));
+    $('aiDetails').hidden = false;
+  });
+  on('aiApply','click', async () => {
+    const models = [...$('aiModels').selectedOptions].map(row => row.value);
+    if (!models.length || !config) throw Error('请至少选择一个模型');
+    const tts = (config.tts || []).filter(m => models.includes(m));
+    const result = await command('ai_import',{config:{...config,models,tts},revision,confirmed:true});
+    clearImport();
+    await refresh();
+    if (!$('config').open) return;
+    if (tts.length && tts.length === models.length) $('purpose').value = 'tts';
+    configure(result.id);
+    $('aiResult').textContent = '已添加 ' + result.added + ' 个模型，跳过 ' + (models.length-result.added) + ' 个已有模型。请选择用途并绑定。';
+  });
+}

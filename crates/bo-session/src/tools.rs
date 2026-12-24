@@ -187,8 +187,11 @@ async fn apply(
             chat::command(&turn.dir, &request)
         }
         "voice_say" => {
-            let voice = args["voice"].as_str().unwrap_or("alloy").trim();
-            if voice.is_empty() || voice.len() > 128 || voice.chars().any(char::is_control) {
+            let voice = args["voice"].as_str().unwrap_or_default().trim();
+            if (args.get("voice").is_some() && voice.is_empty())
+                || voice.len() > 128
+                || voice.chars().any(char::is_control)
+            {
                 diagnostics::record(&turn.dir, Event::SpeechConfig, false);
                 return Ok(failure("音色名称无效"));
             }

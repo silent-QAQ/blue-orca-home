@@ -3,7 +3,6 @@
 use rusqlite::{Connection, TransactionBehavior};
 use std::{fs, path::Path, time::Duration};
 
-pub mod account;
 pub mod archive;
 pub mod backup;
 pub mod chat;
@@ -20,6 +19,10 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/006_routes_memory.sql"),
     include_str!("../migrations/007_delivery.sql"),
     include_str!("../migrations/008_account.sql"),
+    concat!(
+        include_str!("../migrations/009_retire_account.sql"),
+        include_str!("../migrations/retire_relay_provider.sql"),
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -156,6 +159,43 @@ mod tests {
                 .unwrap(),
             "历史对话"
         );
+    }
+
+    #[test]
+    fn v8_upgrade_removes_relay_credentials_but_keeps_manual_routes() {
+        let root = tempdir().unwrap();
+        let mut db = open(root.path()).unwrap();
+        migrate(&mut db, &MIGRATIONS[..8]).unwrap();
+        db.execute_batch(
+            "INSERT INTO account_secrets(key,cipher) VALUES ('access_token',X'01'),('refresh_token',X'02');
+             INSERT INTO app_settings VALUES ('account_server','old'),('account_profile_json','{}'),
+                 ('account_selected_group','group'),('model_profile:r','{}'),('model_compatibility:r','{}');
+             INSERT INTO providers(id,name,protocol,base_url,enabled,api_key_cipher) VALUES
+                 ('dafeiyu_account','relay','openai-compatible','https://api.mcour.homes:26555/v1',1,X'01'),
+                 ('manual','manual','openai-compatible','https://api.mcour.homes:26555/v1',1,X'02');
+             INSERT INTO models VALUES ('r','dafeiyu_account','a'),('m','manual','a');
+             INSERT INTO model_bindings VALUES ('chat','r',0),('chat','m',1);
+             INSERT INTO sessions(id,title,current_persona_id) VALUES ('s','history','default');",
+        )
+        .unwrap();
+        drop(db);
+        initialize(root.path()).unwrap();
+        let db = open(root.path()).unwrap();
+        assert!(!db.table_exists(None, "account_secrets").unwrap());
+        let clean: bool = db
+            .query_row(
+                "SELECT NOT EXISTS(SELECT 1 FROM app_settings WHERE key GLOB 'account_*'
+                    OR key IN ('model_profile:r','model_compatibility:r'))
+                 AND NOT EXISTS(SELECT 1 FROM providers WHERE id='dafeiyu_account')
+                 AND EXISTS(SELECT 1 FROM providers WHERE id='manual' AND api_key_cipher=X'02')
+                 AND EXISTS(SELECT 1 FROM sessions WHERE id='s')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(clean);
+        let snapshot = chat::command(root.path(), &serde_json::json!({"op":"snapshot"})).unwrap();
+        assert_eq!(snapshot["routes"]["chat"], serde_json::json!(["m"]));
     }
 
     #[test]

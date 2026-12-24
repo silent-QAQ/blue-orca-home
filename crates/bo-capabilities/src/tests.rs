@@ -159,12 +159,69 @@ fn model(
         }
         let mut body = vec![0; len];
         reader.read_exact(&mut body).unwrap();
-        let request = serde_json::from_slice(&body).unwrap();
+        let request = if route.contains("/audio/transcriptions ") {
+            Value::String(String::from_utf8_lossy(&body).into_owned())
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
         write!(socket,"HTTP/1.1 {status} Test\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.len()).unwrap();
         socket.write_all(&response).unwrap();
         (route, request)
     });
     (ep, worker)
+}
+#[tokio::test]
+async fn capture_uses_wav_and_ephemeral_jpeg() {
+    let temp = tempdir().unwrap();
+    let (mut ep, mock) = model(200, "application/json", br#"{"text":" test "}"#.to_vec());
+    ep.base_url.push_str("/v1/audio/transcriptions/");
+    let mut req = json!({"op":"media_stt","purpose":"stt","language":"zh-Hans","data":STANDARD.encode([0;640])});
+    assert_eq!(
+        command(temp.path(), &req, Some(&ep), "whisper-test")
+            .await
+            .unwrap()["text"],
+        "test"
+    );
+    let (route, body) = mock.join().unwrap();
+    assert!(route.starts_with("POST /v1/audio/transcriptions "));
+    let parts = body.as_str().unwrap();
+    for part in [
+        "filename=\"audio.wav\"",
+        "audio/wav",
+        "RIFF",
+        "WAVEfmt ",
+        "name=\"language\"\r\n\r\nzh",
+        "name=\"model\"\r\n\r\nwhisper-test",
+    ] {
+        assert!(parts.contains(part), "{part}");
+    }
+    req["data"] = json!(STANDARD.encode([0; 3]));
+    assert!(
+        command(temp.path(), &req, Some(&ep), "whisper-test")
+            .await
+            .unwrap_err()
+            .contains("采样")
+    );
+    let (ep, mock) = model(
+        200,
+        "application/json",
+        br#"{"choices":[{"message":{"content":"done"}}]}"#.to_vec(),
+    );
+    let req = json!({"op":"media_screen","purpose":"vision","data":STANDARD.encode(sample(8,ImageFormat::Jpeg))});
+    assert_eq!(
+        command(temp.path(), &req, Some(&ep), "vision")
+            .await
+            .unwrap()["text"],
+        "done"
+    );
+    let (_, body) = mock.join().unwrap();
+    assert!(
+        body["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,")
+    );
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }
 #[tokio::test]
 async fn speech_vision_drawing_and_sanitized_failure() {

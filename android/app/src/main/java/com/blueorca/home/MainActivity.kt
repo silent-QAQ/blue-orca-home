@@ -104,22 +104,23 @@ class MainActivity : ComponentActivity() {
 
 internal enum class AppPage(val title: String, val icon: String = "") {
     Chat("聊天", "M6 4 H18 Q21 4 21 7 V15 Q21 18 18 18 H10 L5 21 V18 Q3 17 3 15 V7 Q3 4 6 4 Z M8 9 H16 M8 13 H13"),
-    Account("账号", "M12 4 A3.5 3.5 0 1 1 12 11 A3.5 3.5 0 1 1 12 4 M5 20 Q5 15 12 15 Q19 15 19 20"),
+    Character("角色外观", "M8 3 Q12 9 16 3 L22 7 L19 12 L17 11 V21 H7 V11 L5 12 L2 7 Z M7 16 H17"),
+    Social("AI 小镇", "M4 7 H20 V18 H4 Z M7 4 H17 M8 11 H16 M8 15 H13"),
     Memory("记忆", "M12 6 Q8 3 3 5 V19 Q8 17 12 20 Q16 17 21 19 V5 Q16 3 12 6 V20 M6 9 L9 10 M15 10 L18 9"),
     Models("模型", "M3 7 L12 2 L21 7 L12 12 Z M3 12 L12 17 L21 12 M3 17 L12 22 L21 17"),
-    Media("媒体", "M6 3 H18 Q21 3 21 6 V18 Q21 21 18 21 H6 Q3 21 3 18 V6 Q3 3 6 3 Z M4 17 L9 12 L13 16 L17 12 L21 16 M14 8 A1.5 1.5 0 1 0 17 8 A1.5 1.5 0 1 0 14 8"),
+    Market("云端市场", "M4 10 V20 H20 V10 M3 7 L5 3 H19 L21 7 V8 A3 3 0 0 1 15 8 A3 3 0 0 1 9 8 A3 3 0 0 1 3 8 Z M9 20 V14 H15 V20"),
     Plugins("插件", "M5 5 H10 V4 A2.5 2.5 0 0 1 15 4 V5 H20 V10 H19 A2.5 2.5 0 0 0 19 15 H20 V20 H15 V19 A2.5 2.5 0 0 0 10 19 V20 H5 V15 H4 A2.5 2.5 0 0 1 4 10 H5 Z"),
     Linux("Linux", "M4 5 H20 V16 H4 Z M8 20 H16 M12 16 V20 M7 9 L10 11 L7 13 M12 13 H16"),
-    Channels("渠道", "M3 10 L21 3 L15 21 L11 13 Z M11 13 L21 3 M11 13 L10 19 L13 17"),
-    Backup("备份", "M7 18 H6 A4 4 0 0 1 5 10 A7 7 0 0 1 19 10 A4 4 0 0 1 18 18 H17 M12 21 V11 M8 15 L12 11 L16 15"),
+    Channels("渠道"), Backup("备份"),
     Settings("设置", "M3 7 H7 M13 7 H21 M7 7 A3 3 0 1 0 13 7 A3 3 0 1 0 7 7 M3 17 H11 M17 17 H21 M11 17 A3 3 0 1 0 17 17 A3 3 0 1 0 11 17"),
-    Sessions("会话与人格"), Preferences("对话与工具权限"), Appearance("外观与壁纸"),
+    Sessions("会话与人格"), Personas("会话与人格"), Preferences("对话与工具权限"), Appearance("外观与壁纸"),
     Connections("API 连接"), Privacy("后台运行与隐私"), About("关于");
 
     val primary: AppPage get() = when (this) {
-        Sessions -> Chat
+        Sessions, Personas -> Chat
+        Social -> Social
         Connections -> Models
-        Preferences, Appearance, Privacy, About -> Settings
+        Preferences, Appearance, Privacy, Channels, Backup, About -> Settings
         else -> this
     }
 }
@@ -142,23 +143,24 @@ private fun AppPages(home: HomeRuntime, status: CoreStatus.Ready, linux: () -> L
     BackHandler(page != AppPage.Chat) { back() }
     SidebarLayout(page.primary, ::open) {
         when (page) {
-            AppPage.Chat, AppPage.Memory, AppPage.Sessions -> ChatHome(
+            AppPage.Chat, AppPage.Memory, AppPage.Sessions, AppPage.Personas -> ChatHome(
                 home, page, messages, ::open, dataRestored, { dataRestored = false }
             ) { purpose ->
                 open(AppPage.Models)
                 modelEntry = purpose
             }
+            AppPage.Social -> TownPreview()
             AppPage.Models -> ModelCenter(path, modelEntry) { open(AppPage.Connections) }
             AppPage.Connections -> Connections(path, ::back)
-            AppPage.Account -> AccountPage(path, ::back)
             AppPage.Settings -> SettingsMenu(settingsScroll, ::open, ::back)
             AppPage.Preferences -> ConversationSettings(path, ::back)
             AppPage.Appearance -> AppearanceSettings(::back)
+            AppPage.Character -> CharacterPage(home)
+            AppPage.Market -> CloudMarketPage(path, ::open)
             AppPage.Plugins -> PluginPage(path, ::back)
             AppPage.Linux -> LinuxEnvironmentPage(linux(), home.visible)
             AppPage.Channels -> ChannelPage(home, ::back)
             AppPage.Privacy -> PrivacySettings(home, ::back)
-            AppPage.Media -> MediaPage(path, ::back)
             AppPage.Backup -> BackupPage(path, ::back) { dataRestored = true; home.dataChanged() }
             AppPage.About -> Column(Modifier.fillMaxSize()) {
                 Row(Modifier.padding(start = 12.dp), verticalAlignment = Alignment.CenterVertically) {

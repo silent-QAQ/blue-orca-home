@@ -11,7 +11,7 @@ class CoreStatusTest {
     @Test fun reopensStoreThroughGeneratedBinding() {
         val path = temp.newFolder("本机 数据").absolutePath
         val first = initializeHome(path) as CoreStatus.Ready
-        assertEquals(8u, first.storage?.schema)
+        assertEquals(9u, first.storage?.schema)
         assertTrue(requireNotNull(first.storage).createdAt > 0L)
         assertEquals(first, initializeHome(path))
     }

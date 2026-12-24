@@ -7,7 +7,7 @@ use std::{
     path::Path,
     sync::{Arc, RwLock},
 };
-mod account;
+mod ai_config;
 mod channels;
 mod conversation;
 mod plugin_tools;
@@ -32,18 +32,11 @@ fn field<'a>(req: &'a Value, k: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("请检查字段 {k}"))
 }
 fn connect(dir: &Path, id: &str, key: &dyn Platform) -> Result<Endpoint, String> {
-    let p = if id == account::PROVIDER_ID {
-        account::managed_provider(dir, key, false)?
-    } else {
-        providers::list(dir)
-            .map_err(|_| "读取连接失败")?
-            .into_iter()
-            .find(|p| p.id == id && p.enabled)
-            .ok_or("连接已停用或不存在")?
-    };
-    if !p.enabled {
-        return Err("连接已停用或不存在".into());
-    }
+    let p = providers::list(dir)
+        .map_err(|_| "读取连接失败")?
+        .into_iter()
+        .find(|p| p.id == id && p.enabled)
+        .ok_or("连接已停用或不存在")?;
     if !matches!(p.protocol.as_str(), "openai-compatible" | "openai") {
         return Err("当前仅支持 OpenAI 兼容协议".into());
     }
@@ -71,6 +64,35 @@ fn model(
 ) -> Result<(Endpoint, String), String> {
     let (ep, name, _, _) = configured_model(dir, purpose, explicit, key)?;
     Ok((ep, name))
+}
+// Pin the destination shown before microphone/screen capture. Never send a
+// recording to a lone chat model just because no STT binding was specified.
+fn capture_target(dir: &Path, purpose: &str) -> Reply {
+    if !matches!(purpose, "stt" | "vision") {
+        return Err("不支持该采集用途".into());
+    }
+    let mut providers = providers::list(dir)
+        .map_err(|_| "读取连接失败")?
+        .into_iter()
+        .filter(|p| p.enabled);
+    let snapshot = chat::command(dir, &json!({"op":"snapshot"}))?;
+    let (provider, name) = if purpose == "stt" && snapshot["configured"]["stt"] != true {
+        let provider = providers.next().ok_or("请先在模型库添加转写 API 连接")?;
+        if providers.next().is_some() {
+            return Err("有多个连接，请在模型中心绑定语音转文字模型".into());
+        }
+        (provider, "gpt-4o-transcribe".to_owned())
+    } else {
+        let selected = model_route(dir, purpose, None)?
+            .into_iter()
+            .next()
+            .ok_or("请先绑定可用模型")?;
+        let provider = providers
+            .find(|p| p.id == selected["provider_id"])
+            .ok_or("连接已停用")?;
+        (provider, field(&selected, "name")?.to_owned())
+    };
+    Ok(json!({"id":provider.id,"provider":provider.name,"model":name,"url":provider.base_url}))
 }
 fn configured_model(
     dir: &Path,
@@ -211,11 +233,21 @@ fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Re
     let _guard = ACCESS.try_read().map_err(|_| "正在恢复数据，请稍后重试")?;
     match op {
         "send" => run(conversation::send(dir, &req, key, delta, false)),
+        "ai_preview" | "ai_import" => ai_config::command(dir, &req, key),
         "remote_models" | "probe" => {
             let ep = connect(dir, field(&req, "provider_id")?, key)?;
             run(async {
                 if op == "remote_models" {
                     Ok(json!(ep.models().await.map_err(|e| e.to_string())?))
+                } else if req["purpose"] == "tts" {
+                    let model = field(&req, "name")?;
+                    let sample = json!({
+                        "op":"media_tts", "purpose":"tts", "text":"你好，这是语音测试。",
+                        "voice":req["voice"], "format":req["format"]
+                    });
+                    bo_capabilities::command(dir, &sample, Some(&ep), model).await
+                } else if !req["purpose"].is_null() && req["purpose"] != "chat" {
+                    Err("请选择聊天或文字转语音测试".into())
                 } else {
                     ep.probe(field(&req, "name")?)
                         .await
@@ -238,8 +270,25 @@ fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Re
         "backup_pending_settings" => bo_storage::backup::preferences::pending(dir),
         "channel_start" => Err("请通过平台启动渠道".into()),
         op if op.starts_with("channel_") => channels::control(dir, &req),
-        op if op.starts_with("account_") => account::command(dir, &req, key),
         op if op.starts_with("plugin_") => bo_plugin::command(dir, &req),
+        "capture_target" => capture_target(dir, field(&req, "purpose")?),
+        "media_stt" | "media_screen" => {
+            let purpose = if op == "media_stt" { "stt" } else { "vision" };
+            let target = capture_target(dir, purpose)?;
+            if target != req["target"] {
+                return Err("模型配置已变化，请重新开始".into());
+            }
+            let ep = connect(dir, field(&target, "id")?, key)?;
+            if ep.base_url != target["url"] {
+                return Err("目标地址已变化，请重新开始".into());
+            }
+            run(bo_capabilities::command(
+                dir,
+                &req,
+                Some(&ep),
+                field(&target, "model")?,
+            ))
+        }
         op if op.starts_with("media_") => {
             let selected = match op {
                 "media_vision" | "media_tts" | "media_image" => Some(model(

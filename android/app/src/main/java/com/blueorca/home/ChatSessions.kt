@@ -16,8 +16,8 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
 @Composable
-internal fun ChatSessions(store: ChatStore, data: ChatSnapshot, selected: String?, open: (String) -> Unit) {
-    var tab by remember { mutableIntStateOf(0) }
+internal fun ChatSessions(store: ChatStore, data: ChatSnapshot, selected: String?, showPersonas: Boolean, open: (String) -> Unit) {
+    var tab by remember(showPersonas) { mutableIntStateOf(if (showPersonas) 1 else 0) }
     var session by remember { mutableStateOf<ChatSession?>(null) }
     var persona by remember { mutableStateOf<ChatPersona?>(null) }
     var trash by remember { mutableStateOf<ChatSession?>(null) }

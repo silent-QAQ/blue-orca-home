@@ -31,7 +31,9 @@ fn request(path: &str, raw: &str, bridge: Mobile) -> Result<String, String> {
     if raw.len() > 512 * 1024
         && !matches!(
             req["op"].as_str(),
-            Some("media_import" | "plugin_install" | "plugin_update")
+            Some(
+                "media_import" | "media_stt" | "media_screen" | "plugin_install" | "plugin_update"
+            )
         )
     {
         return Err("请求过大".into());

@@ -99,26 +99,37 @@ fn audio(payload: net::Payload) -> Result<Vec<u8>, String> {
         if n == 0 || n > AUDIO - 44 || !n.is_multiple_of(2) {
             return Err("PCM 音频长度无效".into());
         }
-        // OpenAI PCM is 24 kHz, mono, signed 16-bit little endian.
-        let mut bytes = Vec::with_capacity(44 + n);
-        bytes.extend_from_slice(b"RIFF");
-        bytes.extend_from_slice(&(36 + n as u32).to_le_bytes());
-        bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
-        bytes.extend_from_slice(&24000u32.to_le_bytes());
-        bytes.extend_from_slice(&48000u32.to_le_bytes());
-        bytes.extend_from_slice(b"\x02\0\x10\0data");
-        bytes.extend_from_slice(&(n as u32).to_le_bytes());
-        bytes.extend(payload.bytes);
-        return Ok(bytes);
+        return Ok(wav(payload.bytes, 24000));
     }
     Ok(payload.bytes)
+}
+// Mono, signed 16-bit little endian; the caller bounds the size and sample rate.
+fn wav(pcm: Vec<u8>, rate: u32) -> Vec<u8> {
+    let n = pcm.len();
+    let mut bytes = Vec::with_capacity(44 + n);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + n as u32).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
+    bytes.extend_from_slice(&rate.to_le_bytes());
+    bytes.extend_from_slice(&(rate * 2).to_le_bytes());
+    bytes.extend_from_slice(b"\x02\0\x10\0data");
+    bytes.extend_from_slice(&(n as u32).to_le_bytes());
+    bytes.extend(pcm);
+    bytes
 }
 fn object(payload: net::Payload) -> Result<Value, String> {
     serde_json::from_slice(&payload.bytes).map_err(|_| "模型响应不是有效 JSON".into())
 }
 async fn vision(dir: &Path, req: &Value, ep: &Endpoint, model: &str) -> Result<Value, String> {
     let url = field(req, "url", "");
-    let mut image = if !url.is_empty() {
+    let mut image = if req["op"] == "media_screen" {
+        let data = req["data"]
+            .as_str()
+            .filter(|d| d.len() <= IMAGE.div_ceil(3) * 4)
+            .ok_or("屏幕图像无效")?
+            .to_owned();
+        blocking(move || store::remote_part(&store::decode(&data, IMAGE)?, "image/jpeg")).await?
+    } else if !url.is_empty() {
         if req["allow_remote"] != true {
             return Err("请先确认将下载这张公网图片并发给识图模型".into());
         }
@@ -208,7 +219,14 @@ pub async fn command(
         "media_tts" => {
             let ep = configured("tts")?;
             let text = input(req, "text", 2000)?;
-            let voice = field(req, "voice", "alloy");
+            // Dafeiyu's speech models use a different voice catalogue.
+            let default_voice =
+                if model.to_ascii_lowercase().contains("dafeiyu") || model.contains("大肥鱼") {
+                    "deepseek"
+                } else {
+                    "alloy"
+                };
+            let voice = field(req, "voice", default_voice);
             if voice.len() > 128 || voice.chars().any(char::is_control) {
                 return Err("音色名称无效".into());
             }
@@ -220,7 +238,22 @@ pub async fn command(
             let payload = net::post(ep, "audio/speech", body, AUDIO.div_ceil(3) * 4 + 4096).await?;
             blocking(move || store::save_audio(&dir, &audio(payload)?)).await
         }
-        "media_vision" => vision(&dir, req, configured("vision")?, model).await,
+        "media_stt" => {
+            let ep = configured("stt")?;
+            let pcm = store::decode(field(req, "data", ""), 16000 * 2 * 60)?;
+            if !pcm.len().is_multiple_of(2) {
+                return Err("录音采样不完整".into());
+            }
+            let payload =
+                net::transcribe(ep, model, wav(pcm, 16000), field(req, "language", "auto")).await?;
+            let response = object(payload)?;
+            let text = field(&response, "text", "");
+            if text.is_empty() || text.chars().count() > 16000 {
+                return Err("未识别到有效语音，请重新说话".into());
+            }
+            Ok(json!({"text":text}))
+        }
+        "media_vision" | "media_screen" => vision(&dir, req, configured("vision")?, model).await,
         "media_image" => {
             let ep = configured("image")?;
             let prompt = input(req, "text", 4000)?;

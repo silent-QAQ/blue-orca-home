@@ -2,7 +2,6 @@ package com.blueorca.home
 
 import android.content.ContentResolver
 import android.graphics.BitmapFactory
-import android.media.MediaPlayer
 import android.net.Uri
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -143,12 +142,14 @@ internal fun MediaPreview(path: String, id: String) {
 
 @Composable
 private fun MediaVoice(file: File) {
-    var player by remember(file) { mutableStateOf<MediaPlayer?>(null) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var player by remember(file) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var failure by remember(file) { mutableStateOf(false) }
     fun release() {
         val old = player
         player = null
-        old?.release()
+        old?.cancel()
     }
     DisposableEffect(file) { onDispose { release() } }
     OutlinedButton(onClick = {
@@ -156,28 +157,17 @@ private fun MediaVoice(file: File) {
             release()
         } else {
             failure = false
-            try {
-                val current = MediaPlayer()
-                player = current
-                current.setOnCompletionListener { if (player === it) release() }
-                current.setOnErrorListener { failed, _, _ ->
-                    if (player === failed) {
-                        failure = true
-                        release()
-                    }
-                    true
+            if (context.livePrefs().voiceLevel() == VoiceLevel.Silent) {
+                android.widget.Toast.makeText(context,"角色已静音，请先切换声音档位。",android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                val task = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    try { AvatarSound.talk(context) { playSpeechFile(file) } }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { failure = true }
+                    finally { if (player === coroutineContext[kotlinx.coroutines.Job]) player = null }
                 }
-                current.setOnPreparedListener {
-                    if (player === it) try { it.start() } catch (_: Exception) {
-                        failure = true
-                        release()
-                    }
-                }
-                current.setDataSource(file.absolutePath)
-                current.prepareAsync()
-            } catch (_: Exception) {
-                release()
-                failure = true
+                player = task
+                task.start()
             }
         }
     }) { Text(if (player == null) "播放语音" else "停止播放") }

@@ -51,6 +51,19 @@ fn answer(text: &str) -> Reply {
 }
 
 #[test]
+fn retired_account_commands_and_stale_selections_cannot_create_a_connection() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    bo_storage::initialize(dir).unwrap();
+    let call = |request| execute(dir, request, &Local, &|_, _| {});
+    assert!(call(json!({"op":"account_status"})).is_err());
+    // No model name: even a regression in provider lookup must not send a probe.
+    let stale = json!({"op":"probe","provider_id":"dafeiyu_account"});
+    assert_eq!(call(stale).unwrap_err(), "连接已停用或不存在");
+    assert!(providers::list(dir).unwrap().is_empty());
+}
+
+#[test]
 fn onebot_generation_never_commits_an_unconfirmed_answer() {
     use tungstenite::{Message, WebSocket};
     fn read(ws: &mut WebSocket<TcpStream>) -> Value {

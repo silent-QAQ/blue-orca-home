@@ -281,10 +281,15 @@ fn route(base: &str, action: &str) -> Result<Url, String> {
         return Err("模型地址无效".into());
     }
     let path = url.path().trim_end_matches('/');
-    let prefix = ["/chat/completions", "/images/generations", "/audio/speech"]
-        .into_iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path);
+    let prefix = [
+        "/chat/completions",
+        "/images/generations",
+        "/audio/speech",
+        "/audio/transcriptions",
+    ]
+    .into_iter()
+    .find_map(|suffix| path.strip_suffix(suffix))
+    .unwrap_or(path);
     let target = if path.is_empty() {
         format!("/v1/{action}")
     } else {
@@ -299,17 +304,49 @@ pub(crate) async fn post(
     body: Value,
     max: usize,
 ) -> Result<Payload, String> {
+    let request = model_request(ep, action)?.json(&body);
+    drop(body);
+    read(request.send().await.map_err(network)?, max, false).await
+}
+
+fn model_request(ep: &Endpoint, action: &str) -> Result<reqwest::RequestBuilder, String> {
     let url = route(&ep.base_url, action)?;
     let http = client(u64::from(ep.timeout_seconds.clamp(1, 600)))
         .build()
         .map_err(network)?;
-    let mut request = http.post(url).json(&body);
-    drop(body);
+    let mut request = http.post(url);
     if !ep.key.is_empty() {
         let key = std::str::from_utf8(&ep.key).map_err(|_| "密钥格式无效")?;
         request = request.bearer_auth(key);
     }
-    read(request.send().await.map_err(network)?, max, false).await
+    Ok(request)
+}
+
+// NanoWhisper's OpenAI-compatible transport, using the host's authenticated client.
+pub(crate) async fn transcribe(
+    ep: &Endpoint,
+    model: &str,
+    wav: Vec<u8>,
+    language: &str,
+) -> Result<Payload, String> {
+    use reqwest::multipart::{Form, Part};
+    let file = Part::bytes(wav)
+        .file_name("audio.wav")
+        .mime_str("audio/wav")
+        .map_err(network)?;
+    let mut form = Form::new()
+        .part("file", file)
+        .text("model", model.to_owned());
+    match language {
+        "auto" => (),
+        "zh-Hans" | "zh-Hant" => form = form.text("language", "zh"),
+        code if code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()) => {
+            form = form.text("language", code.to_owned())
+        }
+        _ => return Err("转写语言无效".into()),
+    }
+    let request = model_request(ep, "audio/transcriptions")?.multipart(form);
+    read(request.send().await.map_err(network)?, 128 * 1024, false).await
 }
 
 #[cfg(test)]

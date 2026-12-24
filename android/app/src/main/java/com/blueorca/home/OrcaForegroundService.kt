@@ -21,6 +21,7 @@ internal fun Context.canNotify(): Boolean {
 
 class OrcaForegroundService : Service() {
     private var ball: FloatingBall? = null
+    internal fun voiceBall() = ball?.takeIf { it.isShown() }
     internal fun suspendBall(hidden: Boolean) { ball?.suspendDisplay(hidden) }
     private val home get() = (application as OrcaApplication).home
     override fun onBind(intent: Intent?): IBinder? = null

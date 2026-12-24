@@ -1,6 +1,10 @@
 # GitHub 发布与 Android 更新
 
-仓库为 `silent-QAQ/blue-orca-home`。Android 发布使用 tag `v<versionName>-build<versionCode>`，例如 `v0.1.0-build11`。推送 tag 后，GitHub Actions 运行 release 单元测试并构建已签名 APK，创建 GitHub Release，同时上传 `blue-orca-home-android.apk`、`update.json` 和 `SHA256SUMS.txt`。tag 中的 build 号必须与 APK `versionCode` 相同。
+仓库为 `silent-QAQ/blue-orca-home`。Android 发布使用 tag `v<versionName>-build<versionCode>`，例如 `v0.1.0-build11`。推送 tag 后，GitHub Actions 运行 Debug 单元测试并构建已签名 APK，创建 GitHub Release，同时上传 `blue-orca-home-android.apk`、`update.json` 和 `SHA256SUMS.txt`。tag 中的 build 号必须与 APK `versionCode` 相同。
+
+## 公测分支
+
+`release/public-beta` 的 `v0.2.0-beta.1-build22` 使用正式签名，标为公测并作为 Latest 供旧版的 `/releases/latest` 获取。此分支不包含小镇登录、游玩、网络代理、资源或服务端。更新说明见 [公测 1](public-beta-22.md)，意见入口见 [玩法预览](town-gameplay.md)。后续版本应使用高于 22 的构建号。
 
 ## 签名密钥
 

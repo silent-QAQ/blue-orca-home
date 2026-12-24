@@ -68,7 +68,7 @@ internal fun ModelCenter(path: String, initialPurpose: String, openConnections: 
                         })
                 }
             }
-            Text("这里配置 API 连接、模型参数和各用途绑定；识图、绘图、语音及网页操作请到「媒体与联网」实际使用。",
+            Text("这里配置 API 连接、模型参数和各用途绑定；识图、绘图、语音及网页操作由 Agent 按需调用工具。",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
                 color = chatMuted, style = MaterialTheme.typography.bodySmall)
             if (store.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -102,6 +102,7 @@ private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: 
     var compatibility by remember { mutableStateOf<ReasoningOptions?>(null) }
     var deleting by remember { mutableStateOf<ChatModel?>(null) }
     var probe by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var sample by remember { mutableStateOf<String?>(null) }
     val name = input.trim()
     val matches = remember(remote, name) { remote.orEmpty().filter { it.contains(name, ignoreCase = true) } }
     val alreadySaved = data.models.any { it.provider == provider?.id && it.name == name }
@@ -128,6 +129,7 @@ private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: 
                         providers.isEmpty() -> "连接已全部停用，请先启用一个连接。"
                         else -> "${providers.size} 个已启用 · ${data.providers.size - providers.size} 个已停用"
                     }, style = MaterialTheme.typography.bodyMedium, color = chatMuted)
+                    QuickAiImport(store, notify)
                     Button(onClick = openConnections, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
                         Text(if (data.providers.isEmpty()) "添加 API 连接" else "管理 API 连接")
                     }
@@ -216,15 +218,47 @@ private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: 
         }
     }
     probe?.let { (id, model) ->
-        ChatConfirm("测试模型？", "将向 ${data.providerName(id)} 发送聊天测试请求，可能消耗额度。非聊天模型可能不支持此测试。\n$model",
-            "开始测试", { probe = null }) {
+        val boundToSpeech = data.models.any { it.provider == id && it.name == model && it.id in data.route("tts") }
+        val speechHint = boundToSpeech || Regex("""(^|[-_./])tts($|[-_./])""", RegexOption.IGNORE_CASE).containsMatchIn(model)
+        var purpose by remember(id, model) { mutableStateOf(if (speechHint) "tts" else "chat") }
+        var voice by remember(id, model) { mutableStateOf("") }
+        var format by remember(id, model) { mutableStateOf("wav") }
+        val tts = purpose == "tts"
+        fun startProbe() {
             probe = null
             clearNotice()
             store.run {
-                orcaCall(store.path, chatRequest("probe", "provider_id" to id, "name" to model))
-                notify("测试成功 · $model")
+                val request = chatRequest("probe", "provider_id" to id, "name" to model, "purpose" to purpose)
+                if (tts) {
+                    request.put("voice", voice.trim()).put("format", format)
+                    sample = mediaRequest(store.path, request).getString("id")
+                    notify("语音合成成功 · $model")
+                } else {
+                    orcaCall(store.path, request)
+                    notify("聊天测试成功 · $model")
+                }
             }
         }
+        AlertDialog(onDismissRequest = { probe = null }, title = { Text("测试模型") },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("${data.providerName(id)} · $model")
+                    ChatChoice("测试用途", purpose, listOf("chat" to "聊天", "tts" to "文字转语音"), true) { purpose = it }
+                    if (tts) {
+                        OutlinedTextField(voice, { voice = it.take(128) }, Modifier.fillMaxWidth(), singleLine = true,
+                            label = { Text("音色（留空自动）") })
+                        ChatChoice("音频格式", format, listOf("wav" to "WAV", "mp3" to "MP3", "ogg" to "OGG"), true) { format = it }
+                        Text("将合成「你好，这是语音测试。」并保存到媒体库，可能消耗额度。")
+                    } else Text("将发送一条简短的聊天请求，可能消耗额度。仅适用于聊天模型。")
+                }
+            },
+            dismissButton = { TextButton(onClick = { probe = null }) { Text("取消") } },
+            confirmButton = { TextButton(onClick = ::startProbe, enabled = enabled) { Text(if (tts) "合成试听" else "测试聊天") } })
+    }
+    sample?.let { mediaId ->
+        AlertDialog(onDismissRequest = { sample = null }, title = { Text("语音合成成功") },
+            text = { MediaPreview(store.path, mediaId) },
+            confirmButton = { TextButton(onClick = { sample = null }) { Text("完成") } })
     }
     deleting?.let { row ->
         ChatConfirm("删除模型？", "将移除 ${data.providerName(row.provider)} 下的 ${row.name}、独立参数及关联的场景绑定。",
@@ -241,6 +275,9 @@ private fun ModelScene(store: ChatStore, data: ChatSnapshot, scene: Pair<String,
     val (purpose, title) = scene
     val bound = data.bound(purpose)
     val route = data.route(purpose)
+    val prefs = androidx.compose.ui.platform.LocalContext.current.livePrefs()
+    var speech by remember(prefs) { mutableStateOf(SpeechMode.read(prefs)) }
+    val showBindings = purpose != "stt" || speech == SpeechMode.Online
     fun save(ids: List<String>) {
         if (ids.size > 32) { notify("每个场景最多选择 32 个模型"); return }
         store.save(chatRequest("bind", "purpose" to purpose, "model_ids" to JSONArray(ids))) {
@@ -251,9 +288,13 @@ private fun ModelScene(store: ChatStore, data: ChatSnapshot, scene: Pair<String,
     val enabled = !store.busy
     val hint = when (purpose) {
         "chat" -> "用于纯文字聊天。带图消息在「视觉识图」中单独配置。"
-        "image" -> "用于媒体页的绘图请求，请选择支持图像生成的模型。"
-        "tts" -> "用于媒体页的语音合成和聊天中的朗读工具。"
-        "stt" -> "可先保存转写模型。此版本尚未提供录音或音频转写入口。"
+        "image" -> "用于 Agent 绘图工具，请选择支持图像生成的模型。"
+        "tts" -> "语音对话、自由语音和朗读工具使用此处绑定的模型。语音对话仅在未绑定时使用系统朗读。"
+        "stt" -> when (speech) {
+            SpeechMode.Local -> "单次语音和自由语音均在手机上识别普通话，无需绑定 API。录音不上传，识别后的文字发给当前会话。"
+            SpeechMode.Online -> "单次语音和自由语音都会将录音发送到下方选定的在线转写模型。请选择支持 audio/transcriptions 的模型。"
+            SpeechMode.System -> "单次语音使用手机系统识别服务，是否联网由系统决定。自由语音使用内置本地中文模型。"
+        }
         "vision" -> "用于带图聊天、图片识别和识图工具。"
         "diary" -> "用于整理会话历史，不会改变聊天模型。"
         else -> "仅保存此场景的模型选择，不会启用额外服务。"
@@ -262,18 +303,29 @@ private fun ModelScene(store: ChatStore, data: ChatSnapshot, scene: Pair<String,
         item {
             ChatCard {
                 Text("${title}模型", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                if (purpose == "stt") {
+                    ChatChoice("识别方式", speech.name, SpeechMode.entries.map { it.name to it.title }, enabled) {
+                        speech = SpeechMode.valueOf(it)
+                        prefs.edit().putString("speech_mode", it).remove("system_speech").apply()
+                    }
+                    if (showBindings && route.isNotEmpty()) TextButton(onClick = { save(emptyList()) }, enabled = enabled) { Text("清除在线绑定") }
+                }
                 Text(hint, color = chatMuted, style = MaterialTheme.typography.bodyMedium)
+                if (!showBindings) return@ChatCard
                 Text("可多选，排在前面的优先使用。聊天和日记遇到连接失败或限流时可切换备用模型。", color = chatMuted)
                 if (bound == null) Text(when {
                     data.configured(purpose) -> "已绑定的连接均已停用。"
+                    purpose == "tts" -> "未绑定，语音对话将使用手机系统朗读。"
+                    purpose == "stt" && data.providers.count { it.enabled } == 1 -> "默认：gpt-4o-transcribe · ${data.providers.first { it.enabled }.name}"
+                    purpose == "stt" -> "请添加一个 API 连接；有多个连接时请明确选择转写模型。"
                     data.models.isEmpty() -> "还没有可用模型。"
-                    data.models.size == 1 && purpose in setOf("chat", "vision", "image", "tts", "diary") -> "未绑定，调用时会使用唯一可用的模型。"
+                    data.models.size == 1 && purpose in setOf("chat", "vision", "image", "diary") -> "未绑定，调用时会使用唯一可用的模型。"
                     else -> "未绑定，请从下方选择。"
                 }, style = MaterialTheme.typography.bodySmall)
                 TextButton(onClick = library, enabled = enabled) { Text("前往模型库") }
             }
         }
-        items(data.models.sortedBy { route.indexOf(it.id).let { i -> if (i < 0) Int.MAX_VALUE else i } }, key = { it.id }) { model ->
+        if (showBindings) items(data.models.sortedBy { route.indexOf(it.id).let { i -> if (i < 0) Int.MAX_VALUE else i } }, key = { it.id }) { model ->
             val rank = route.indexOf(model.id)
             val selected = rank >= 0
             Surface(onClick = {

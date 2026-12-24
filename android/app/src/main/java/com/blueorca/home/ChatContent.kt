@@ -27,6 +27,9 @@ import androidx.compose.ui.unit.em
 private const val TOKEN = "[A-Za-z0-9_-]{1,80}"
 private const val IMAGE_ID = "media/(?:uploads/$TOKEN|imagegen/images)/$TOKEN\\.(?:png|jpe?g|webp)"
 private const val AUDIO_ID = "media/tts/voice/$TOKEN\\.(?:wav|mp3|ogg)"
+internal val replyVoiceMarker = Regex("""\[\[voice:($AUDIO_ID)]]\s*$""")
+internal fun replyPlainText(text: String) = text.replace(replyVoiceMarker, "")
+    .replace(Regex("""\[\[img:($IMAGE_ID)]]|!\[[^\[\]\n]{0,120}]\(($IMAGE_ID)\)"""), "").trim()
 private val inlineToken = Regex(
     """`([^`\n]+)`|\[\[img:($IMAGE_ID)]]|\[\[voice:($AUDIO_ID)]]|!\[[^\[\]\n]{0,120}]\(($IMAGE_ID)\)""" +
         """|\*\*([^*`\[\n]+)\*\*|\*([^*`\[\n]+)\*|~~([^~`\[\n]+)~~"""

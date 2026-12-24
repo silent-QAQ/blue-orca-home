@@ -37,7 +37,9 @@ internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: ()
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             SettingsGroup("通用", listOf(AppPage.Preferences, AppPage.Privacy), open)
             SettingsGroup("显示与壁纸", listOf(AppPage.Appearance), open)
+            SettingsGroup("数据与渠道", listOf(AppPage.Channels, AppPage.Backup), open)
             BallSettings()
+            PhoneControlSettings()
             GithubUpdateSettings()
             SettingsGroup("应用信息", listOf(AppPage.About), open)
         }
@@ -79,7 +81,7 @@ private fun BallSettings() {
                 }.onFailure { issue = "请在系统设置中允许悬浮窗。" }
             })
         }
-        Text("拖动调整位置，点按展开菜单。长按直接使用系统语音识别，识别后发给当前会话并朗读回复。隐藏后重新打开应用即可恢复。", color = chatMuted)
+        Text("长按说一句，或点「自由语音」连续对话。声波随音量起伏，蓝字显示识别结果和回复。自由语音停顿 2 秒后自动发送，朗读结束再听下一句。点球结束语音。", color = chatMuted)
         if (issue.isNotEmpty()) Text(issue, color = chatMuted)
         Row {
             VisualPicker(Visual.Ball, "更换球图标") { issue = "图标已更新" }

@@ -91,8 +91,11 @@ jobs:
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
-          name: 大肥鱼之家 ${{ steps.package.outputs.version }}
-          generate_release_notes: true
+          name: 大肥鱼之家 ${{ github.ref_name == 'v0.2.0-beta.1-build22' && '公测版 ' || '' }}${{ steps.package.outputs.version }}
+          body_path: ${{ github.ref_name == 'v0.2.0-beta.1-build22' && 'docs/public-beta-22.md' || '' }}
+          generate_release_notes: ${{ github.ref_name != 'v0.2.0-beta.1-build22' }}
+          make_latest: true
+          fail_on_unmatched_files: true
           files: |
             release/blue-orca-home-android.apk
             release/update.json

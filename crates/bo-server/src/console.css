@@ -118,3 +118,10 @@ dialog .error {position:sticky;bottom:0}
   button,select {padding:7px 9px} .chat>.bar {padding:7px 12px} #composer {margin:8px;padding:8px} textarea {height:56px}
   dialog {padding:16px} #empty {padding-top:4vh}
 }
+#aiImportBox {margin-bottom:20px;padding:14px;border-radius:12px;background:#edf8f8;overflow-wrap:anywhere}
+#aiImportBox select {width:100%;margin:8px 0}
+#aiDetails {margin-top:10px}
+#aiResult {color:var(--sea)}
+
+#townPanel p {line-height:1.7}
+#townPanel a {color:inherit;text-decoration:underline}

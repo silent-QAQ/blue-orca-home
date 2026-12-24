@@ -296,7 +296,10 @@ pub(super) fn restore(
     if header.len() != 4
         || header[0] != "blue-orca-home"
         || header[1] != 1
-        || (header[2] != 5 && header[2] != 6 && header[2] != crate::MIGRATIONS.len())
+        || (header[2] != 5
+            && header[2] != 6
+            && header[2] != 8
+            && header[2] != crate::MIGRATIONS.len())
         || header[3].as_i64().is_none()
     {
         return Err(Invalid);
@@ -384,6 +387,24 @@ pub(super) fn restore(
         current = reader.record(LINE)?;
     }
     counts["model_options"] = json!(total);
+    if header[2] == 8 {
+        // Backup rows are checked before removing the retired provider and its models.
+        db.execute_batch(include_str!("../../migrations/retire_relay_provider.sql"))?;
+        for name in ["providers", "models", "model_bindings"] {
+            let remaining: i64 =
+                db.query_row(&format!("SELECT count(*) FROM {name}"), [], |row| {
+                    row.get(0)
+                })?;
+            counts[name] = remaining.into();
+        }
+        let options: i64 = db.query_row(
+            "SELECT count(*) FROM app_settings
+             WHERE key GLOB 'model_profile:*' OR key GLOB 'model_compatibility:*'",
+            [],
+            |row| row.get(0),
+        )?;
+        counts["model_options"] = options.into();
+    }
     let mut staged = Vec::new();
     let mut ids = BTreeSet::new();
     while current

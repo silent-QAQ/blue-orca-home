@@ -6,6 +6,8 @@
         <item name="android:windowNoTitle">true</item>
     </style>
     <string name="app_name">大肥鱼之家</string>
+    <string name="phone_assistant">大肥鱼之家 · 手机助手</string>
+    <string name="phone_assistant_description">可选双音量键开启自由语音。手动开启接管后，按你的要求识别当前屏幕，将截图发送到所选视觉模型，确认后模拟点击。可随时从通知栏停止。</string>
     <string name="live_wallpaper_name">大肥鱼 Live2D</string>
     <string name="live_wallpaper_description">大肥鱼之家 Live2D 动态壁纸</string>
     <string name="welcome">欢迎回家</string>

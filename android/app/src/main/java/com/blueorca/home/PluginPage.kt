@@ -175,7 +175,11 @@ private fun PluginCard(plugin: JSONObject, enabled: Boolean, running: Boolean, o
     var once by remember(granted, status) { mutableStateOf(emptySet<String>()) }
     val settings = plugin.getJSONObject("settings")
     val tools = plugin.getJSONArray("tools")
-    val source = if (plugin.getString("source") == "example") "随附示例" else "本地导入"
+    val source = when (plugin.getString("source")) {
+        "example" -> "随附示例"
+        "market" -> "云端市场"
+        else -> "本地导入"
+    }
     var input by remember { mutableStateOf("") }
     var detail by remember { mutableStateOf(false) }
     fun request(op: String) = JSONObject().put("op", "plugin_$op").put("id", id)

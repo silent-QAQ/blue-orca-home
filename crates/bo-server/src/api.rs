@@ -100,10 +100,19 @@ impl Connections {
 pub enum Command {
     Snapshot {},
     Diagnostics {},
+    AiPreview {
+        config: Value,
+    },
+    AiImport {
+        config: Value,
+        revision: i64,
+        confirmed: bool,
+    },
     RemoteModels {
         provider_id: String,
     },
     Probe {
+        purpose: Option<String>,
         provider_id: String,
         name: String,
     },
@@ -342,26 +351,6 @@ pub enum Command {
         #[serde(default)]
         approved: Vec<String>,
     },
-    AccountStatus {},
-    AccountLogin {
-        username: String,
-        password: String,
-    },
-    AccountRegister {
-        username: String,
-        password: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        email: Option<String>,
-    },
-    AccountSync {},
-    AccountEnsureKey {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        force: Option<bool>,
-    },
-    AccountApi {
-        path: String,
-    },
-    AccountLogout {},
 }
 
 #[derive(Serialize, Deserialize)]
@@ -580,7 +569,9 @@ pub fn safe_error(error: &str) -> Failure {
     // Never echo upstream messages, request fields or database errors.
     let message = error.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
-    if has(&["取消", "停止", "cancel"]) {
+    if has(&["ai 配置"]) {
+        "AI 配置无效或已变化，请检查地址、模型列表并重新导入"
+    } else if has(&["取消", "停止", "cancel"]) {
         "已停止生成"
     } else if has(&["超时", "timeout", "timed out"]) {
         "连接超时，请检查网络和超时设置"
@@ -632,6 +623,8 @@ mod tests {
         for payload in [
             json!({"op":"send"}),
             json!({"op":"export"}),
+            json!({"op":"account_status"}),
+            json!({"op":"account_login","username":"fixture","password":"fixture"}),
             json!({"op":"bind","purpose":"chat","model_id":"m","path":"x"}),
             json!({"op":"bind","purpose":"unknown","model_id":"m"}),
         ] {

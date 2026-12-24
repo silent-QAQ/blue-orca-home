@@ -167,8 +167,18 @@ pub struct Package {
 
 impl Package {
     pub fn from_request(req: &Value) -> Result<Self> {
-        if req["source"] != "local" {
-            return Err(Error("仅接受本地主动导入的插件包"));
+        match req["source"].as_str() {
+            Some("local") => {}
+            // Pin the manifest + module together, independently of the download.
+            // verify() recomputes this digest on both preview and installation.
+            Some("market") => {
+                if req["sha256"]
+                    != "142de6b992d1a499e6c371e07a6a1f328c24227554113193bf9fb1fff3963a24"
+                {
+                    return Err(Error("插件包与市场版本不符，请更新应用后重试"));
+                }
+            }
+            _ => return Err(Error("不支持的插件包来源")),
         }
         let text = req["manifest"]
             .as_str()

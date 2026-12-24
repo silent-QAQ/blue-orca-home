@@ -121,12 +121,15 @@ internal class HomeRuntime(private val app: Application) {
             watchNetwork(active)
             syncService()
             if (!active && exiting) forgetConversation()
-        }, avatarActions = { if (livePrefs.getBoolean("enabled", true)) livePrefs.actions().filter { it.enabled }.map { it.id } else emptyList() },
-            onAvatarAction = { action -> livePrefs.trigger(action) }
+        }, avatarActions = { if (livePrefs.getBoolean("enabled", true) || AvatarBubble.wallpaperVisible)
+            livePrefs.actions().filter { it.enabled }.map { it.id } else emptyList() },
+            onAvatarAction = { action -> livePrefs.trigger(action) },
+            onReply = { if (livePrefs.getBoolean("bubble",true)) AvatarBubble.show(it) }
         ).also { it.load() }
     }
 
     private fun forgetConversation() {
+        AvatarBubble.clear()
         threadJob?.cancel()
         threadJob = null
         thread = null
@@ -188,7 +191,7 @@ internal class HomeRuntime(private val app: Application) {
         foregroundStatusJob?.cancel()
         foregroundStatusJob = null
         val allowed = if (app.canNotify()) requested else 0
-        if (allowed and BackgroundTask.Chat.bit == 0 && thread?.turn != null) {
+        if (allowed and BackgroundTask.Chat.bit == 0 && thread?.turn != null && !BallVoiceService.owns(thread?.turn)) {
             notice = "未启用后台生成，已请求停止本轮。已提交的消息仍保存在本机。"
             thread?.stop()
         }
@@ -205,6 +208,8 @@ internal class HomeRuntime(private val app: Application) {
     }
 
     fun stopAll() {
+        BallVoiceService.stop()
+        PhoneAssistantService.connected?.stopControl()
         hideBall()
         thread?.stop()
         stopChannel()

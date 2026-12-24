@@ -73,6 +73,11 @@ impl Endpoint {
         Ok(url)
     }
 
+    /// Validated catalog URL, including the same loopback policy used for chat.
+    pub fn models_url(&self) -> Result<Url, Error> {
+        self.url("models")
+    }
+
     async fn send(&self, body: Option<Value>) -> Result<Response, Error> {
         let url = self.url(if body.is_some() {
             "chat/completions"

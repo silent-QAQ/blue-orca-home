@@ -1,5 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
@@ -8,6 +10,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <queries>
+        <intent><action android:name="android.speech.RecognitionService" /></intent>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
     </queries>
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -25,6 +28,15 @@
                 android:value="User-enabled floating chat controls, active OneBot connection or optional background runtime, stoppable via notification" />
         </service>
         <service android:name=".ScreenFrameService" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <service android:name=".BallVoiceService" android:exported="false" android:foregroundServiceType="microphone" />
+        <activity android:name=".VoiceStartActivity" android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.voice" android:theme="@style/QuickTheme" />
+        <service android:name=".PhoneAssistantService" android:exported="true"
+            android:label="@string/phone_assistant" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter><action android:name="android.accessibilityservice.AccessibilityService" /></intent-filter>
+            <meta-data android:name="android.accessibilityservice" android:resource="@xml/phone_assistant" />
+        </service>
+        <receiver android:name=".StopPhoneAssistant" android:exported="false" />
         <activity android:name=".QuickChatActivity" android:exported="false" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.quick" android:launchMode="singleTask"
             android:theme="@style/QuickTheme" android:windowSoftInputMode="adjustResize" />

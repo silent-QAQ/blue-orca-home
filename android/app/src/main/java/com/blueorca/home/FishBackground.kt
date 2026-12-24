@@ -42,7 +42,9 @@ internal fun FishBackground(modifier: Modifier, dimmed: Boolean, preview: Boolea
         onDispose { prefs.unregisterOnSharedPreferenceChangeListener(listener) }
     }
     var fallback by remember { mutableStateOf(false) }
-    Box(modifier.alpha(if (dimmed) 0.62f else 1f), contentAlignment = Alignment.Center) {
+    // With history, the parent of the scrollable message list observes unconsumed taps.
+    val touch = if (!dimmed && !fallback && (liveEnabled || preview)) Modifier.fishTouch(prefs) else Modifier
+    Box(modifier.then(touch).alpha(if (dimmed) 0.62f else 1f), contentAlignment = Alignment.Center) {
         if (fallback || (!liveEnabled && !preview)) Image(painterResource(R.drawable.dafeiyu), null, Modifier.fillMaxSize(0.7f))
         else AndroidView(factory = { FishView(it) { fallback = true } }, modifier = Modifier.fillMaxSize())
     }
@@ -88,7 +90,7 @@ private class FishView(context: Context, private val failed: () -> Unit) :
 }
 
 // The supplied idle.motion3 contains only linear segments (kind, end time, end value).
-internal class IdleMotion(assets: AssetManager) {
+internal class IdleMotion(assets: AssetManager) : AvatarMotion {
     private val json = JSONObject(assets.open("$ROOT/idle.motion3.json").bufferedReader().use { it.readText() })
     private val duration = json.getJSONObject("Meta").getDouble("Duration")
     private val curves = json.getJSONArray("Curves")
@@ -101,7 +103,8 @@ internal class IdleMotion(assets: AssetManager) {
     // Dafeiyu's AngleX/Y/Z are physics inputs with no mesh keys of their own.
     // Drive the deformation outputs from physics settings 1–3 directly for idle.
     private val inputs = List(curves.length()) { curves.getJSONObject(it).getString("Id") }
-    val ids = inputs.map {
+    override val lips = listOf("ParamMouthOpenY")
+    override val ids = inputs.map {
         when (it) {
             "ParamAngleX", "ParamAngleY", "ParamAngleZ" -> "${it}2"
             "ParamBreath" -> "ParamBodyAngleY"
@@ -112,12 +115,12 @@ internal class IdleMotion(assets: AssetManager) {
     private var action: FishAction? = null
     private var actionStart = 0.0
 
-    fun setAction(next: FishAction?, seconds: Double) {
+    override fun setAction(next: FishAction?, seconds: Double) {
         action = next
         actionStart = seconds
     }
 
-    fun sample(seconds: Double, gyro: FishGyro): FloatArray {
+    override fun sample(seconds: Double, gyro: FishGyro): FloatArray {
         values.fill(0f)
         val t = (seconds % duration).toFloat()
         tracks.forEachIndexed { i, track ->
@@ -145,7 +148,7 @@ internal class IdleMotion(assets: AssetManager) {
 }
 
 internal class FishRenderer(
-    app: Context, private val worker: Handler, private val failed: () -> Unit
+    private val app: Context, private val worker: Handler, private val wallpaper: Boolean = false, private val failed: () -> Unit
 ) : Runnable {
     private val assets = app.assets
     private val gyro = FishGyro(app.getSystemService(android.hardware.SensorManager::class.java), worker)
@@ -158,14 +161,22 @@ internal class FishRenderer(
     private var width = 0
     private var height = 0
 
-    private lateinit var motion: IdleMotion
+    private lateinit var motion: AvatarMotion
+    private val bubble = BubbleOverlay(app,worker,wallpaper)
+    private var modelId = ""
+    private var outfit: String? = null
+    private var bowl = false
+    private var lips = intArrayOf()
     private lateinit var prefs: android.content.SharedPreferences
     private var lastActionNonce = 0L
     private var visible = true
 
-    private external fun create(data: ByteArray, ids: Array<String>): Long
+    private external fun create(data: ByteArray, ids: Array<String>, textures: Int, builtin: Boolean): Long
+    private external fun dress(handle: Long, keys: Array<String>, dyes: IntArray)
     private external fun bindTexture(handle: Long, index: Int)
-    private external fun draw(handle: Long, w: Int, h: Int, values: FloatArray): Boolean
+    private external fun clearPatches(handle: Long)
+    private var patches = emptyList<String>()
+    private external fun draw(handle: Long, w: Int, h: Int, values: FloatArray, top: Int): Boolean
     private external fun release(handle: Long)
 
     fun start(target: Any, w: Int, h: Int, prefs: android.content.SharedPreferences) {
@@ -182,22 +193,47 @@ internal class FishRenderer(
             check(context != EGL_NO_CONTEXT)
             surface = eglCreateWindowSurface(display, configs[0], target, intArrayOf(EGL_NONE), 0)
             check(surface != EGL_NO_SURFACE && eglMakeCurrent(display, surface, surface, context))
-            motion = IdleMotion(assets)
-            handle = create(assets.open("$ROOT/dafeiyu.moc3").use { it.readBytes() }, motion.ids)
+            loadAvatar()
+            lastActionNonce = prefs.getLong("action_nonce", 0L)
+            resize(w, h)
+        } catch (e: LinkageError) { fallback(e) }
+          catch (e: Exception) { fallback(e) }
+          catch (e: OutOfMemoryError) { fallback(e) }
+    }
+
+    private fun loadAvatar() {
+        val id = prefs.avatarId()
+        try { loadModel(id) }
+        catch (e: Throwable) {
+            if (id == DEFAULT_AVATAR || (e !is Exception && e !is OutOfMemoryError)) throw e
+            if (prefs.avatarId() == id) prefs.edit().remove("avatar").putString("avatar_failed",id).apply()
+            loadModel(DEFAULT_AVATAR)
+        }
+    }
+
+    private fun loadModel(id: String) {
+            if (handle != 0L) release(handle)
+            handle = 0L
+            val dir = if (id == DEFAULT_AVATAR) null else app.avatarDir(id)
+            val meta = dir?.let { JSONObject(it.resolve("model.json").readText()) }
+            motion = if (dir == null) IdleMotion(assets) else ImportedMotion(dir,requireNotNull(meta))
+            val count = meta?.getInt("textures") ?: 3
+            val data = dir?.resolve("model.moc3")?.readBytes() ?: assets.open("$ROOT/dafeiyu.moc3").use { it.readBytes() }
+            handle = create(data, motion.ids, count, dir == null)
             check(handle != 0L) { "模型初始化失败" }
-            repeat(3) { i ->
-                val bitmap = assets.open("$ROOT/texture_0$i.png").use { requireNotNull(BitmapFactory.decodeStream(it)) }
+            repeat(count) { i ->
+                val bitmap = if (dir != null) requireNotNull(decodeVisual(dir.resolve("$i.png").path,2048))
+                    else assets.open("$ROOT/texture_0$i.png").use { requireNotNull(BitmapFactory.decodeStream(it)) }
                 try {
                     bindTexture(handle, i)
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
                     check(GLES20.glGetError() == GLES20.GL_NO_ERROR) { "纹理加载失败" }
                 } finally { bitmap.recycle() }
             }
-            lastActionNonce = prefs.getLong("action_nonce", 0L)
-            resize(w, h)
-        } catch (e: LinkageError) { fallback(e) }
-          catch (e: Exception) { fallback(e) }
-          catch (e: OutOfMemoryError) { fallback(e) }
+            modelId = id
+            patches = emptyList()
+            lips = motion.lips.map { motion.ids.indexOf(it) }.filter { it >= 0 }.toIntArray()
+            outfit = null
     }
 
     fun resize(w: Int, h: Int) {
@@ -218,6 +254,33 @@ internal class FishRenderer(
     override fun run() {
         if (!visible || handle == 0L) return
         val now = SystemClock.uptimeMillis()
+        if (modelId != prefs.avatarId()) {
+            try { loadAvatar() } catch (e: Exception) { fallback(e); return }
+            catch (e: OutOfMemoryError) { fallback(e); return }
+            lastActionNonce = prefs.getLong("action_nonce",0)
+        }
+        val style = prefs.getString(modelId.slot("outfit"),"{}").orEmpty()
+        if (outfit != style) {
+            outfit = style
+            val design = AvatarOutfit.read(style)
+            bowl = modelId == DEFAULT_AVATAR && design.bowl
+            val requested = design.patches().take(8)
+            if (requested != patches) {
+                clearPatches(handle)
+                val loaded = mutableListOf<String>()
+                for (patch in requested) {
+                    val bitmap = runCatching { decodeVisual(app.patchFile(patch).path,1024) }.getOrNull() ?: continue
+                    try {
+                        bindTexture(handle, 12+loaded.size)
+                        GLUtils.texImage2D(GLES20.GL_TEXTURE_2D,0,bitmap,0)
+                        if (GLES20.glGetError() == GLES20.GL_NO_ERROR) loaded += patch
+                    } finally { bitmap.recycle() }
+                }
+                patches = loaded
+            }
+            val colors = design.meshColors(patches)
+            dress(handle, colors.keys.toTypedArray(),colors.values.toIntArray())
+        }
         val next = prefs.getLong("background_revision", 0)
         if (revision != next) {
             revision = next
@@ -230,11 +293,22 @@ internal class FishRenderer(
         if (nonce != lastActionNonce) {
             lastActionNonce = nonce
             val name = prefs.getString("active_action", null)
-            motion.setAction(prefs.actions().find { it.id == name && it.enabled }, now / 1000.0)
+            val action = prefs.actions().find { it.id == name && it.enabled }
+            motion.setAction(action, now / 1000.0)
+            if (action != null) AvatarSound.trigger(app.applicationContext,action,nonce,modelId)
         }
         val values = motion.sample(now / 1000.0, gyro)
-        try { layer.draw(width, height) } catch (_: RuntimeException) { backgroundError() }
-        if (!draw(handle, width, height, values) || !eglSwapBuffers(display, surface)) {
+        if (bowl) values[motion.ids.indexOf("Param89")] = 1f
+        val mouth = AvatarSound.mouth()
+        if (mouth >= 0f) for (i in lips) values[i] = mouth
+        try { layer.draw(width, height, prefs.getBoolean("flip_x", false), prefs.getBoolean("flip_y", false)) }
+        catch (_: RuntimeException) { backgroundError() }
+        val top = try { bubble.prepare(width,height,modelId==DEFAULT_AVATAR) }
+            catch (_: RuntimeException) { bubble.close(); AvatarBubble.current.value = null; 0 }
+            catch (_: OutOfMemoryError) { bubble.close(); AvatarBubble.current.value = null; 0 }
+        val drawn = draw(handle, width, height, values, top)
+        bubble.draw(width,height)
+        if (!drawn || !eglSwapBuffers(display, surface)) {
             fallback(IllegalStateException("模型绘制失败"))
         } else worker.postAtTime(this, now + if (ValueAnimator.areAnimatorsEnabled()) 50L else 250L)
     }
@@ -250,6 +324,7 @@ internal class FishRenderer(
         gyro.listen(false)
         if (display == EGL_NO_DISPLAY) return
         layer.close()
+        bubble.close()
         if (handle != 0L) release(handle)
         handle = 0L
         eglMakeCurrent(display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)

@@ -52,4 +52,27 @@ class ConnectionsTest {
         assertEquals(first, listConnections(path).single())
         assertTrue(checkConnectionKey(path, first, fake))
     }
+
+    @Test fun speechUsesDefaultThenBindingAndRejectsStaleDestination() {
+        initializeStorage(path)
+        saveConnection(path, draft, false, true, fake)
+        val bridge = object : MobileBridge {
+            override fun seal(context: ByteArray, plaintext: ByteArray): ByteArray? = null
+            override fun unseal(context: ByteArray, envelope: ByteArray): ByteArray? = null
+            override fun delta(text: String, reasoning: String) = Unit
+        }
+        fun call(request: org.json.JSONObject) = runCommand(path, request.toString(), bridge)
+        val query = chatRequest("capture_target", "purpose" to "stt")
+        val first = org.json.JSONObject(call(query))
+        assertEquals("gpt-4o-transcribe", first.string("model"))
+        val id = org.json.JSONObject(call(chatRequest("put_model", "provider_id" to listConnections(path).single().id,
+            "name" to "whisper-1"))).getString("id")
+        assertEquals("gpt-4o-transcribe", org.json.JSONObject(call(query)).string("model"))
+        call(chatRequest("bind", "purpose" to "stt", "model_ids" to org.json.JSONArray().put(id)))
+        assertEquals("whisper-1", org.json.JSONObject(call(query)).string("model"))
+        val failure = assertThrows(CommandException.Failed::class.java) {
+            call(chatRequest("media_stt", "purpose" to "stt", "target" to first, "data" to "A".repeat(600_000)))
+        }
+        assertTrue(failure.reason.contains("配置已变化"))
+    }
 }
