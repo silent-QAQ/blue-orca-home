@@ -76,6 +76,13 @@ jobs:
           apk_version = gradle["elements"][0]["versionCode"]
           if apk_version != int(match.group(1)):
               raise SystemExit(f"Tag versionCode {match.group(1)} does not match APK versionCode {apk_version}.")
+          version = gradle["elements"][0]["versionName"]
+          if tag != f"v{version}-build{apk_version}":
+              raise SystemExit("Release tag does not match the APK version.")
+          notes = Path(f"docs/public-beta-{apk_version}.md")
+          if "-beta." in version and notes.is_file():
+              with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+                  print(f"notes={notes}", file=output)
           apk = Path("release/blue-orca-home-android.apk")
           digest = hashlib.sha256(apk.read_bytes()).hexdigest()
           metadata = {
@@ -91,9 +98,9 @@ jobs:
           echo "version=$TAG" >> "$GITHUB_OUTPUT"
       - uses: softprops/action-gh-release@v2
         with:
-          name: 大肥鱼之家 ${{ github.ref_name == 'v0.2.0-beta.1-build22' && '公测版 ' || '' }}${{ steps.package.outputs.version }}
-          body_path: ${{ github.ref_name == 'v0.2.0-beta.1-build22' && 'docs/public-beta-22.md' || '' }}
-          generate_release_notes: ${{ github.ref_name != 'v0.2.0-beta.1-build22' }}
+          name: 大肥鱼之家 ${{ steps.package.outputs.notes && '公测版 ' || '' }}${{ steps.package.outputs.version }}
+          body_path: ${{ steps.package.outputs.notes }}
+          generate_release_notes: ${{ steps.package.outputs.notes == '' }}
           make_latest: true
           fail_on_unmatched_files: true
           files: |

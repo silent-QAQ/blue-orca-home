@@ -4,7 +4,7 @@
 
 ## 公测分支
 
-`release/public-beta` 的 `v0.2.0-beta.1-build22` 使用正式签名，标为公测并作为 Latest 供旧版的 `/releases/latest` 获取。此分支不包含小镇登录、游玩、网络代理、资源或服务端。更新说明见 [公测 1](public-beta-22.md)，意见入口见 [玩法预览](town-gameplay.md)。后续版本应使用高于 22 的构建号。
+`release/public-beta` 的 `v0.2.0-beta.2-build23` 使用正式签名，标为公测并作为 Latest 供旧版的 `/releases/latest` 获取。此分支不包含小镇登录、游玩、网络代理、资源或服务端。更新说明见 [公测 2](public-beta-23.md) 和 [公测 1](public-beta-22.md)，意见入口见 [玩法预览](town-gameplay.md)。后续版本应使用高于 23 的构建号。
 
 ## 签名密钥
 

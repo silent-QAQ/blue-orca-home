@@ -8,7 +8,7 @@
 
 ## Android
 
-**0.2.0 公测 1** · [更新说明](docs/public-beta-22.md) · [AI 小镇玩法草案](docs/town-gameplay.md) · [提交玩法建议](https://github.com/silent-QAQ/blue-orca-home/issues/new?title=%5BAI%20%E5%B0%8F%E9%95%87%5D%20%E7%8E%A9%E6%B3%95%E5%BB%BA%E8%AE%AE&body=%E6%88%91%E6%9C%80%E6%83%B3%E5%85%88%E7%8E%A9%E7%9A%84%E5%86%85%E5%AE%B9%EF%BC%9A%0A%0A%E6%88%91%E5%B8%8C%E6%9C%9B%E7%9A%84%E5%85%B7%E4%BD%93%E7%8E%A9%E6%B3%95%EF%BC%9A%0A%0A%E6%88%91%E6%9C%80%E6%8B%85%E5%BF%83%E7%9A%84%E9%97%AE%E9%A2%98%EF%BC%9A%0A)。小镇建设中，本分支不含游戏客户端、代理和服务端。
+**0.2.0 公测 2** · [更新说明](docs/public-beta-23.md) · [AI 小镇玩法草案](docs/town-gameplay.md) · [提交玩法建议](https://github.com/silent-QAQ/blue-orca-home/issues/new?title=%5BAI%20%E5%B0%8F%E9%95%87%5D%20%E7%8E%A9%E6%B3%95%E5%BB%BA%E8%AE%AE&body=%E6%88%91%E6%9C%80%E6%83%B3%E5%85%88%E7%8E%A9%E7%9A%84%E5%86%85%E5%AE%B9%EF%BC%9A%0A%0A%E6%88%91%E5%B8%8C%E6%9C%9B%E7%9A%84%E5%85%B7%E4%BD%93%E7%8E%A9%E6%B3%95%EF%BC%9A%0A%0A%E6%88%91%E6%9C%80%E6%8B%85%E5%BF%83%E7%9A%84%E9%97%AE%E9%A2%98%EF%BC%9A%0A)。小镇建设中，本分支不含游戏客户端、代理和服务端。
 
 从左侧栏进入「云端市场」。在「人格市场」按关键词、类型和排序浏览 [Persona Hub](https://api.mcour.homes:26555/persona/docs)，预览后可复制全文或另存为本地人格。在「我的人格」选择「用此人格新建会话」。导入不会覆盖同名人格或自动切换会话。
 
