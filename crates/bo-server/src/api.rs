@@ -322,6 +322,8 @@ pub enum Command {
     },
     PutSession {
         #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         title: String,
         persona_id: String,

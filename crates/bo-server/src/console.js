@@ -73,6 +73,7 @@ for (const button of document.querySelectorAll('[data-close]')) {
 
 async function refresh() {
   [snapshot, providers] = await Promise.all([command('snapshot'), connection('list')]);
+  snapshot.sessions.push(...(snapshot.agents || []));
   select('persona', snapshot.personas);
   select('model', [{id:'', name:'选择聊天模型'}, ...snapshot.models], m => {
     const p = providers.find(item => item.id === m.provider_id);
@@ -83,7 +84,7 @@ async function refresh() {
   $('setup').hidden = Boolean(snapshot.bindings.chat);
   $('guide').textContent = snapshot.bindings.chat ? '输入消息，开始这段对话。' : '先添加一个连接，再选择要使用的聊天模型。';
   $('sessions').replaceChildren(...snapshot.sessions.map(item => {
-    const button = make('button',item.title);
+    const button = make('button', sessionTitle(item));
     button.title = item.title;
     button.dataset.id = item.id;
     button.classList.toggle('selected', current === item.id);
@@ -117,23 +118,26 @@ function group(style, ...children) {
   return box;
 }
 const activeSession = () => snapshot.sessions.find(row => row.id === current);
-let editingSession;
-function editSession(row) {
+const sessionTitle = row => row.id.startsWith('agent:') ? `Agent · ${row.title}` : row.title;
+let editingSession, creatingAgent;
+function editSession(row, agent = false) {
   if (loading || turn) return;
   editingSession = row?.id;
-  $('sessionTitle').textContent = row ? '会话设置' : '新建会话';
+  creatingAgent = !row && agent;
+  $('sessionTitle').textContent = row ? '会话设置' : creatingAgent ? '新建 Agent 任务' : '新建会话';
   $('saveSession').textContent = row ? '保存会话' : '创建会话';
   $('trashSession').hidden = !row;
-  $('topic').value = row?.title || '新对话';
+  $('topic').value = row?.title || (creatingAgent ? '新任务' : '新对话');
   $('persona').value = row?.persona_id || snapshot.personas[0].id;
-  $('isolated').checked = Boolean(row?.isolated);
+  $('isolated').checked = creatingAgent || Boolean(row?.isolated);
   $('create').showModal();
   $('topic').select();
 }
 on('new','click', () => editSession());
+on('newAgent','click', () => editSession(null, true));
 on('editSession','click', () => editSession(activeSession()));
 on('sessionForm','submit', async () => {
-  const fields = {id:editingSession, title:$('topic').value.trim(), persona_id:$('persona').value, isolated:$('isolated').checked};
+  const fields = {id:editingSession, kind:creatingAgent ? 'agent' : undefined, title:$('topic').value.trim(), persona_id:$('persona').value, isolated:$('isolated').checked};
   if (editingSession && activeSession().isolated && !fields.isolated && !window.confirm('关闭隔离后，当前会话中其他人格的历史也可用于后续对话。继续吗？')) return;
   const {id} = await command('put_session', fields);
   await refresh();
@@ -154,7 +158,7 @@ on('trash','click', async () => {
     await command('restore',{session_id:row.id});
     await refresh();
     $('trashPanel').close();
-    await showSession(row.id);
+    if (!row.id.startsWith('design:')) await showSession(row.id);
   }))));
   if (!snapshot.trash.length) $('trashRows').textContent = '回收站为空';
   $('trashPanel').showModal();
@@ -231,7 +235,8 @@ async function showSession(id) {
     drawAttachments();
   }
   current = id;
-  $('title').textContent = activeSession().title;
+  $('title').textContent = sessionTitle(activeSession());
+  $('text').placeholder = id.startsWith('agent:') ? '输入任务要求，工具按权限执行' : '输入消息，普通聊天不调用工具';
   for (const button of $('sessions').children) button.classList.toggle('selected',button.dataset.id === id);
   $('state').textContent = '';
   $('messages').replaceChildren();
@@ -326,6 +331,7 @@ async function receive(response, preview) {
 }
 function writing(active) {
   $('send').hidden = active;
+  $('newAgent').disabled = active;
   $('stop').hidden = !active;
   $('stop').disabled = false;
   $('appendTurn').hidden = !active;

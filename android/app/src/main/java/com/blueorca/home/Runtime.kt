@@ -15,7 +15,7 @@ internal fun stopTurn(id: String) = cancelTurn(id)
 
 internal suspend fun orcaCall(path: String, req: JSONObject, delta: (String, String) -> Unit = { _, _ -> }): String =
     withContext(Dispatchers.IO) {
-        val send = req.optString("op") == "send"
+        val send = req.optString("op") in setOf("send", "avatar_design")
         if (send) {
             req.put("offset_seconds", OffsetDateTime.now().offset.totalSeconds)
             activeTurns.update { it + 1 }

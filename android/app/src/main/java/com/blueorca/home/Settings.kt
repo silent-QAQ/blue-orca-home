@@ -256,7 +256,7 @@ internal fun ConversationSettings(path: String, back: () -> Unit) {
             issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (revision != null) {
                 ChatCard {
-                    Text("工具权限", fontWeight = FontWeight.Bold)
+                    Text("Agent 任务工具权限", fontWeight = FontWeight.Bold)
                     ChatChoice("权限", permission, permissions, !busy) { permission = it }
                     Text(when (permission) {
                         "off" -> "不允许模型调用工具。"

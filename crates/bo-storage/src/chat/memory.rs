@@ -181,7 +181,7 @@ pub(super) fn archive_sender(db: &Connection, sid: &str, sender: Option<&str>) -
 }
 
 fn person<'a>(sid: &'a str, sender: Option<&'a str>, cfg: &Value, origin: &str) -> Option<&'a str> {
-    if origin == "unknown" {
+    if origin == "unknown" || sid.starts_with("design:") {
         return None;
     }
     if !sid.starts_with("onebot:") && origin != "qq" {

@@ -194,7 +194,7 @@ pub fn start_memory_worker(dir: &Path) {
 pub fn execute(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Reply {
     use bo_storage::diagnostics::{self, Event};
     let event = match req["op"].as_str() {
-        Some("send") => Some(Event::Chat),
+        Some("send" | "avatar_design") => Some(Event::Chat),
         Some("probe" | "remote_models") => Some(Event::Model),
         Some("save_settings") => Some(Event::Settings),
         Some("channel_stop" | "channel_retry") => Some(Event::Channel),
@@ -232,6 +232,7 @@ fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Re
     }
     let _guard = ACCESS.try_read().map_err(|_| "正在恢复数据，请稍后重试")?;
     match op {
+        "avatar_design" => run(conversation::design(dir, &req, key)),
         "send" => run(conversation::send(dir, &req, key, delta, false)),
         "ai_preview" | "ai_import" => ai_config::command(dir, &req, key),
         "remote_models" | "probe" => {
@@ -304,7 +305,7 @@ fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Re
                 .map_or((None, ""), |(e, m)| (Some(e), m.as_str()));
             run(bo_capabilities::command(dir, &req, endpoint, name))
         }
-        "memory_tick" | "commit" | "context" | "edit_facts" | "recall_memory"
+        "save_design" | "memory_tick" | "commit" | "context" | "edit_facts" | "recall_memory"
         | "inspect_execution" => Err("内部操作不可直接调用".into()),
         "put_fact" | "delete_fact" if req.get("turn_id").is_some() => {
             Err("不能从管理接口指定工具轮次".into())

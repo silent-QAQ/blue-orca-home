@@ -99,7 +99,61 @@ internal class HomeRuntime(private val app: Application) {
         prefs.edit().remove("unfinished").apply()
     }
 
+    var agentThread by mutableStateOf<ChatThread?>(null)
+        private set
+    private var agentJob: Job? = null
+    private var designTurn by mutableStateOf<String?>(null)
+    val designing get() = designTurn != null
+    var designResult by mutableStateOf<DesignResult?>(null)
+        private set
+    private val generating get() = thread?.turn != null || agentThread?.turn != null || designing
+
+    fun selectAgent(id: String?) {
+        if (agentThread?.turn != null || agentThread?.sessionId == id) return
+        agentJob?.cancel()
+        agentThread = null
+        if (id == null || !id.startsWith("agent:")) return
+        val job = SupervisorJob(scope.coroutineContext.job)
+        agentJob = job
+        agentThread = ChatThread(path, id, CoroutineScope(scope.coroutineContext + job), {
+            syncService()
+        }).also { it.load() }
+    }
+
+    fun design(avatar: String, goal: String, catalog: AvatarCatalog) {
+        if (designing || goal.isBlank() || livePrefs.avatarId() != avatar) return
+        val turnId = java.util.UUID.randomUUID().toString()
+        designResult = null
+        designTurn = turnId
+        syncService()
+        scope.launch {
+            try {
+                val response = JSONObject(orcaCall(path, chatRequest("avatar_design", "turn_id" to turnId,
+                    "avatar_id" to avatar, "goal" to goal, "text" to AvatarDesignApi.prompt(catalog, goal))))
+                designResult = DesignResult(avatar, goal, response.getString("content"), response.getString("session_id"))
+            } catch (e: Exception) {
+                designResult = DesignResult(avatar, goal, error = chatError(e))
+            } finally {
+                designTurn = null
+                syncService()
+            }
+        }
+    }
+
+    fun stopDesign() {
+        val id = designTurn ?: return
+        scope.launch {
+            while (designTurn == id) {
+                withContext(Dispatchers.IO) { stopTurn(id) }
+                delay(150)
+            }
+        }
+    }
+
+    fun clearDesign() { designResult = null }
+
     fun select(session: ChatSession?, refresh: Boolean) {
+        if (session != null && (session.id.startsWith("design:") || session.id.startsWith("agent:"))) return
         val previous = current
         if (previous != null && session != null && previous.id == session.id && previous.persona == session.persona && previous.isolated == session.isolated) {
             if (refresh) thread?.load()
@@ -195,6 +249,10 @@ internal class HomeRuntime(private val app: Application) {
             notice = "未启用后台生成，已请求停止本轮。已提交的消息仍保存在本机。"
             thread?.stop()
         }
+        if (allowed and BackgroundTask.Chat.bit == 0) {
+            agentThread?.stop()
+            stopDesign()
+        }
         if (allowed and BackgroundTask.Channel.bit == 0 && (channelRunning || channelStarting)) {
             notice = "未启用后台渠道，已请求停止 OneBot。返回后可手动启动。"
             stopChannel()
@@ -211,6 +269,8 @@ internal class HomeRuntime(private val app: Application) {
         BallVoiceService.stop()
         PhoneAssistantService.connected?.stopControl()
         hideBall()
+        agentThread?.stop()
+        stopDesign()
         thread?.stop()
         stopChannel()
         if (enabled(BackgroundTask.KeepAlive)) {
@@ -232,7 +292,7 @@ internal class HomeRuntime(private val app: Application) {
     }
 
     private fun syncService() {
-        val chat = if (thread?.turn != null) BackgroundTask.Chat.bit else 0
+        val chat = if (generating) BackgroundTask.Chat.bit else 0
         val channel = if (channelRunning || channelStarting) BackgroundTask.Channel.bit else 0
         val live = chat or channel
         if (lastLive != live) {
@@ -305,6 +365,8 @@ internal class HomeRuntime(private val app: Application) {
     // A restore can replace channel configuration while the activity remains alive.
     // Refresh the in-memory status together with the SQLite-backed chat snapshot.
     internal fun dataChanged() {
+        selectAgent(null)
+        clearDesign()
         if (status is CoreStatus.Ready && visible) refreshChannelStatus()
     }
 

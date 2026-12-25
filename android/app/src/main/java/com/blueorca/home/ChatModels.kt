@@ -68,7 +68,7 @@ internal fun ModelCenter(path: String, initialPurpose: String, openConnections: 
                         })
                 }
             }
-            Text("这里配置 API 连接、模型参数和各用途绑定；识图、绘图、语音及网页操作由 Agent 按需调用工具。",
+            Text("普通聊天不调用工具。请在「Agent 任务」使用网页搜索、图片识别和朗读等工具，在「角色外观」生成设计稿。",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
                 color = chatMuted, style = MaterialTheme.typography.bodySmall)
             if (store.busy) LinearProgressIndicator(Modifier.fillMaxWidth())

@@ -97,6 +97,9 @@ internal fun ClipEditor(id: String, action: FishAction, busy: Boolean, loading: 
     if (error.isNotBlank()) Text(error,color=MaterialTheme.colorScheme.error)
 }
 
+internal data class DesignResult(val avatar: String, val goal: String, val content: String = "",
+                                 val sessionId: String = "", val error: String = "")
+
 @Composable
 internal fun DesignStudio(home: HomeRuntime,id: String,catalog: AvatarCatalog) {
     val context = LocalContext.current
@@ -105,16 +108,21 @@ internal fun DesignStudio(home: HomeRuntime,id: String,catalog: AvatarCatalog) {
     var goal by remember { mutableStateOf("") }
     var raw by remember { mutableStateOf("") }
     var design by remember { mutableStateOf<AvatarDesign?>(null) }
-    var busy by remember { mutableStateOf(false) }
+    var working by remember { mutableStateOf(false) }
+    val busy = working || home.designing
+    var records by remember { mutableStateOf(emptyList<ChatSession>()) }
+    var selected by remember { mutableStateOf("") }
+    var revision by remember { mutableIntStateOf(0) }
+    val result = home.designResult?.takeIf { it.avatar == id }
     var message by remember { mutableStateOf("") }
     var synthesis by remember { mutableStateOf(false) }
     var showJson by remember { mutableStateOf(false) }
     fun task(block: suspend ()->Unit) {
         scope.launch {
-            busy=true; message=""
+            working=true; message=""
             try { block() }
             catch (e: Exception) { message=chatError(e) }
-            finally { busy=false }
+            finally { working=false }
         }
     }
     fun parse(text: String) {
@@ -128,32 +136,58 @@ internal fun DesignStudio(home: HomeRuntime,id: String,catalog: AvatarCatalog) {
         design=draft
         synthesis=false
     }
+    fun preview(text: String) {
+        raw = text
+        showJson = true
+        try {
+            parse(text)
+            showJson = false
+        } catch (e: Exception) {
+            message = if (e is org.json.JSONException) "设计稿格式不正确，可手动编辑或重新生成。" else chatError(e)
+        }
+    }
+    LaunchedEffect(result, revision) {
+        if (result != null) {
+            goal = result.goal
+            message = result.error
+            selected = result.sessionId
+            if (result.error.isEmpty()) preview(result.content)
+            home.clearDesign()
+        }
+        try {
+            val snap = org.json.JSONObject(orcaCall(home.path, chatRequest("snapshot")))
+            records = ChatSnapshot(snap, emptyList()).designs.filter { it.id.startsWith("design:$id:") }
+        } catch (e: Exception) { message = chatError(e) }
+    }
     ChatCard {
         Text("为${prefs.avatarName(id)}设计",fontWeight=FontWeight.Bold)
-        Text("用当前会话生成时装、动作和配音台词。要求和设计稿会保留在对话中，确认应用后才修改角色。",color=chatMuted)
+        Text("每次生成都会新开设计对话，只发送本次要求和角色参数。预览并确认后才会修改角色。",color=chatMuted)
         OutlinedTextField(goal,{goal=it.take(600)},label={Text("设计要求")},placeholder={Text("薄荷色裙摆，歪头微笑，随机说两句欢迎词")},modifier=Modifier.fillMaxWidth(),enabled=!busy)
-        Button(enabled=!busy && goal.isNotBlank(),onClick={task {
-            val thread = checkNotNull(home.thread) { "请先在聊天页选择会话。" }
-            check(thread.ready && !thread.loading && thread.turn==null && thread.draft.isBlank() && thread.images.isEmpty()) { "请先处理会话草稿或等待本轮回复。" }
-            design=null
-            thread.draft = AvatarDesignApi.prompt(catalog,goal.trim())
-            thread.submit(designRequest=true)
-            val turn = checkNotNull(thread.turn) { "设计要求已放入聊天输入框。" }
-            while (thread.turn==turn) delay(150)
-            thread.error?.let { error(it) }
-            check(home.thread === thread && prefs.avatarId()==id) { "会话或角色已切换。" }
-            raw = thread.history.lastOrNull { it.role=="assistant" && it.turnId==turn }?.text.orEmpty().take(12001)
-            showJson=true
-            parse(raw)
-            showJson=false
-        }}) { Text("交给 Agent 设计") }
+        if (home.designing) {
+            TextButton(onClick = home::stopDesign) { Text("正在设计 · 停止生成") }
+        } else Button(enabled=!busy && goal.isNotBlank(),onClick={
+            design=null; raw=""; selected=""; message=""; showJson=false
+            home.design(id, goal.trim(), catalog)
+        }) { Text("新建设计对话并生成") }
+        if (records.isNotEmpty()) {
+            ChatChoice("本角色的设计记录", selected, records.map { it.id to it.title }, !busy) { sid ->
+                task {
+                    val pair = chatLines(orcaCall(home.path, chatRequest("history", "session_id" to sid, "limit" to 2)))
+                    val reply = pair.lastOrNull { it.role == "assistant" } ?: error("设计记录不完整。")
+                    goal = pair.firstOrNull { it.turnId == reply.turnId && it.role == "user" }?.text.orEmpty()
+                    selected = sid
+                    preview(reply.text)
+                }
+            }
+            if (selected.isNotEmpty()) TextButton(enabled=!busy, onClick={ task {
+                orcaCall(home.path, chatRequest("trash", "session_id" to selected))
+                selected=""; design=null; raw=""; revision++
+            } }) { Text("将此记录移入回收站") }
+        }
         TextButton(onClick={showJson=!showJson}) { Text(if (showJson) "收起设计稿" else "导入或编辑 JSON 设计稿") }
         if (showJson) {
             OutlinedTextField(raw,{raw=it.take(12000);design=null},label={Text("设计稿 · API 1")},enabled=!busy,maxLines=8,modifier=Modifier.fillMaxWidth())
-            Row {
-                TextButton(enabled=!busy,onClick={ raw=home.thread?.history?.lastOrNull { it.role=="assistant" }?.text.orEmpty().take(12000);design=null }) { Text("读取最近回复") }
-                TextButton(enabled=!busy && raw.isNotBlank(),onClick={task { parse(raw) }}) { Text("查看方案") }
-            }
+            TextButton(enabled=!busy && raw.isNotBlank(),onClick={message=""; preview(raw)}) { Text("查看方案") }
         }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (message.isNotEmpty()) Text(message,color=chatMuted)
@@ -194,6 +228,7 @@ private suspend fun Context.applyDesign(id: String, draft: AvatarDesign, synthes
     try {
         if (synthesis) for (line in draft.lines) voices += synthesizeClip(line)
         check(prefs.avatarId()==id) { "角色已切换，请重新生成。" }
+        draft.action?.let { action -> check(prefs.actions().let { list -> list.size < MAX_ACTIONS && list.none { it.id == action.id } }) { "动作列表已变化，请重新预览。" } }
         val edit = prefs.edit()
         val unused = draft.outfit?.let {
             edit.putString(id.slot("outfit"),it.encode())

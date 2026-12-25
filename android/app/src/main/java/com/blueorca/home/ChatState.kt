@@ -84,10 +84,12 @@ internal class ChatSnapshot(private val json: JSONObject, val providers: List<Co
     val personas = json.getJSONArray("personas").rows {
         ChatPersona(it.getString("id"), it.getString("name"), it.string("prompt"))
     }
-    private fun sessions(key: String) = json.getJSONArray(key).rows {
+    private fun sessions(key: String) = (json.optJSONArray(key) ?: JSONArray()).rows {
         ChatSession(it.getString("id"), it.getString("title"), it.string("persona_id"), it.flag("isolated"))
     }
     val sessions = sessions("sessions")
+    val agents = sessions("agents")
+    val designs = sessions("designs")
     val trash = sessions("trash")
 }
 
@@ -167,6 +169,7 @@ internal class ChatThread(
     private val onAvatarAction: (String) -> Unit = {},
     private val onReply: (String) -> Unit = {},
 ) {
+    val isAgent = sessionId.startsWith("agent:")
     var images by mutableStateOf(emptyList<String>())
     private val pageSize = 40
     var history by mutableStateOf(emptyList<ChatLine>())
@@ -245,8 +248,7 @@ internal class ChatThread(
         }
     }
 
-    fun submit() = submit(false)
-    fun submit(designRequest: Boolean) {
+    fun submit() {
         val message = draft.trim()
         if (message.isEmpty() || appending || stopping || loading || !ready) return
         error = null
@@ -284,16 +286,14 @@ internal class ChatThread(
             try {
                 val raw = orcaCall(path, chatRequest("send", "session_id" to sessionId,
                     "turn_id" to id, "text" to message, "images" to JSONArray(attachments),
-                    "avatar_actions" to JSONArray(if (designRequest) emptyList() else avatarActions())), buffer::add)
+                    "avatar_actions" to JSONArray(avatarActions())), buffer::add)
                 images = emptyList()
                 ticker.cancel()
                 val result = JSONObject(raw)
                 answer = result.string("content")
                 thinking = result.string("reasoning")
-                if (!designRequest) {
-                    onReply(answer)
-                    result.string("avatar_action").takeIf { it in avatarActions() }?.let(onAvatarAction)
-                }
+                onReply(answer)
+                result.string("avatar_action").takeIf { it in avatarActions() }?.let(onAvatarAction)
                 if (result.string("diary_warning").isNotBlank()) diaryWarning = true
                 result.optJSONArray("tools")?.let { records ->
                     val tools = (0 until records.length()).mapNotNull { records.optJSONObject(it) }

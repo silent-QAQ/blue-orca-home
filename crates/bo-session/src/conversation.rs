@@ -66,6 +66,81 @@ fn attachments(req: &Value) -> Result<Vec<String>, String> {
         .collect()
 }
 
+// Each design starts with a fresh model conversation, without persona, recall,
+// attachments, tools, streaming chat callbacks or automatic diary generation.
+pub async fn design(dir: &Path, req: &Value, key: &dyn Platform) -> Reply {
+    let id = field(req, "turn_id")?;
+    let avatar = field(req, "avatar_id")?;
+    let goal = field(req, "goal")?.trim();
+    let text = field(req, "text")?;
+    if req.get("session_id").is_some()
+        || id.chars().any(|c| c.is_whitespace() || c.is_control())
+        || avatar.len() > 48
+        || !avatar
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        || goal.chars().count() > 600
+    {
+        return Err("设计请求无效，请重新生成".into());
+    }
+    let ticket = queue::register(dir, id, &format!("design:{avatar}"), text)?;
+    let turn = &ticket.0;
+    turn.wait().await?;
+    let settings = archive::settings(dir, &json!({"op":"get_settings"}))?;
+    let mut route = model_route(dir, "chat", None)?.into_iter();
+    let messages = json!([
+        {"role":"system","content":"你负责 Live2D 设计。只返回符合给定格式的 JSON 设计稿，不调用工具，不执行操作。"},
+        {"role":"user","content":text}
+    ]);
+    let cost = prompt::cost(&messages.to_string()) + 96;
+    let answer = loop {
+        let (ep, name, compatibility, profile) = next_model(dir, &mut route, key)?;
+        let cap = profile["context_tokens"]
+            .as_u64()
+            .or_else(|| settings["context_tokens"].as_u64())
+            .unwrap_or(12000);
+        if cost > cap as usize {
+            if route.len() > 0 {
+                continue;
+            }
+            return Err(prompt::CAPACITY.into());
+        }
+        let mut request =
+            json!({"model":name,"messages":messages,"reasoning_compatibility":compatibility});
+        apply_reasoning(&mut request, &profile, &settings);
+        let result = turn
+            .interruptible(async { Ok(ep.stream(request, |_, _| {}).await) })
+            .await?;
+        match result {
+            Ok(value) => break value,
+            Err(e) if route.len() > 0 && retryable(e) => continue,
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    if answer["tool_calls"]
+        .as_array()
+        .is_some_and(|calls| !calls.is_empty())
+    {
+        return Err("设计对话不允许调用工具，请重新生成".into());
+    }
+    let content = field(&answer, "content")?.trim();
+    if content.encode_utf16().count() > 12000 {
+        return Err("设计稿过长，请简化要求后重试".into());
+    }
+    if !turn.seal()? {
+        return Err("设计请求已变化，请重新生成".into());
+    }
+    let title: String = goal.chars().filter(|c| !c.is_control()).take(48).collect();
+    let mut result = chat::command(
+        dir,
+        &json!({"op":"save_design","avatar_id":avatar,
+        "title":format!("Live2D · {title}"),"turn_id":id,"persona_id":"default",
+        "user":goal,"assistant":content,"reasoning":""}),
+    )?;
+    result["content"] = json!(content);
+    Ok(result)
+}
+
 pub async fn send(
     dir: &Path,
     req: &Value,
@@ -74,6 +149,11 @@ pub async fn send(
     channel: bool,
 ) -> Reply {
     let sid = field(req, "session_id")?;
+    if sid.starts_with("design:") {
+        return Err("请在角色外观中发起新的设计".into());
+    }
+    // A model request cannot turn a regular session into an agent by setting a flag.
+    let agent = !channel && sid.starts_with("agent:");
     let id = field(req, "turn_id")?;
     if id.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("轮次标识无效".into());
@@ -153,6 +233,7 @@ pub async fn send(
         )?;
         let avatar_actions = req["avatar_actions"]
             .as_array()
+            .filter(|_| !agent && !channel)
             .map(|list| {
                 list.iter()
                     .filter_map(Value::as_str)
@@ -166,7 +247,7 @@ pub async fn send(
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        if channel {
+        if channel || agent {
             ctx["avatar_actions"] = Value::Null;
         } else if !avatar_actions.is_empty() {
             ctx["avatar_actions"] = json!(avatar_actions);
@@ -178,7 +259,7 @@ pub async fn send(
         {
             return Err("本轮人格已变更，请重新发送".into());
         }
-        let base_cost = if remote || options["permission"] == "off" {
+        let base_cost = if !agent || options["permission"] == "off" {
             0
         } else {
             prompt::cost(&tools::available(facts_written, recall_enabled, speech_used).to_string())
@@ -204,7 +285,7 @@ pub async fn send(
             turn.check()?;
             let mut grant = archive::settings(dir, &json!({"op":"get_settings"}))?;
             grant["context_tokens"] = json!(cap);
-            let enabled = !remote && grant["permission"] != "off" && options["permission"] != "off";
+            let enabled = agent && grant["permission"] != "off" && options["permission"] != "off";
             let mut request = json!({"model":model_name,"messages":messages,"reasoning_compatibility":compatibility});
             apply_reasoning(&mut request, profile, &options);
             if !exchanges.is_empty() {
@@ -226,6 +307,14 @@ pub async fn send(
                 registry = plugin_tools::Registry::load(dir, &grant, &mut defs, remaining);
                 request["tools"] = defs;
             }
+            // Bind dispatch to the exact tool set sent on this iteration, including
+            // plugin filtering, token limits and permission revocation.
+            let offered: HashSet<String> = request["tools"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry["function"]["name"].as_str().map(str::to_owned))
+                .collect();
             let candidate = turn
                 .interruptible(async {
                     tokio::select! {
@@ -268,7 +357,12 @@ pub async fn send(
             }
             if let Some(calls) = message["tool_calls"].as_array().filter(|v| !v.is_empty()) {
                 if !enabled {
-                    return Err("本轮未开放工具，模型返回了意外的工具请求".into());
+                    return Err(if !agent && !remote {
+                        "普通聊天不执行工具，请从「Agent 任务」发起。"
+                    } else {
+                        "本轮未开放工具，模型返回了意外的工具请求"
+                    }
+                    .into());
                 }
                 let n = prompt::cost(&message.to_string());
                 exchange_cost = exchange_cost.saturating_add(n);
@@ -287,7 +381,9 @@ pub async fn send(
                 for call in calls {
                     let id = field(call, "id")?;
                     let name = field(&call["function"], "name")?;
-                    if id.len() > 256
+                    if call["type"] != "function"
+                        || !call["function"]["arguments"].is_string()
+                        || id.len() > 256
                         || id.chars().any(char::is_control)
                         || name.len() > 64
                         || !name
@@ -309,7 +405,8 @@ pub async fn send(
                     let name = field(&call["function"], "name")?;
                     let result = if turn.pending() {
                         json!({"ok":false,"error":"收到补充，未执行，请重新判断"})
-                    } else if (facts_written && tools::writes_facts(name))
+                    } else if !offered.contains(name)
+                        || (facts_written && tools::writes_facts(name))
                         || (name == "recall_memory" && !recall_enabled)
                         || (name == "voice_say" && speech_used)
                     {
@@ -317,6 +414,7 @@ pub async fn send(
                         archive::begin_tool(dir, sid, id, call_id, name)?;
                         archive::end_tool(dir, sid, id, call_id, false)?;
                         let reason = match name {
+                            _ if !offered.contains(name) => "工具未在本轮开放",
                             "recall_memory" => "本轮已关闭记忆召回",
                             "voice_say" => "本轮已请求语音，请勿重复调用",
                             _ => "本轮已经成功写入事实，请勿重复写入",

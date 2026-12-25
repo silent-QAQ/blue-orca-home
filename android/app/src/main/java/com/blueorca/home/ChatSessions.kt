@@ -119,7 +119,7 @@ internal fun ChatSessions(store: ChatStore, data: ChatSnapshot, selected: String
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(row.title, Modifier.weight(1f))
                                 TextButton(onClick = { store.save(chatRequest("restore", "session_id" to row.id)) {
-                                    open(row.id)
+                                    if (!row.id.startsWith("agent:") && !row.id.startsWith("design:")) open(row.id)
                                 } }, enabled = enabled) { Text("恢复会话") }
                             }
                         }

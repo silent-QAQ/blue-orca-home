@@ -26,6 +26,7 @@
   <main id="workspace" hidden>
     <aside>
       <button id="new" class="primary">＋ 新建会话</button>
+      <button id="newAgent">＋ 新建 Agent 任务</button>
       <nav id="sessions" aria-label="会话列表"></nav>
       <div class="actions">
         <button id="profiles">人格</button><button id="trash">回收站</button>
@@ -247,7 +248,7 @@
         <button id="probe" type="button">测试连接</button>
         <button id="bind" class="primary">保存并用于聊天</button>
         <small>密钥在本机加密保存。请只连接可信地址，远程服务建议使用 HTTPS。</small>
-        <label>工具权限<select id="permission" disabled><option value="off">关闭</option><option value="ask">每次询问</option><option value="full">完整权限</option></select></label>
+        <label>Agent 任务工具权限<select id="permission" disabled><option value="off">关闭</option><option value="ask">每次询问</option><option value="full">完整权限</option></select></label>
         <details><summary>已保存模型的上下文和思考协议</summary>
           <label>选择模型<select id="reasonModel"></select></label>
           <label>模型上下文（Token）<input type="number" id="profileTokens" min="1024" max="2097152" placeholder="留空继承全局"></label>

@@ -245,6 +245,15 @@ impl Fixture {
         model["id"].clone()
     }
 
+    fn agent(mut self) -> Self {
+        self.session = self.run(json!({"op":"put_session","kind":"agent","title":"工具任务",
+            "persona_id":"default","isolated":true}))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self
+    }
+
     fn send(&self, turn: &str, text: &str) -> Value {
         json!({"op":"send","turn_id":turn,"session_id":self.session,"text":text})
     }
@@ -441,7 +450,8 @@ fn tool_rounds_write_once_then_recall_prior_conversation() {
         answer("记住了"),
         tool("read-1", "recall_memory", json!({"query":"青瓷"})),
         answer("你喜欢青瓷"),
-    ]);
+    ])
+    .agent();
     app.bind("deepseek-test");
     app.run(json!({"op":"save_settings","permission":"full"}));
     let first = app.run(app.send("tool-write", "我喜欢青瓷，请记下来"));
@@ -491,7 +501,8 @@ fn approval_flow(turn: &str, decision: Decision) {
     let app = Fixture::new(vec![
         remember("pending-write", "偏好蓝色"),
         answer("已处理"),
-    ]);
+    ])
+    .agent();
     app.bind("one");
     app.policy("ask", false);
     let request = app.send(turn, "请记住我偏好蓝色");
@@ -596,7 +607,8 @@ fn off_hides_tools_and_rejects_unsolicited_calls() {
     let app = Fixture::new(vec![
         remember("unsolicited", "禁用时不写入"),
         answer("已处理"),
-    ]);
+    ])
+    .agent();
     app.bind("one");
     app.policy("off", false);
     let result = execute(
@@ -616,7 +628,8 @@ fn full_limits_writes_across_multiple_model_calls_in_one_turn() {
         remember("first", "喜欢海边"),
         remember("second", "喜欢山顶"),
         answer("已处理"),
-    ]);
+    ])
+    .agent();
     app.bind("one");
     app.policy("full", false);
     let response = app.run(app.send("full-twice", "更新偏好"));
@@ -636,7 +649,7 @@ fn full_limits_writes_across_multiple_model_calls_in_one_turn() {
 
 #[test]
 fn thinking_without_reasoning_blocks_tool_before_write() {
-    let app = Fixture::new(vec![remember("missing-reasoning", "不应落库")]);
+    let app = Fixture::new(vec![remember("missing-reasoning", "不应落库")]).agent();
     app.bind("one");
     app.policy("full", true);
     let error = execute(
@@ -770,4 +783,48 @@ fn rate_limit_switches_models_once_and_records_one_exchange() {
     );
     assert!(!f.history().to_string().contains("[[live2d:"));
     assert_eq!(f.history().as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn ordinary_chat_cannot_opt_into_tools_with_full_permissions() {
+    let app = Fixture::new(vec![remember("unoffered", "不得写入")]);
+    app.bind("one");
+    app.policy("full", false);
+    let mut req = app.send("pure-chat", "闲聊");
+    req["kind"] = json!("agent");
+    let result = execute(app.root.path(), req, &Local, &|_, _| {});
+    assert!(app.request()["tools"].is_null());
+    assert!(result.is_err());
+    assert_eq!(app.facts(), json!([]));
+    assert_eq!(app.history(), json!([]));
+}
+
+#[test]
+fn avatar_design_uses_fresh_conversations_without_chat_or_tools() {
+    let draft = r##"{"api":1,"outfit":{"pieces":{"sleeve":"#112233"}}}"##;
+    let app = Fixture::new(vec![answer("私聊回复"), answer(draft), answer(draft)]);
+    app.bind("one");
+    app.policy("full", false);
+    app.run(app.send("before-design", "主会话草图"));
+    app.request();
+    let before = app.history();
+    let mut ids = Vec::new();
+    for turn in ["design-one", "design-two"] {
+        let reply = app.run(json!({"op":"avatar_design","avatar_id":"dafeiyu",
+            "goal":"衣袖换色","text":"设计协议和要求","turn_id":turn}));
+        let sent = app.request();
+        assert!(sent["tools"].is_null());
+        assert_eq!(sent["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(sent["messages"][1]["content"], "设计协议和要求");
+        let sid = reply["session_id"].clone();
+        let pair = app.run(json!({"op":"history","session_id":sid}));
+        assert_eq!(pair[0]["text"], "衣袖换色");
+        assert_eq!(pair[1]["text"], draft);
+        ids.push(sid);
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(app.history(), before);
+    let snap = app.run(json!({"op":"snapshot"}));
+    assert_eq!(snap["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["designs"].as_array().unwrap().len(), 2);
 }
