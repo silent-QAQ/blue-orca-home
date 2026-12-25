@@ -14,6 +14,7 @@ use std::{collections::HashSet, net::IpAddr};
 use tokio::time::Duration;
 
 const MAX_JSON: usize = 2 * 1024 * 1024;
+const MAX_CATALOG: usize = 12 * 1024 * 1024;
 const MAX_REQUEST: usize = 32 * 1024 * 1024;
 const MAX_ERROR: usize = 16 * 1024;
 const MAX_STREAM: usize = 16 * 1024 * 1024;
@@ -135,15 +136,20 @@ impl Endpoint {
         Err(Error::classify(status.as_u16(), &sample))
     }
 
-    async fn json(&self, body: Option<Value>) -> Result<Value, Error> {
+    async fn response_bytes(&self, body: Option<Value>, limit: usize) -> Result<Vec<u8>, Error> {
         let mut response = self.send(body).await?;
         let mut bytes = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if chunk.len() > MAX_JSON - bytes.len() {
+            if chunk.len() > limit - bytes.len() {
                 return Err(Error::TooLarge);
             }
             bytes.extend_from_slice(&chunk);
         }
+        Ok(bytes)
+    }
+
+    async fn json(&self, body: Option<Value>) -> Result<Value, Error> {
+        let bytes = self.response_bytes(body, MAX_JSON).await?;
         let object: Value = serde_json::from_slice(&bytes).map_err(|_| Error::Format)?;
         if !object["error"].is_null() {
             return Err(Error::classify(200, &bytes));
@@ -152,15 +158,29 @@ impl Endpoint {
     }
 
     pub async fn models(&self) -> Result<Vec<String>, Error> {
-        let response = self.json(None).await?;
-        let list = response["data"].as_array().ok_or(Error::Format)?;
+        // WorkBuddy 的目录还含价格、能力、说明等大块元数据，只保留模型 ID。
+        #[derive(serde::Deserialize)]
+        struct Catalog {
+            data: Option<Vec<Entry>>,
+            error: Option<serde::de::IgnoredAny>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            id: String,
+        }
+        let bytes = self.response_bytes(None, MAX_CATALOG).await?;
+        let response: Catalog = serde_json::from_slice(&bytes).map_err(|_| Error::Format)?;
+        if response.error.is_some() {
+            return Err(Error::classify(200, &bytes));
+        }
+        let list = response.data.ok_or(Error::Format)?;
         if list.len() > 10000 {
             return Err(Error::TooLarge);
         }
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
-        for entry in list {
-            let id = entry["id"].as_str().ok_or(Error::Format)?;
+        for entry in &list {
+            let id = entry.id.as_str();
             if id.trim().is_empty() || id.chars().any(char::is_control) {
                 return Err(Error::Format);
             }

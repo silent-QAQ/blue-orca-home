@@ -37,6 +37,7 @@ internal fun ModelCenter(path: String, initialPurpose: String, openConnections: 
     val store = remember(path) { ChatStore(path, scope) }
     val focus = LocalFocusManager.current
     var page by rememberSaveable(initialPurpose) { mutableStateOf(initialPurpose) }
+    var providerId by rememberSaveable(path) { mutableStateOf("") }
     var note by remember { mutableStateOf("") }
     val index = tabs.indexOfFirst { it.first == page }.coerceAtLeast(0)
     fun select(next: String) {
@@ -79,7 +80,7 @@ internal fun ModelCenter(path: String, initialPurpose: String, openConnections: 
                     color = if (store.error == null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.error)
             }
             if (data != null) {
-                if (index == 0) ModelLibrary(store, data, openConnections) { note = it }
+                if (index == 0) ModelLibrary(store, data, openConnections, providerId, { providerId = it }) { note = it }
                 else key(page) {
                     ModelScene(store, data, tabs[index], { select("library") }) { note = it }
                 }
@@ -91,10 +92,11 @@ internal fun ModelCenter(path: String, initialPurpose: String, openConnections: 
 }
 
 @Composable
-private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: () -> Unit, notify: (String) -> Unit) {
+private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: () -> Unit,
+                         providerId: String, selectProvider: (String) -> Unit, notify: (String) -> Unit) {
     val providers = data.providers.filter { it.enabled }
-    var providerId by rememberSaveable { mutableStateOf("") }
     val provider = providers.find { it.id == providerId } ?: providers.firstOrNull()
+    val local = provider != null && isLocalGateway(provider.baseUrl)
     val enabled = !store.busy
     var input by rememberSaveable(provider?.id) { mutableStateOf("") }
     var remote by remember(provider?.id, provider?.revision) { mutableStateOf<List<String>?>(null) }
@@ -108,6 +110,13 @@ private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: 
     val alreadySaved = data.models.any { it.provider == provider?.id && it.name == name }
     val focus = LocalFocusManager.current
     fun clearNotice() { store.error = null; notify("") }
+    fun switchConnection(id: String) {
+        focus.clearFocus()
+        input = ""
+        remote = null
+        clearNotice()
+        selectProvider(id)
+    }
     fun add(providerId: String) {
         focus.clearFocus()
         clearNotice()
@@ -129,7 +138,7 @@ private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: 
                         providers.isEmpty() -> "连接已全部停用，请先启用一个连接。"
                         else -> "${providers.size} 个已启用 · ${data.providers.size - providers.size} 个已停用"
                     }, style = MaterialTheme.typography.bodyMedium, color = chatMuted)
-                    QuickAiImport(store, notify)
+                    QuickAiImport(store, notify, ::switchConnection)
                     Button(onClick = openConnections, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
                         Text(if (data.providers.isEmpty()) "添加 API 连接" else "管理 API 连接")
                     }
@@ -139,7 +148,13 @@ private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: 
         if (provider != null) item("add") {
             ChatCard {
                 Text("添加模型", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                ChatChoice("连接", provider.id, providers.map { it.id to it.name }, enabled) { providerId = it; clearNotice() }
+                ChatChoice("连接", provider.id, providers.map {
+                    it.id to if (isLocalGateway(it.baseUrl) && !it.hasKey) "${it.name}（无密钥）" else it.name
+                }, enabled, ::switchConnection)
+                if (local && !provider.hasKey) {
+                    Text("此连接没有调用密钥。使用 WorkBuddy 时，请先从同机反代导出 WorkBuddy-AI.json，再点上方「快捷导入 AI 配置」。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
                 OutlinedTextField(input, { input = it; clearNotice() }, Modifier.fillMaxWidth(), enabled = enabled,
                     singleLine = true, label = { Text("模型名称或 ID") }, isError = name.length > 256,
                     placeholder = { Text("手动输入或筛选列表") })
@@ -158,8 +173,14 @@ private fun ModelLibrary(store: ChatStore, data: ChatSnapshot, openConnections: 
                 }
                 if (remote != null) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(if (matches.isEmpty()) "没有匹配项，可手动添加。" else "匹配 ${matches.size} 项，点选后添加",
+                        Text(when {
+                            remote.isNullOrEmpty() && local -> "反代返回空列表，请在反代中检查 WorkBuddy 授权和可用模型。"
+                            remote.isNullOrEmpty() -> "服务返回空列表，可手动添加。"
+                            matches.isEmpty() -> "已读取 ${remote.orEmpty().size} 项，当前筛选无匹配。"
+                            else -> "匹配 ${matches.size} 项，点选后添加"
+                        },
                             Modifier.weight(1f), color = chatMuted, style = MaterialTheme.typography.bodySmall)
+                        if (input.isNotEmpty()) TextButton(onClick = { input = "" }) { Text("清除筛选") }
                         TextButton(onClick = { remote = null }) { Text("收起") }
                     }
                     if (matches.isNotEmpty()) LazyColumn(Modifier.fillMaxWidth().heightIn(max = 200.dp)) {

@@ -25,7 +25,7 @@ private class ImportPreview(val config: JSONObject, val info: JSONObject) {
 }
 
 @Composable
-internal fun QuickAiImport(store: ChatStore, notify: (String) -> Unit) {
+internal fun QuickAiImport(store: ChatStore, notify: (String) -> Unit, onImported: (String) -> Unit) {
     val context = LocalContext.current
     var preview by remember { mutableStateOf<ImportPreview?>(null) }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -81,8 +81,10 @@ internal fun QuickAiImport(store: ChatStore, notify: (String) -> Unit) {
             val config = current.config.put("models", JSONArray(chosen)).put("tts", JSONArray(chosen.filter { it in current.speech }))
             preview = null
             store.save(chatRequest("ai_import", "config" to config, "revision" to revision)) { raw ->
-                val count = JSONObject(raw).getInt("added")
-                notify("已添加 $count 个模型，跳过 ${chosen.size-count} 个已有模型。请在上方选择用途并绑定。")
+                val result = JSONObject(raw)
+                val count = result.getInt("added")
+                onImported(result.getString("id"))
+                notify("已选中导入的连接，新增 $count 个模型，已有 ${chosen.size-count} 个。请在上方选择用途并绑定。")
             }
         }) { Text("导入 ${selected.size} 项") } })
 }

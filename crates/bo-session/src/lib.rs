@@ -56,6 +56,33 @@ fn connect(dir: &Path, id: &str, key: &dyn Platform) -> Result<Endpoint, String>
         timeout_seconds: p.timeout_seconds,
     })
 }
+fn catalog_error(ep: &Endpoint, error: bo_llm::Error) -> String {
+    use bo_llm::Error;
+    let local = ep.models_url().is_ok_and(|url| {
+        url.origin().ascii_serialization() == "http://127.0.0.1:7863"
+            && matches!(
+                url.path(),
+                "/models" | "/v1/models" | "/v1/models/models" | "/v1/chat/completions/models"
+            )
+    });
+    if !local {
+        return error.to_string();
+    }
+    match error {
+        Error::Auth if ep.key.is_empty() => {
+            "反代缺少调用密钥（401）。请从同机反代导出 WorkBuddy-AI.json，在模型库快捷导入。"
+        }
+        Error::Auth => {
+            "反代认证失败（401）。请重新导出并导入 WorkBuddy-AI.json，确认选择了导入的连接。"
+        }
+        Error::Forbidden => "反代拒绝读取模型（403）。请检查 WorkBuddy 授权和反代调用权限。",
+        Error::Network => "无法连接本机反代。请在这台手机上启动反代并保持后台运行。",
+        Error::Timeout => "反代读取模型超时。请在反代中查看可用模型，确认授权和网络正常。",
+        Error::Http(404) => "反代模型地址不存在（404）。服务地址请填 http://127.0.0.1:7863/v1。",
+        _ => return error.to_string(),
+    }
+    .into()
+}
 fn model(
     dir: &Path,
     purpose: &str,
@@ -239,7 +266,7 @@ fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Re
             let ep = connect(dir, field(&req, "provider_id")?, key)?;
             run(async {
                 if op == "remote_models" {
-                    Ok(json!(ep.models().await.map_err(|e| e.to_string())?))
+                    Ok(json!(ep.models().await.map_err(|e| catalog_error(&ep, e))?))
                 } else if req["purpose"] == "tts" {
                     let model = field(&req, "name")?;
                     let sample = json!({
