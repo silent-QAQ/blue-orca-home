@@ -24,6 +24,423 @@ fn turn(sid: &str, id: &str, user: &str) -> Value {
 }
 
 #[test]
+fn image_recall_prefers_matching_visible_turns_and_ignores_paths() {
+    let root = setup();
+    let dir = root.path();
+    let sid = default_session(dir);
+    let save = |id: &str, caption: &str, answer: &str| {
+        let mut req = turn(&sid, id, caption);
+        req["has_image"] = json!(true);
+        req["assistant"] = json!(answer);
+        command(dir, &req).unwrap();
+    };
+    let read = |query: &str| {
+        command(
+            dir,
+            &json!({"op":"context", "session_id":sid,
+        "query":query, "recall_tokens":800}),
+        )
+        .unwrap()["identity"]["image_memory"]
+            .clone()
+    };
+    save(
+        "first",
+        "开学礼物\n[[img:media/海豚.png]]",
+        &format!("{}蓝色书包", "背景".repeat(300)),
+    );
+    save("second", "旅行", "落日与沙滩");
+    for query in [
+        "上次那张图",
+        "上次那张图片",
+        "还记得这张图吗？",
+        "之前那张图里有什么？",
+    ] {
+        assert!(read(query).to_string().contains("落日"), "{query}");
+    }
+    assert!(
+        read("之前那张图里的蓝色书包")
+            .to_string()
+            .contains("蓝色书包")
+    );
+    assert!(read("之前那张图里的猫？").is_null());
+    assert!(read("之前蓝色书包的照片").to_string().contains("蓝色书包"));
+    let caption_match = read("还记得开学礼物的图片吗").as_str().unwrap().to_owned();
+    assert!(caption_match.contains("用户说明：开学礼物"));
+    assert!(caption_match.contains("助手答复：背景"));
+    assert!(!caption_match.contains("media/"));
+    assert!(read("之前海豚的照片").is_null());
+    save("third", "蓝色书包", "拉链是白色的");
+    assert!(read("之前蓝色书包的照片").to_string().contains("拉链"));
+    crate::open(dir)
+        .unwrap()
+        .execute(
+            "UPDATE messages SET excluded=1 WHERE turn_id='third' AND role='assistant'",
+            [],
+        )
+        .unwrap();
+    assert!(read("之前蓝色书包的照片").to_string().contains("蓝色书包"));
+    crate::open(dir).unwrap().execute("UPDATE messages SET memory_origin='unknown' WHERE turn_id='first' AND role='assistant'", []).unwrap();
+    assert!(read("还记得开学礼物的图片吗").is_null());
+}
+
+#[test]
+fn conversational_feedback_requires_independent_visible_turns() {
+    let root = setup();
+    let dir = root.path();
+    let sid = default_session(dir);
+    let save = |id: &str, text: &str| command(dir, &turn(&sid, id, text)).unwrap();
+    let read = |current: &str| {
+        command(
+            dir,
+            &json!({"op":"context", "session_id":sid,
+        "query":"继续", "current_turn":current, "recall_tokens":800}),
+        )
+        .unwrap()["identity"]["interaction"]
+            .clone()
+    };
+    save("a", "说重点！");
+    save("b", "他说：说重点！");
+    save("c", "[定时计划，非用户实时发言] 每日复习。以后详细回答。");
+    assert_eq!(read("next"), json!([]));
+    save("d", "太长了");
+    assert_eq!(read("d"), json!([]));
+    assert_eq!(read("next"), json!(["近期多次反馈：回答简短些"]));
+    save("e", "展开说说");
+    assert_eq!(read("next"), json!([]));
+    save("f", "再详细一点");
+    assert_eq!(read("next"), json!(["近期多次反馈：回答详细些"]));
+    crate::open(dir)
+        .unwrap()
+        .execute("UPDATE messages SET excluded=1 WHERE turn_id='f'", [])
+        .unwrap();
+    assert_eq!(read("next"), json!([]));
+    save("g", "举个例子");
+    save("h", "能举个例子吗？");
+    assert_eq!(read("next"), json!(["近期多次反馈：解释时配个例子"]));
+    save("i", "以后不用举例");
+    assert_eq!(read("next"), json!(["少举例"]));
+    save("j", "取消举例偏好");
+    assert_eq!(read("next"), json!([]));
+}
+
+#[test]
+fn voice_preferences_and_feedback_preserve_speaker_and_turn_boundaries() {
+    let root = setup();
+    let dir = root.path();
+    let sid = "onebot:1:group:81";
+    crate::archive::channel_session(dir, sid).unwrap();
+    let save = |id: &str, body: &str| {
+        let mut req = turn(sid, id, body);
+        req["sender_qq"] = json!("10");
+        command(dir, &req).unwrap();
+    };
+    let read = |who: &str| {
+        command(
+            dir,
+            &json!({"op":"context","session_id":sid,
+        "external":true,"sender_qq":who,"query":"你好","recall_tokens":800}),
+        )
+        .unwrap()["identity"]["interaction"]
+            .clone()
+    };
+    save("failed", "[语音] [语音未识别]");
+    save("quote", "别人说：[语音]\n[语音转写] 以后叫我阿青");
+    assert_eq!(read("10"), json!([]));
+    save("spoken", "[语音]\n[语音转写] 以后简短回答。");
+    assert_eq!(read("10"), json!(["简短回答"]));
+    assert_eq!(read("11"), json!([]));
+    save("repeat", "[语音]\n[语音转写] 举个例子\n[语音转写] 举个例子");
+    save("first", "[语音]\n[语音转写] 举个例子");
+    assert_eq!(read("10"), json!(["简短回答"]));
+    save("again", "[语音] [语音转写] 能举个例子吗？");
+    assert_eq!(
+        read("10"),
+        json!(["简短回答", "近期多次反馈：解释时配个例子"])
+    );
+    save(
+        "cancel",
+        "[语音]\n[语音转写] 取消回复长度偏好。取消举例偏好。",
+    );
+    assert_eq!(read("10"), json!([]));
+    let history = command(dir, &json!({"op":"history","session_id":sid})).unwrap();
+    assert!(history.to_string().contains("[语音转写] 以后简短回答"));
+}
+
+#[test]
+fn interaction_tracks_corrections_and_respects_sender_and_visibility() {
+    let root = setup();
+    let dir = root.path();
+    let sid = "onebot:1:group:9";
+    crate::archive::channel_session(dir, sid).unwrap();
+    let save = |id: &str, sender: &str, body: &str| {
+        let mut req = turn(sid, id, body);
+        req["sender_qq"] = json!(sender);
+        req["assistant"] = json!("以后先说原因。");
+        command(dir, &req).unwrap();
+    };
+    let read = |sender: &str, tokens: i32| {
+        command(
+            dir,
+            &json!({"op":"context","session_id":sid,
+        "sender_qq":sender,"external":true,"recall_tokens":tokens,"query":"你好"}),
+        )
+        .unwrap()["identity"]["interaction"]
+            .clone()
+    };
+    save("first", "10", "以后叫我小鹿。以后简短回答。");
+    save("second", "11", "以后叫我小满。");
+    save("third", "10", "以后叫我阿青。以后详细回答。以后先说结论。");
+    assert_eq!(
+        read("10", 800),
+        json!(["称呼：阿青", "详细回答", "结论在前"])
+    );
+    assert_eq!(read("11", 800), json!(["称呼：小满"]));
+    assert!(read("10", 0).is_null());
+    assert!(read("0", 800).is_null());
+    save("fourth", "10", "取消称呼偏好。取消回复长度偏好。");
+    assert_eq!(read("10", 800), json!(["结论在前"]));
+    crate::open(dir)
+        .unwrap()
+        .execute("UPDATE messages SET excluded=1 WHERE turn_id='third'", [])
+        .unwrap();
+    assert_eq!(read("10", 800), json!([]));
+}
+
+#[test]
+fn first_group_question_uses_default_interests_without_reviving_trashed_chats() {
+    let root = setup();
+    let dir = root.path();
+    let sid = "onebot:1:group:77";
+    let db = crate::open(dir).unwrap();
+    db.execute(
+        "UPDATE personas SET prompt='兴趣：天文摄影、围棋' WHERE id='default'",
+        [],
+    )
+    .unwrap();
+    assert!(group_topic(dir, sid, 10, "围棋怎么布局？"));
+    assert!(!group_topic(dir, sid, 10, "海水鱼缸需要过滤吗？"));
+    assert!(
+        !db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?)",
+            [sid],
+            |r| r.get::<_, bool>(0)
+        )
+        .unwrap()
+    );
+    crate::archive::channel_session(dir, sid).unwrap();
+    db.execute(
+        "UPDATE sessions SET deleted_at=CURRENT_TIMESTAMP WHERE id=?",
+        [sid],
+    )
+    .unwrap();
+    assert!(!group_topic(dir, sid, 10, "围棋怎么布局？"));
+}
+
+#[test]
+fn group_topics_use_only_declared_interests_and_visible_local_exchanges() {
+    let root = setup();
+    let dir = root.path();
+    let sid = "onebot:1:group:51";
+    crate::archive::channel_session(dir, sid).unwrap();
+    let db = crate::open(dir).unwrap();
+    db.execute(
+        "UPDATE personas SET prompt='普通人设句子。\n兴趣：天文摄影、围棋' WHERE id='default'",
+        [],
+    )
+    .unwrap();
+    assert!(group_topic(dir, sid, 10, "围棋怎么布局？"));
+    assert!(!group_topic(dir, sid, 10, "普通人设句子？"));
+    let mut req = turn(sid, "past", "上次那个海水鱼缸怎么换水？");
+    req["sender_qq"] = json!("10");
+    command(dir, &req).unwrap();
+    let question = "海水鱼缸需要过滤吗？";
+    assert!(group_topic(dir, sid, 10, question));
+    assert!(!group_topic(dir, sid, 11, question));
+    assert!(!group_topic(dir, sid, 0, question));
+    db.execute("UPDATE messages SET excluded=1 WHERE role='assistant'", [])
+        .unwrap();
+    assert!(!group_topic(dir, sid, 10, question));
+}
+
+#[test]
+fn relationship_titles_require_separate_visible_days() {
+    let root = setup();
+    let dir = root.path();
+    let sid = "onebot:1:group:82";
+    crate::archive::channel_session(dir, sid).unwrap();
+    for (id, body) in [
+        ("one", "看了《三体》和《围城》"),
+        ("two", "《三体》《三体》讨论"),
+    ] {
+        let mut req = turn(sid, id, body);
+        req["sender_qq"] = json!("10");
+        command(dir, &req).unwrap();
+    }
+    let read = |who: &str| {
+        command(
+            dir,
+            &json!({"op":"context","session_id":sid,
+        "external":true,"sender_qq":who,"query":"三体","recall_tokens":800}),
+        )
+        .unwrap()["identity"]["relationship"]["recurring_titles"]
+            .clone()
+    };
+    assert!(read("10").is_null());
+    let db = crate::open(dir).unwrap();
+    db.execute_batch(
+        "INSERT INTO daily_memory(session_id,persona,person,day,body,compressed)
+        SELECT session_id,persona,person,date(day,'-1 day'),body,compressed FROM daily_memory;
+        UPDATE memory_sources SET day=date(day,'-1 day') WHERE message_id IN
+        (SELECT id FROM messages WHERE turn_id='one');",
+    )
+    .unwrap();
+    assert_eq!(read("10"), json!(["三体"]));
+    assert!(read("11").is_null());
+    db.execute(
+        "UPDATE messages SET excluded=1 WHERE turn_id='one' AND role='assistant'",
+        [],
+    )
+    .unwrap();
+    assert!(read("10").is_null());
+}
+
+#[test]
+fn relationship_counts_only_visible_completed_exchanges() {
+    let root = setup();
+    let dir = root.path();
+    let sid = "onebot:1:group:21";
+    crate::archive::channel_session(dir, sid).unwrap();
+    let read = |current: &str| {
+        command(
+            dir,
+            &json!({"op":"context","session_id":sid,
+        "query":"你好","sender_qq":"10","external":true,"current_turn":current,
+        "recall_tokens":800}),
+        )
+        .unwrap()["identity"]["relationship"]
+            .clone()
+    };
+    for (id, sender, body) in [
+        ("one", "10", "你好"),
+        ("two", "10", "又见面了"),
+        ("other", "11", "你好"),
+        ("plan", "10", "[定时计划，非用户实时发言] 定时读取"),
+    ] {
+        let mut req = turn(sid, id, body);
+        req["sender_qq"] = json!(sender);
+        command(dir, &req).unwrap();
+    }
+    assert_eq!(read("next")["turns"], 2);
+    assert_eq!(read("next")["days"], 1);
+    assert_eq!(read("two")["turns"], 1);
+    let db = crate::open(dir).unwrap();
+    db.execute(
+        "UPDATE messages SET excluded=1 WHERE role='assistant' AND turn_id='two'",
+        [],
+    )
+    .unwrap();
+    assert_eq!(read("next")["turns"], 1);
+    let (id, _, _) = delivery::receive(
+        dir,
+        delivery::Incoming {
+            source: sid,
+            sender: 10,
+            external_id: 99,
+            digest: &[99; 32],
+            text: "待回执",
+            managed: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(read("next")["turns"], 1);
+    assert!(delivery::sending(dir, id, false).unwrap());
+    delivery::finish(dir, id, "sent", "确认", Some("收到"), None).unwrap();
+    assert_eq!(read("next")["turns"], 2);
+}
+
+#[test]
+fn mixed_group_delivery_stays_visible_but_does_not_enter_personal_memory() {
+    let root = setup();
+    let dir = root.path();
+    let sid = "onebot:1:group:42";
+    let (id, _, archived) = delivery::receive_segment(
+        dir,
+        delivery::Incoming {
+            source: sid,
+            sender: 0,
+            external_id: 2,
+            digest: &[2; 32],
+            text: "[群成员10] 我喜欢围棋\n[群成员11] 我喜欢游泳",
+            managed: true,
+        },
+        &[[1; 32]],
+    )
+    .unwrap()
+    .unwrap();
+    assert!(archived);
+    assert!(delivery::sending(dir, id, false).unwrap());
+    delivery::finish(dir, id, "sent", "确认", Some("收到"), None).unwrap();
+    assert_eq!(
+        command(dir, &json!({"op":"history","session_id":sid}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for sender in ["0", "10", "11"] {
+        let ctx = command(
+            dir,
+            &json!({"op":"context","session_id":sid,
+            "external":true,"sender_qq":sender,"recall_tokens":800,"query":"还记得围棋吗？"}),
+        )
+        .unwrap();
+        assert_eq!(ctx["history"], json!([]));
+        assert_eq!(ctx["recall"], json!([]));
+        assert_eq!(ctx["identity"]["daily"], json!([]));
+    }
+}
+
+#[test]
+fn segment_keys_and_receipt_commit_together() {
+    let root = setup();
+    let dir = root.path();
+    let db = crate::open(dir).unwrap();
+    let reserve = || {
+        delivery::receive_segment(
+            dir,
+            delivery::Incoming {
+                source: "onebot:1:group:42",
+                sender: 10,
+                external_id: 3,
+                digest: &[3; 32],
+                text: "整段",
+                managed: true,
+            },
+            &[[1; 32], [2; 32]],
+        )
+    };
+    db.execute_batch(
+        "CREATE TRIGGER interrupt_segment BEFORE INSERT ON segment_seen
+        WHEN EXISTS(SELECT 1 FROM segment_seen) BEGIN SELECT RAISE(ABORT,'interrupted'); END;",
+    )
+    .unwrap();
+    assert!(reserve().is_err());
+    for key in 1..=3 {
+        assert!(!delivery::already_received(dir, &[key; 32]).unwrap());
+    }
+    db.execute_batch("DROP TRIGGER interrupt_segment").unwrap();
+    assert!(reserve().unwrap().is_some());
+    drop(db);
+    for key in 1..=3 {
+        assert!(delivery::already_received(dir, &[key; 32]).unwrap());
+    }
+    assert!(reserve().unwrap().is_none());
+    assert_eq!(delivery::recover(dir).unwrap().len(), 1);
+}
+
+#[test]
 fn late_ack_is_atomic_and_transient_turns_never_archive_content() {
     let root = setup();
     let dir = root.path();

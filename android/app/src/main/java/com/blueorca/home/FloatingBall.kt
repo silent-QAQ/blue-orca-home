@@ -10,6 +10,7 @@ import android.graphics.drawable.GradientDrawable
 import android.view.*
 import android.widget.*
 import android.os.Looper
+import android.os.Handler
 import kotlin.math.*
 
 /** Host-only extension point. Guest adapters must check current permission on invocation. */
@@ -34,6 +35,12 @@ internal class FloatingBall(private val service: Context, private val home: Home
     private fun dp(n: Int) = (metrics.density * n).roundToInt()
     private val size = dp(56)
     private val root = RingWindow(service)
+    private val caption = VoiceCaption(service, wm)
+    private val wave = VoiceWave()
+    private var active = false
+    private var listening = false
+    private val idleBackground = circle("#D7F4F1")
+    private val busyBackground = circle("#B5DEFF")
     private val icon = object : ImageView(service) {
         private val circle = Path()
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
@@ -42,6 +49,11 @@ internal class FloatingBall(private val service: Context, private val home: Home
             circle.addCircle(w / 2f, h / 2f, minOf(w, h) / 2f - dp(2), Path.Direction.CW)
         }
         override fun onDraw(canvas: Canvas) {
+            if (listening) {
+                wave.draw(canvas, width.toFloat())
+                postInvalidateOnAnimation()
+                return
+            }
             val saved = canvas.save()
             canvas.clipPath(circle)
             super.onDraw(canvas)
@@ -66,11 +78,13 @@ internal class FloatingBall(private val service: Context, private val home: Home
         if (bitmap == null) icon.setImageResource(R.drawable.dafeiyu) else icon.setImageBitmap(bitmap)
     }
     init {
-        icon.background = circle("#D7F4F1")
+        icon.background = idleBackground
         icon.scaleType = ImageView.ScaleType.CENTER_CROP
         icon.contentDescription = "大肥鱼悬浮球，点击展开，长按语音"
-        icon.setOnClickListener { layout(!expanded) }
-        icon.setOnLongClickListener { popup("voice"); true }
+        icon.setOnClickListener {
+            if (active) BallVoiceService.tap() else { caption.clear(); layout(!expanded) }
+        }
+        icon.setOnLongClickListener { toggleVoice(false); true }
         val slop = ViewConfiguration.get(service).scaledTouchSlop
         var dx = 0f; var dy = 0f; var startX = 0; var startY = 0; var moved = false
         icon.setOnTouchListener { view, e ->
@@ -103,18 +117,55 @@ internal class FloatingBall(private val service: Context, private val home: Home
         wm.addView(root, params)
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
     }
-    fun suspendDisplay(hidden: Boolean) { root.visibility = if (hidden) View.INVISIBLE else View.VISIBLE }
+    fun suspendDisplay(hidden: Boolean) {
+        if (hidden) {
+            if (active) BallVoiceService.stop()
+            caption.clear()
+        }
+        root.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+    }
     fun close() {
+        suspendDisplay(true)
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         if (root.parent != null) runCatching { wm.removeViewImmediate(root) }
     }
     fun collapse() = layout(false)
+    fun toggleVoice(free: Boolean) {
+        if (active) { BallVoiceService.stop(); return }
+        if (expanded) layout(false)
+        if (root.visibility != View.VISIBLE) return
+        caption.clear()
+        startBallVoice(service, free)
+    }
+    fun voiceState(running: Boolean, recording: Boolean = false) {
+        if (expanded) layout(false)
+        active = running
+        listening = recording
+        wave.reset()
+        icon.background = when { recording -> null; running -> busyBackground; else -> idleBackground }
+        icon.contentDescription = if (running) "点按结束语音" else "大肥鱼悬浮球，点击展开，长按语音"
+        icon.invalidate()
+        position(size)
+    }
+    fun level(value: Float) { wave.level = value }
+    fun voiceDescription(stage: String) { icon.contentDescription = "$stage，点按结束语音" }
+    fun subtitle(text: String, duration: Long = 4000L, paginate: Boolean = false) {
+        if (root.visibility != View.VISIBLE || root.parent == null) return
+        caption.show(text, duration, paginate) { position(size) }
+    }
+    fun clearSubtitle() { caption.clear(); position(size) }
+    fun isShown() = root.isShown
     private fun position(side: Int) {
         val width = metrics.widthPixels; val height = (metrics.heightPixels - dp(48)).coerceAtLeast(size)
         x = x.coerceIn(0, (width - size).coerceAtLeast(0)); y = y.coerceIn(0, height - size)
         params.width = side; params.height = side
         params.x = (x - (side - size) / 2).coerceIn(0, (width - side).coerceAtLeast(0))
         params.y = (y - (side - size) / 2).coerceIn(0, (height - side).coerceAtLeast(0))
+        if (!expanded && caption.visible) {
+            // Make room on the left without overwriting the user's saved position.
+            params.x = maxOf(params.x, minOf(dp(184), (width - size).coerceAtLeast(0)))
+            caption.place(params.x, params.y + size / 2, height)
+        }
         if (root.parent != null) runCatching { wm.updateViewLayout(root, params) }
     }
     private fun popup(mode: String) {
@@ -129,10 +180,15 @@ internal class FloatingBall(private val service: Context, private val home: Home
         val side = if (open) minOf(dp(248), metrics.widthPixels, metrics.heightPixels - dp(48)).coerceAtLeast(size) else size
         position(side)
         if (open) {
-            val items = listOf(BallMenu.Entry("对话") { popup("chat") }, BallMenu.Entry("语音") { popup("voice") },
+            val items = listOf(BallMenu.Entry("对话") { popup("chat") }, BallMenu.Entry("语音") { toggleVoice(false) },
                 BallMenu.Entry("截图") { popup("capture") }, BallMenu.Entry("打开") {
                     service.startActivity(Intent(service, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                }, BallMenu.Entry("隐藏") { home.hideBall() }) + BallMenu.entries()
+                }, BallMenu.Entry("隐藏") { home.hideBall() }, BallMenu.Entry("自由语音") { toggleVoice(true) },
+                BallMenu.Entry(prefs.voiceLevel().short) {
+                    val next = VoiceLevel.entries[(prefs.voiceLevel().ordinal+1)%VoiceLevel.entries.size]
+                    prefs.setVoiceLevel(next)
+                    Toast.makeText(service,"壁纸声音 · ${next.title}",Toast.LENGTH_SHORT).show()
+                }) + BallMenu.entries()
             val diameter = side / 4
             val r = side * LABEL_RADIUS / 2
             items.forEachIndexed { i, entry ->
@@ -143,7 +199,11 @@ internal class FloatingBall(private val service: Context, private val home: Home
                     setTextColor(Color.WHITE)
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, side * if (entry.title.length > 3) .046f else .056f)
                     setPadding(0, (side * .095f).roundToInt(), 0, 0)
-                    contentDescription = if (i == 3) "打开大肥鱼之家" else entry.title
+                    contentDescription = when (i) {
+                        3 -> "打开大肥鱼之家"
+                        6 -> "壁纸声音：${prefs.voiceLevel().title}，点击切换"
+                        else -> entry.title
+                    }
                     setOnClickListener {
                         layout(false)
                         runCatching { entry.invoke() }.onFailure { Toast.makeText(service, "操作未完成", Toast.LENGTH_SHORT).show() }
@@ -158,5 +218,97 @@ internal class FloatingBall(private val service: Context, private val home: Home
         val ballSize = if (open) (side * .36f).roundToInt() else size
         root.addView(icon, FrameLayout.LayoutParams(ballSize, ballSize, Gravity.CENTER))
         root.invalidate()
+    }
+}
+
+private const val VOICE_BLUE = 0xFF1976ED.toInt()
+
+private class VoiceWave {
+    @Volatile var level = 0f
+    private val bars = FloatArray(9)
+    private val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+        strokeCap = android.graphics.Paint.Cap.ROUND
+    }
+    fun reset() { level = 0f; bars.fill(0f) }
+    fun draw(canvas: Canvas, size: Float) {
+        val center = size * .5f
+        // A travelling envelope of actual microphone samples, quiet when silent.
+        for (i in bars.lastIndex downTo 1) bars[i] += (bars[i - 1] - bars[i]) * .48f
+        bars[0] += (level - bars[0]) * if (level > bars[0]) .75f else .24f
+        for (i in bars.indices) {
+            val x = center + (i - 4) * size * .102f
+            val half = size * (.024f + bars[i] * (.39f - abs(i - 4) * .047f))
+            paint.color = 0xBBFFFFFF.toInt()
+            paint.strokeWidth = size * .092f
+            canvas.drawLine(x, center - half, x, center + half, paint)
+            paint.color = VOICE_BLUE
+            paint.strokeWidth = size * .059f
+            canvas.drawLine(x, center - half, x, center + half, paint)
+        }
+    }
+}
+
+private class VoiceCaption(context: Context, private val wm: WindowManager) {
+    private val handler = Handler(Looper.getMainLooper())
+    private val density = context.resources.displayMetrics.density
+    private val text = TextView(context).apply {
+        setBackgroundColor(Color.TRANSPARENT)
+        setTextColor(VOICE_BLUE)
+        setShadowLayer(2f * density, 0f, density * .5f, Color.WHITE)
+        setTypeface(android.graphics.Typeface.DEFAULT_BOLD)
+        textSize = 16f
+        gravity = Gravity.RIGHT or Gravity.CENTER_VERTICAL
+        maxLines = 4
+        val padding = (4 * density).roundToInt()
+        setPadding(padding, padding, padding, padding)
+    }
+    private val params = WindowManager.LayoutParams(1, WindowManager.LayoutParams.WRAP_CONTENT,
+        WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_SECURE, PixelFormat.TRANSLUCENT).apply {
+        gravity = Gravity.TOP or Gravity.LEFT
+        alpha = .78f
+    }
+    var visible = false
+        private set
+    fun show(value: String, duration: Long, paginate: Boolean, position: () -> Unit) {
+        handler.removeCallbacksAndMessages(null)
+        text.animate().cancel()
+        text.alpha = 1f
+        visible = true
+        val message = value.trim()
+        fun page(start: Int) {
+            val end = minOf(start + 512, message.length)
+            text.ellipsize = if (paginate) null else android.text.TextUtils.TruncateAt.END
+            text.text = message.substring(start, end)
+            position()
+            if (!visible) return
+            val lines = text.layout
+            val count = if (lines != null && lines.lineCount >= 4) lines.getLineEnd(3) else end - start
+            val next = start + count
+            if (paginate && count > 0 && next < message.length) {
+                handler.postDelayed({ page(next) }, (count * 85L).coerceIn(2400L, 6000L))
+            } else handler.postDelayed({
+                text.animate().alpha(0f).setDuration(250).withEndAction { clear(); position() }.start()
+            }, duration)
+        }
+        page(0)
+    }
+    fun place(x: Int, center: Int, height: Int) {
+        val gap = (6 * density).roundToInt()
+        params.width = minOf((300 * density).roundToInt(), x - 2 * gap).coerceAtLeast(1)
+        params.x = (x - gap - params.width).coerceAtLeast(0)
+        text.measure(View.MeasureSpec.makeMeasureSpec(params.width, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.AT_MOST))
+        params.y = (center - text.measuredHeight / 2).coerceIn(0, (height - text.measuredHeight).coerceAtLeast(0))
+        runCatching { if (text.parent == null) wm.addView(text, params) else wm.updateViewLayout(text, params) }
+            .onFailure { clear() }
+    }
+    fun clear() {
+        visible = false
+        handler.removeCallbacksAndMessages(null)
+        text.animate().cancel()
+        if (text.parent != null) runCatching { wm.removeViewImmediate(text) }
+        text.text = ""
     }
 }

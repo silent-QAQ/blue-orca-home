@@ -26,6 +26,8 @@ pub enum Action {
         allowed_users: Vec<String>,
         reply_groups: bool,
         group_allow_list: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        group_mention_names: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         voice_replies: Option<bool>,
     },

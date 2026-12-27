@@ -7,7 +7,7 @@ name: Source verification
 permissions:
   contents: read
 
-# Source-only verification. No secrets, signing configuration or uploaded artifacts.
+# Source-only verification. No release secrets or release signing.
 # GitHub Actions: actions/checkout, actions/setup-python, actions/setup-java (MIT).
 jobs:
   desktop:
@@ -31,6 +31,13 @@ jobs:
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
       - run: python tools/package_release.py desktop
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: desktop-${{ matrix.os }}
+          path: target/packages/*
+          if-no-files-found: error
+          retention-days: 14
 
   android:
     runs-on: ubuntu-24.04
@@ -59,6 +66,13 @@ jobs:
           cargo install cargo-ndk --locked --version 4.1.2 --root target/tools
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-36' 'build-tools;36.0.0' 'ndk;28.2.13676358'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.2.13676358" >> "$GITHUB_ENV"
-      - run: bash ./gradlew --no-daemon :app:testDebugUnitTest
+      - run: bash ./gradlew --no-daemon :app:testDebugUnitTest :app:assembleDebug
         working-directory: android
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        with:
+          name: android-debug
+          path: android/app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
+          retention-days: 14
       - run: python tools/package_release.py android

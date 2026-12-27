@@ -10,6 +10,8 @@ bo-storage.workspace = true
 bo-session = { path = "../bo-session" }
 tokio = { workspace = true, features = ["sync", "time"] }
 tokio-stream = "0.1" # crates.io, MIT
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] } # MIT
+futures-util = { version = "0.3", default-features = false, features = ["sink"] } # MIT OR Apache-2.0
 # TLS transport for explicitly enabled private IPv4 access (crates.io).
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring"] } # MIT OR Apache-2.0
 hyper = { version = "1.13.1", features = ["server", "http1"] } # MIT
@@ -22,3 +24,4 @@ aes-gcm = { version = "0.10", default-features = false, features = ["aes", "allo
 zeroize = "1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json"] } # crates.io, MIT
 serde = { version = "1", features = ["derive"] } # crates.io, MIT OR Apache-2.0
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] } # crates.io, MIT OR Apache-2.0

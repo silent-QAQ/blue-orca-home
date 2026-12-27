@@ -27,6 +27,15 @@ pub struct Manifest {
     pub permissions: Vec<String>,
     pub config: Option<Config>,
     pub tools: Vec<Tool>,
+    #[serde(default)]
+    pub tasks: Vec<BackgroundTask>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BackgroundTask {
+    pub name: String,
+    pub tool: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -36,7 +45,19 @@ pub struct Tool {
     description: String,
     #[serde(default = "ask")]
     danger: String,
-    schema: Option<Value>,
+    pub schema: Option<Value>,
+    #[serde(default)]
+    pub input_format: InputFormat,
+    pub permissions: Option<Vec<String>>,
+    pub agent: Option<bool>,
+}
+
+#[derive(Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum InputFormat {
+    #[default]
+    Text,
+    Json,
 }
 fn ask() -> String {
     "ask".into()
@@ -147,6 +168,35 @@ impl Manifest {
         {
             return Err(Error("插件工具名、风险级别或描述格式错误"));
         }
+        for tool in &m.tools {
+            if tool.input_format == InputFormat::Json {
+                crate::arguments::check_schema(
+                    tool.schema
+                        .as_ref()
+                        .ok_or(Error("JSON 工具必须声明 schema"))?,
+                )
+                .map_err(Error)?;
+            }
+            if let Some(rights) = &tool.permissions {
+                let mut seen = BTreeSet::new();
+                if rights
+                    .iter()
+                    .any(|p| !permissions.contains(p.as_str()) || !seen.insert(p))
+                {
+                    return Err(Error("工具权限重复或未在插件中声明"));
+                }
+            }
+        }
+        let mut task_names = BTreeSet::new();
+        if m.tasks.len() > 8
+            || m.tasks.iter().any(|task| {
+                !identifier(&task.name)
+                    || !task_names.insert(&task.name)
+                    || !m.tools.iter().any(|tool| tool.name == task.tool)
+            })
+        {
+            return Err(Error("后台任务名称重复、数量超限或引用了未知工具"));
+        }
         Ok(m)
     }
 
@@ -167,8 +217,18 @@ pub struct Package {
 
 impl Package {
     pub fn from_request(req: &Value) -> Result<Self> {
-        if req["source"] != "local" {
-            return Err(Error("仅接受本地主动导入的插件包"));
+        match req["source"].as_str() {
+            Some("local") => {}
+            // Pin the manifest + module together, independently of the download.
+            // verify() recomputes this digest on both preview and installation.
+            Some("market") => {
+                if req["sha256"]
+                    != "142de6b992d1a499e6c371e07a6a1f328c24227554113193bf9fb1fff3963a24"
+                {
+                    return Err(Error("插件包与市场版本不符，请更新应用后重试"));
+                }
+            }
+            _ => return Err(Error("不支持的插件包来源")),
         }
         let text = req["manifest"]
             .as_str()

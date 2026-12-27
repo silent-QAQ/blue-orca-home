@@ -63,7 +63,8 @@ impl State {
                     .zip(row.candidate)
                     .map(|((bot, peer), text)| Delivery {
                         reply: Reply { bot, peer, text },
-                        format: row.voice.map(Format::Voice).unwrap_or(Format::Text),
+                        format: row.voice.map(Format::Voice).unwrap_or(Format::Managed),
+                        image_description: None,
                     })
             } else {
                 None
@@ -150,6 +151,8 @@ impl Service {
         managed: bool,
         handler: Option<Arc<crate::Handler>>,
         voice: bool,
+        transcriber: Option<Arc<crate::Transcriber>>,
+        image_importer: Option<Arc<crate::ImageImporter>>,
     ) -> Result<Self, String> {
         let handler = handler
             .or_else(|| HANDLER.get().cloned())
@@ -178,7 +181,7 @@ impl Service {
                 tokio::select! {
                     biased;
                     _ = stopped => (),
-                    error = transport::serve(root, config, handler, state.clone(), rx) => lock(&state).error = error,
+                    error = transport::serve(root, config, handler, transcriber, image_importer, state.clone(), rx) => lock(&state).error = error,
                 }
             });
             lock(&state).stopped();
@@ -218,6 +221,18 @@ pub(crate) fn command(
     voice: bool,
     managed: bool,
 ) -> Result<Value, String> {
+    command_with_media(dir, req, handler, voice, managed, None, None)
+}
+
+pub(crate) fn command_with_media(
+    dir: &Path,
+    req: &Value,
+    handler: Option<Arc<crate::Handler>>,
+    voice: bool,
+    managed: bool,
+    transcriber: Option<Arc<crate::Transcriber>>,
+    image_importer: Option<Arc<crate::ImageImporter>>,
+) -> Result<Value, String> {
     let mut slot = SERVICE.lock().map_err(|_| "渠道状态不可用")?;
     let op = req["op"].as_str().unwrap_or_default();
     if op == "channel_start" {
@@ -230,6 +245,8 @@ pub(crate) fn command(
             managed,
             handler,
             voice,
+            transcriber,
+            image_importer,
         )?);
     }
     let mut local = slot.as_mut().filter(|s| s.dir == dir);

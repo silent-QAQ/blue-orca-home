@@ -21,6 +21,7 @@ internal fun Context.canNotify(): Boolean {
 
 class OrcaForegroundService : Service() {
     private var ball: FloatingBall? = null
+    internal fun voiceBall() = ball?.takeIf { it.isShown() }
     internal fun suspendBall(hidden: Boolean) { ball?.suspendDisplay(hidden) }
     private val home get() = (application as OrcaApplication).home
     override fun onBind(intent: Intent?): IBinder? = null
@@ -50,11 +51,14 @@ class OrcaForegroundService : Service() {
         val stop = PendingIntent.getService(this, 1, Intent(this, OrcaForegroundService::class.java).setAction(stopAction), PendingIntent.FLAG_IMMUTABLE)
         val chat = tasks and BackgroundTask.Chat.bit != 0
         val channel = tasks and BackgroundTask.Channel.bit != 0
+        val plans = tasks and BackgroundTask.Plans.bit != 0
         val showBall = tasks and BackgroundTask.Ball.bit != 0
         val notification = Notification.Builder(this, channelId)
             .setSmallIcon(R.drawable.orca)
             .setContentTitle(getString(R.string.app_name))
             .setContentText(when {
+                plans && channel -> "OneBot 渠道运行中 · 长期计划运行中"
+                plans -> "长期计划运行中"
                 chat && channel -> "正在生成回复，OneBot 渠道运行中"
                 chat -> "正在生成回复，工具审批请返回应用"
                 channel -> "OneBot 渠道运行中"
@@ -67,7 +71,7 @@ class OrcaForegroundService : Service() {
             .build()
         if (Build.VERSION.SDK_INT >= 29) {
             var type = if (chat) ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC else 0
-            if ((channel || showBall || tasks and BackgroundTask.KeepAlive.bit != 0) && Build.VERSION.SDK_INT >= 34) {
+            if ((channel || plans || showBall || tasks and BackgroundTask.KeepAlive.bit != 0) && Build.VERSION.SDK_INT >= 34) {
                 type = type or ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE
             }
             if (type != 0) startForeground(notificationId, notification, type)
@@ -91,7 +95,7 @@ class OrcaForegroundService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (!home.enabled(BackgroundTask.KeepAlive) && ball == null && rootIntent?.component?.className != QuickChatActivity::class.java.name) home.exit()
+        if (!home.keepsRunningWithoutMainActivity() && rootIntent?.component?.className != QuickChatActivity::class.java.name) home.exit()
         super.onTaskRemoved(rootIntent)
     }
 

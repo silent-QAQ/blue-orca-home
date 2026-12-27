@@ -130,6 +130,16 @@ pub fn sealed_key(dir: &Path, id: &str, revision: i64) -> Result<Option<Vec<u8>>
 }
 
 pub fn save(dir: &Path, p: &Provider, change: SecretUpdate) -> Result<()> {
+    save_with_models(dir, p, change, &[]).map(|_| ())
+}
+
+/// Connection and catalog are committed together; existing models and bindings keep their IDs.
+pub fn save_with_models(
+    dir: &Path,
+    p: &Provider,
+    change: SecretUpdate,
+    models: &[&str],
+) -> Result<usize> {
     validate(p)?;
     let keep = matches!(change, SecretUpdate::Keep);
     let cipher = match change {
@@ -150,8 +160,18 @@ pub fn save(dir: &Path, p: &Provider, change: SecretUpdate) -> Result<()> {
         }
         if tx.execute("UPDATE providers SET name=?,protocol=?,base_url=?,enabled=?,timeout_seconds=?,api_key_cipher=CASE WHEN ? THEN api_key_cipher ELSE ? END,revision=revision+1,updated_at=CURRENT_TIMESTAMP WHERE id=? AND revision=?",params![p.name.trim(),p.protocol,p.base_url,p.enabled,p.timeout_seconds,keep,cipher,p.id,p.revision])? != 1 { return Err(Conflict); }
     }
+    let mut added = 0;
+    for name in models {
+        if name.trim().is_empty()
+            || name.chars().count() > 256
+            || name.chars().any(char::is_control)
+        {
+            return Err(Invalid);
+        }
+        added += tx.execute("INSERT INTO models(id,provider_id,name) VALUES(lower(hex(randomblob(16))),?,?) ON CONFLICT(provider_id,name) DO NOTHING", params![p.id,name])?;
+    }
     tx.commit()?;
-    Ok(())
+    Ok(added)
 }
 
 pub fn delete(dir: &Path, id: &str, revision: i64) -> Result<()> {

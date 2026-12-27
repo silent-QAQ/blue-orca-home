@@ -25,7 +25,7 @@ const TABLES: &[(&str, &str)] = &[
     ),
     (
         "messages",
-        "id,session_id,seq,ts,timezone,type,role,text,name,ok,persona_id,persona_name,persona_revision,transient,excluded,turn_id,reasoning,pinned,sender,memory_origin",
+        "id,session_id,seq,ts,timezone,type,role,text,name,ok,persona_id,persona_name,persona_revision,transient,excluded,turn_id,reasoning,pinned,sender,memory_origin,has_image,image_description",
     ),
     ("facts", "id,session_id,text,revision,updated_at"),
     (
@@ -248,6 +248,7 @@ fn bind(column: &str, value: Value) -> Result<Sql> {
             | "transient"
             | "ok"
             | "valid"
+            | "has_image"
     );
     match value {
         Value::Null => Ok(Sql::Null),
@@ -296,7 +297,9 @@ pub(super) fn restore(
     if header.len() != 4
         || header[0] != "blue-orca-home"
         || header[1] != 1
-        || (header[2] != 5 && header[2] != 6 && header[2] != crate::MIGRATIONS.len())
+        || !header[2]
+            .as_u64()
+            .is_some_and(|v| matches!(v, 5 | 6 | 8 | 17) || v == crate::MIGRATIONS.len() as u64)
         || header[3].as_i64().is_none()
     {
         return Err(Invalid);
@@ -304,7 +307,13 @@ pub(super) fn restore(
     let mut current = reader.record(LINE)?;
     let mut counts = json!({});
     for &(name, columns) in TABLES {
-        let columns = match (header[2].as_u64(), name) {
+        let version = header[2].as_u64();
+        let columns = if name == "messages" && version != Some(crate::MIGRATIONS.len() as u64) {
+            columns.trim_end_matches(",has_image,image_description")
+        } else {
+            columns
+        };
+        let columns = match (version, name) {
             (Some(5), "model_bindings") => "role,model_id",
             (Some(5), "messages") => columns.trim_end_matches(",sender,memory_origin"),
             (Some(6), "messages") => columns.trim_end_matches(",memory_origin"),
@@ -384,6 +393,24 @@ pub(super) fn restore(
         current = reader.record(LINE)?;
     }
     counts["model_options"] = json!(total);
+    if header[2] == 8 {
+        // Backup rows are checked before removing the retired provider and its models.
+        db.execute_batch(include_str!("../../migrations/retire_relay_provider.sql"))?;
+        for name in ["providers", "models", "model_bindings"] {
+            let remaining: i64 =
+                db.query_row(&format!("SELECT count(*) FROM {name}"), [], |row| {
+                    row.get(0)
+                })?;
+            counts[name] = remaining.into();
+        }
+        let options: i64 = db.query_row(
+            "SELECT count(*) FROM app_settings
+             WHERE key GLOB 'model_profile:*' OR key GLOB 'model_compatibility:*'",
+            [],
+            |row| row.get(0),
+        )?;
+        counts["model_options"] = options.into();
+    }
     let mut staged = Vec::new();
     let mut ids = BTreeSet::new();
     while current

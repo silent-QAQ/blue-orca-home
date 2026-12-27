@@ -38,6 +38,7 @@ const HTTP_TIMEOUT: &str = "插件网络请求超时";
 #[derive(Default)]
 pub struct Invocation {
     pub kv: Kv,
+    pub(super) arguments: Value,
     pub(super) plugin: Value,
     pub settings: Settings,
     pub grants: Vec<String>,
@@ -164,6 +165,7 @@ fn memory(c: &Caller<'_, State>) -> Result<Memory> {
 }
 
 const IMPORTS: &[&str] = &[
+    "argument_get",
     "kv_get",
     "kv_set",
     "kv_delete",
@@ -187,7 +189,10 @@ const QUERIES: &[&str] = &[
 ];
 
 pub(super) fn api() -> Value {
-    json!({"api":1,"revision":2,"runtime":"core-wasm","imports":IMPORTS,"queries":QUERIES,
+    json!({"api":1,"revision":3,"runtime":"core-wasm","imports":IMPORTS,"queries":QUERIES,
+        "tools":{"input_formats":["text","json"],"fields":["string","integer","number","boolean"],
+            "max_fields":crate::arguments::MAX_FIELDS,"input_bytes":crate::arguments::MAX_INPUT,
+            "scoped_permissions":true,"agent_opt_out":true},
         "limits":{"calls":MAX_CALLS,"value_bytes":MAX_VALUE,"input_offset":INPUT,"output_bytes":INPUT,
             "kv_keys":128,"kv_bytes":65536,"memory_bytes":8388608,"fuel":2000000,"timeout_ms":2000}})
 }
@@ -243,7 +248,9 @@ fn host(c: &mut Caller<'_, State>, op: &str, k: i32, n: i32, p: i32, len: i32) -
         return Ok(data.len() as i32);
     }
     match op {
-        "host_query" | "permission_check" | "estimate_tokens" => c.data_mut().begin_call()?,
+        "host_query" | "permission_check" | "estimate_tokens" | "argument_get" => {
+            c.data_mut().begin_call()?
+        }
         "config_get" | "config_keys" => c.data_mut().authorize("config")?,
         _ => c.data_mut().authorize("kv")?,
     }
@@ -265,6 +272,20 @@ fn host(c: &mut Caller<'_, State>, op: &str, k: i32, n: i32, p: i32, len: i32) -
     mem.read(&*c, k as usize, &mut raw).map_err(|_| Error(MP))?;
     let key = String::from_utf8(raw).map_err(|_| Error("插件键编码错误"))?;
     match op {
+        "argument_get" => {
+            let Some(value) = c.data().data.arguments.get(&key) else {
+                return Ok(-1);
+            };
+            let encoded = match value {
+                Value::String(s) => s.as_bytes().to_vec(),
+                _ => serde_json::to_vec(value)?,
+            };
+            if encoded.len() > len as usize {
+                return Ok(-2);
+            }
+            mem.write(c, p as usize, &encoded).map_err(|_| Error(MP))?;
+            Ok(encoded.len() as i32)
+        }
         "permission_check" => Ok(i32::from(c.data().allowed(&key))),
         "estimate_tokens" => {
             let ascii = key.bytes().filter(u8::is_ascii).count();
@@ -381,7 +402,11 @@ pub fn execute(
         remaining: MAX_CALLS,
         failure: None,
         data,
-        declared: manifest.permissions.clone(),
+        declared: call
+            .and_then(|(idx, _)| manifest.tools.get(idx as usize))
+            .and_then(|tool| tool.permissions.as_ref())
+            .unwrap_or(&manifest.permissions)
+            .clone(),
     };
     let mut store = Store::new(&engine, state);
     store.limiter(|state| &mut state.limits);
@@ -403,7 +428,7 @@ pub fn execute(
     let Some((index, input)) = call else {
         return Ok((String::new(), Kv::new()));
     };
-    if input.len() > MAX_VALUE {
+    if input.len() > crate::arguments::MAX_INPUT {
         return Err(Error("插件输入过长"));
     }
     mem.write(&mut store, INPUT, input.as_bytes())

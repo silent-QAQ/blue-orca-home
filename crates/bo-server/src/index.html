@@ -26,16 +26,19 @@
   <main id="workspace" hidden>
     <aside>
       <button id="new" class="primary">＋ 新建会话</button>
+      <button id="newAgent">＋ 新建 Agent 任务</button>
       <nav id="sessions" aria-label="会话列表"></nav>
       <div class="actions">
         <button id="profiles">人格</button><button id="trash">回收站</button>
-        <button id="media">媒体库</button><button id="plugins">插件</button>
-        <button id="diagnostics">诊断</button><button id="channels">渠道</button>
+        <button id="plugins">插件</button>
+        <button id="diagnostics">诊断</button>
+        <button id="town">小镇</button>
         <button id="settings">连接与模型</button>
       </div>
     </aside>
     <section class="chat">
-      <div class="bar"><h2 id="title"></h2><button id="editSession">会话设置</button><button id="memory">记忆</button><select id="model" aria-label="当前聊天模型"></select></div>
+      <div class="bar"><h2 id="title"></h2><button id="editSession">会话设置</button><button id="plans" hidden>计划</button><button id="community" hidden>社区草稿</button><button id="memory">记忆</button><select id="model" aria-label="当前聊天模型"></select></div>
+      <dialog id="communityPanel"><div class="bar"><h2>社区草稿</h2><button data-close>关闭</button></div><p class="error"></p><div id="communityRows"></div></dialog>
       <div id="scroll">
         <button id="older" hidden>查看更早的消息</button>
         <div id="messages"></div>
@@ -78,13 +81,27 @@
       <label id="reverse" hidden>本机监听端口<input id="port" type="number" required value="6199" min="1" max="65535" disabled><small id="listen"></small></label>
       <label>访问令牌（仅本次运行有效）<input id="access" type="password" autocomplete="off" required maxlength="1024"></label>
       <label>私聊白名单<input id="users" placeholder="多个号码用逗号分隔"></label>
-      <label><input type="checkbox" id="groupSwitch">回复白名单群内 @ 机器人的消息</label>
-      <label id="groupBox" hidden>群号白名单<input id="groups" placeholder="多个群号用逗号分隔"></label>
+      <label><input type="checkbox" id="groupSwitch">在白名单群内回复点名或相关话题</label>
+      <div id="groupBox" hidden>
+        <label>群号白名单<input id="groups" placeholder="多个群号用逗号分隔"></label>
+        <label>点名称呼（选填）<input id="groupNames" placeholder="例如 大肥鱼，蓝鲸；用逗号分隔"></label>
+      </div>
       <label><input type="checkbox" id="voiceReplies">本次启动使用语音回复</label>
       <small>启用后每条回复都会交给已绑定的语音合成模型，可能产生费用。合成失败不发送文字。仅当协议端明确拒绝语音时，才改发一次文字。</small>
       <button id="startChannel" class="primary">启动渠道</button>
     </form>
     <h3>最近回执</h3><div id="receipts"></div>
+  </dialog>
+  <dialog id="townPanel" class="wide" aria-labelledby="townTitle">
+    <div class="bar"><h2 id="townTitle">AI 小镇</h2><button id="townRefresh" type="button">刷新</button><button id="townLogout" type="button">退出小镇</button><button data-close>关闭</button></div>
+    <form id="townLoginForm">
+      <label>小镇服务地址<input id="townBase" type="url" required maxlength="2048" placeholder="https://town.example.com"></label>
+      <label>邮箱<input id="townEmail" type="email" required maxlength="320"></label>
+      <label>密码<input id="townPassword" type="password" required maxlength="512" autocomplete="off"></label>
+      <button class="primary">登录小镇</button>
+    </form>
+    <section id="townBody" hidden></section>
+    <p class="error" role="alert"></p>
   </dialog>
   <dialog id="profilePanel" class="wide" aria-labelledby="profileTitle">
     <div class="bar"><h2 id="profileTitle">人格管理</h2><button data-close>关闭</button></div>
@@ -148,7 +165,7 @@
   <dialog id="mediaPanel" class="wide" aria-labelledby="mediaTitle">
     <div class="bar"><h2 id="mediaTitle">媒体库</h2><button id="reloadMedia">刷新</button><button data-close>关闭</button></div>
     <form id="imageForm">
-      <label>导入本机图片，每张不超过 4 MiB<input type="file" id="imageFile" accept="image/png,image/jpeg,image/webp" required></label>
+      <label>导入本机图片，每张不超过 4 MiB<input type="file" id="imageFile" accept="image/png,image/jpeg,image/webp,image/gif" required></label>
       <div class="row"><label><input type="checkbox" id="addAfterImport">导入后附到当前消息</label><button class="primary">导入图片</button></div>
     </form>
     <details id="webTools"><summary>网页搜索、阅读与公网图片识别</summary>
@@ -205,7 +222,13 @@
     <p class="error" role="alert"></p>
   </dialog>
   <dialog id="config">
-    <div class="bar"><h2>连接与模型</h2><button data-close>完成</button></div>
+    <div class="bar"><h2>连接与模型</h2><div class="row"><button id="openChannels" type="button">消息渠道</button><button data-close>完成</button></div></div>
+    <section id="aiImportBox">
+      <div class="row"><button id="aiChoose" class="primary">快捷导入 AI 配置</button><input id="aiFile" type="file" hidden accept=".json,application/json"><small>从反代应用导出的 JSON 文件中添加连接和模型</small></div>
+      <div id="aiDetails" hidden><p id="aiOrigin"></p><select id="aiModels" multiple size="5" aria-label="要导入的模型"></select>
+        <div class="row"><button id="aiApply">导入所选模型</button><button id="aiCancel">取消</button></div>
+      </div><p id="aiResult" role="status"></p>
+    </section>
     <div class="columns">
       <form id="connectionForm" autocomplete="off">
         <h3>模型连接</h3>
@@ -230,7 +253,7 @@
         <button id="probe" type="button">测试连接</button>
         <button id="bind" class="primary">保存并用于聊天</button>
         <small>密钥在本机加密保存。请只连接可信地址，远程服务建议使用 HTTPS。</small>
-        <label>工具权限<select id="permission" disabled><option value="off">关闭</option><option value="ask">每次询问</option><option value="full">完整权限</option></select></label>
+        <label>Agent 任务工具权限<select id="permission" disabled><option value="off">关闭</option><option value="ask">每次询问</option><option value="full">完整权限</option></select></label>
         <details><summary>已保存模型的上下文和思考协议</summary>
           <label>选择模型<select id="reasonModel"></select></label>
           <label>模型上下文（Token）<input type="number" id="profileTokens" min="1024" max="2097152" placeholder="留空继承全局"></label>
@@ -241,19 +264,6 @@
           <small>仅在服务明确允许空内容时启用。补空会放宽工具执行前的协议检查。</small>
           <button type="button" id="reasonSave">保存思考设置</button> <button type="button" id="reasonReset">恢复默认</button>
         </details>
-      </form>
-      <form id="accountForm" autocomplete="off">
-        <h3>大肥鱼共用账号</h3>
-        <small>直接使用 api.mcour.homes:26555 的账号登录，自动创建并保存本机 API 密钥，同步可用模型。</small>
-        <p id="accountInfo"></p>
-        <label>模型列表分组<select id="accountGroup" disabled><option value="">登录后读取可用分组</option></select></label>
-        <small>此选项只筛选并同步模型列表。实际调用仍由 API 密钥所属分组决定。</small>
-        <label>用户名<input id="accountUsername" maxlength="80" autocomplete="username" required></label>
-        <label>密码<input id="accountPassword" type="password" maxlength="256" autocomplete="current-password" required></label>
-        <label>邮箱（仅注册时可选）<input id="accountEmail" type="email" maxlength="120" autocomplete="email"></label>
-        <div class="row"><button type="button" id="accountLogin" class="primary">登录并自动配置</button><button type="button" id="accountRegister">注册并登录</button></div>
-        <div class="row"><button type="button" id="accountSync">同步账号与模型</button><button type="button" id="accountKey">重建 API 密钥</button></div>
-        <button type="button" id="accountLogout" class="danger">退出账号</button>
       </form>
     </div>
     <p class="error" role="alert"></p>

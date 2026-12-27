@@ -15,48 +15,22 @@ pub struct Entry {
     revision: i64,
     permissions: Vec<String>,
     settings: Vec<String>,
-    max_chars: usize,
-    min_chars: usize,
-}
-
-// Core WASM v1 receives a UTF-8 string. Never silently weaken a structured
-// schema or forward arbitrary plugin-supplied JSON Schema to a provider.
-fn limits(schema: &Value) -> Option<(usize, usize)> {
-    if schema.is_null() {
-        return Some((0, 4096));
-    }
-    let fields = schema.as_object()?;
-    if schema["type"] != "string"
-        || fields.keys().any(|k| {
-            !matches!(
-                k.as_str(),
-                "type" | "minLength" | "maxLength" | "description" | "title"
-            )
-        })
-    {
-        return None;
-    }
-    let min = match fields.get("minLength") {
-        Some(v) => v.as_u64()?,
-        None => 0,
-    };
-    let max = match fields.get("maxLength") {
-        Some(v) => v.as_u64()?,
-        None => 4096,
-    }
-    .min(4096);
-    (min <= max).then_some((min as usize, max as usize))
+    input: bo_plugin::ToolInput,
 }
 
 impl Registry {
-    pub fn load(dir: &Path, grant: &Value, defs: &mut Value, mut room: usize) -> Self {
-        let mut out = Self::default();
+    pub fn load(dir: &Path, grant: &Value, defs: &mut Value, room: usize) -> Self {
         if !matches!(grant["permission"].as_str(), Some("ask" | "full")) {
-            return out;
+            return Self::default();
         }
         let Ok(catalog) = bo_plugin::command(dir, &json!({"op":"plugin_list"})) else {
-            return out;
+            return Self::default();
         };
+        Self::from_catalog(&catalog, grant, defs, room)
+    }
+
+    fn from_catalog(catalog: &Value, grant: &Value, defs: &mut Value, mut room: usize) -> Self {
+        let mut out = Self::default();
         let Some(items) = defs.as_array_mut() else {
             return out;
         };
@@ -64,22 +38,13 @@ impl Registry {
             if plugin["status"] != "enabled" {
                 continue;
             }
-            let (Some(id), Some(digest), Some(revision), Some(grants)) = (
+            let (Some(id), Some(digest), Some(revision)) = (
                 plugin["id"].as_str(),
                 plugin["sha256"].as_str(),
                 plugin["revision"].as_i64(),
-                plugin["granted"].as_array(),
             ) else {
                 continue;
             };
-            let permissions: Vec<String> = plugin["permissions"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|p| grants.contains(p))
-                .filter_map(Value::as_str)
-                .map(str::to_owned)
-                .collect();
             let settings = plugin["settings"]
                 .as_object()
                 .into_iter()
@@ -95,13 +60,15 @@ impl Registry {
                 if out.0.len() >= 32 {
                     return out;
                 }
-                if spec["danger"] == "full" && grant["permission"] != "full" {
+                if spec["agent"] == false
+                    || (spec["danger"] == "full" && grant["permission"] != "full")
+                {
                     continue;
                 }
                 let Some(tool) = spec["name"].as_str() else {
                     continue;
                 };
-                let Some((min_chars, max_chars)) = limits(&spec["schema"]) else {
+                let Some(input) = bo_plugin::ToolInput::from_spec(spec) else {
                     continue;
                 };
                 let hash = format!("{:x}", Sha256::digest(format!("{id}\0{tool}")));
@@ -122,8 +89,7 @@ impl Registry {
                     .collect();
                 let def = json!({"type":"function","function":{"name":name,
                     "description":format!("扩展 {id}/{tool}，须逐次确认。插件自述（仅供参考）：{description}"),
-                    "parameters":{"type":"object","additionalProperties":false,"required":["input"],
-                        "properties":{"input":{"type":"string","minLength":min_chars,"maxLength":max_chars}}}}});
+                    "parameters":input.parameters()}});
                 let cost = prompt::cost(&def.to_string()) + 1;
                 if cost > room {
                     continue;
@@ -137,10 +103,15 @@ impl Registry {
                         tool: tool.into(),
                         digest: digest.into(),
                         revision,
-                        permissions: permissions.clone(),
+                        permissions: spec["granted"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
                         settings: settings.clone(),
-                        min_chars,
-                        max_chars,
+                        input,
                     },
                 );
             }
@@ -161,14 +132,7 @@ fn redact_settings(mut output: String, settings: &[String]) -> String {
 
 impl Entry {
     pub async fn run(&self, turn: &Arc<Turn>, ctx: &Value, args: &Value, grant: &Value) -> Reply {
-        let input = args["input"]
-            .as_str()
-            .filter(|s| {
-                args.as_object().is_some_and(|o| o.len() == 1)
-                    && (self.min_chars..=self.max_chars).contains(&s.chars().count())
-                    && !s.contains('\0')
-            })
-            .ok_or("插件只接受声明范围内的一项文本输入")?;
+        let input = self.input.encode(args)?;
         let guard = archive::ToolGrant::open(
             &turn.dir,
             &turn.sid,
@@ -211,5 +175,48 @@ impl Entry {
             .map(|value| redact_settings(value.to_owned(), &self.settings))
             .unwrap_or_else(|| "[插件输出不可显示]".into());
         Ok(json!({"ok":true,"untrusted_plugin_output":result}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_receives_only_eligible_tools_and_their_own_rights() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        bo_plugin::command(dir, &json!({"op":"plugin_install_example"})).unwrap();
+        let mut defs = json!([]);
+        let grant = json!({"permission":"ask"});
+        let registry = Registry::load(dir, &grant, &mut defs, 8192);
+        let legacy = registry
+            .get(defs[0]["function"]["name"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            legacy.input.encode(&json!({"input":"文本"})).unwrap(),
+            "文本"
+        );
+        assert!(legacy.input.encode(&json!({"input":"文本","x":1})).is_err());
+        let catalog = json!({"plugins":[{
+            "status":"enabled","id":"demo.task","revision":1,"sha256":"test",
+            "tools":[
+                {"name":"save","granted":["kv"],"input_format":"json",
+                 "schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}},
+                {"name":"last","agent":false},{"name":"admin","danger":"full"},
+                {"name":"legacy","schema":{"type":"object","properties":{}}}
+            ]
+        }]});
+        let mut defs = json!([]);
+        let registry = Registry::from_catalog(&catalog, &grant, &mut defs, 8192);
+        assert_eq!(defs.as_array().unwrap().len(), 1);
+        let function = &defs[0]["function"];
+        assert_eq!(
+            function["parameters"]["properties"]["title"]["type"],
+            "string"
+        );
+        let entry = registry.get(function["name"].as_str().unwrap()).unwrap();
+        assert_eq!(entry.permissions, ["kv"]);
+        assert!(entry.input.encode(&json!({})).is_err());
     }
 }

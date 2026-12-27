@@ -2,7 +2,15 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 use tempfile::tempdir;
+
+// Independent fixtures share the process-wide guest budget. Run one scenario
+// at a time without changing the host limits or serializing calls within it.
+fn scenario() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(|err| err.into_inner())
+}
 
 // Simulate the UI taking a fresh approval snapshot for each explicit run.
 fn command(dir: &Path, request: &Value) -> Result<Value, String> {
@@ -28,6 +36,7 @@ fn sample() -> Value {
 
 #[test]
 fn inspect_example_discovers_abi_but_requires_a_current_kv_grant() {
+    let _scenario = scenario();
     let tmp = tempdir().unwrap();
     let dir = tmp.path();
     let manifest = include_str!("../examples/inspect/plugin.toml");
@@ -75,7 +84,102 @@ fn list(dir: &Path) -> Value {
 }
 
 #[test]
+fn task_card_validates_before_execution_and_scopes_each_tool() {
+    let _scenario = scenario();
+    let tmp = tempdir().unwrap();
+    let d = tmp.path();
+    let manifest = include_str!("../examples/task/plugin.toml").replace("\r\n", "\n");
+    let wasm = wat::parse_str(include_str!("../examples/task/plugin.wat")).unwrap();
+    let package = pack(&manifest, &wasm);
+    assert_eq!(
+        package,
+        serde_json::from_str::<Value>(include_str!("../examples/task/package.json")).unwrap()
+    );
+    bo_plugin::validate_package(&package).unwrap();
+    assert!(bo_plugin::validate_package(&pack(&manifest, b"broken")).is_err());
+    let mut preview = package.clone();
+    preview["op"] = json!("plugin_preview");
+    assert_eq!(command(d, &preview).unwrap()["tools"][2]["agent"], false);
+    assert!(!d.join("plugins.sqlite3").exists());
+    command(d, &package).unwrap();
+    let id = "demo.task";
+    let card =
+        json!({"title":"整理 \"A\"","priority":"普通","minutes":20,"progress":0.5,"done":false});
+    let mut save = run(id, "save", &card.to_string());
+    save["session_permissions"] = json!(["kv"]);
+    assert!(command(d, &save).unwrap_err().contains("权限"));
+    grant(d, id, "kv");
+    let plugin = &list(d)[0];
+    assert_eq!(plugin["tools"][0]["granted"], json!([]));
+    assert_eq!(plugin["tools"][1]["granted"], json!(["kv"]));
+    let mut title = run(id, "preview", r#"{"title":"测试"}"#);
+    title["session_permissions"] = json!(["kv"]);
+    assert!(command(d, &title).unwrap_err().contains("权限"));
+    title["session_permissions"] = json!([]);
+    assert_eq!(command(d, &title).unwrap()["result"], "测试");
+    assert_eq!(command(d, &save).unwrap()["result"], card["title"]);
+    let contract = bo_plugin::ToolInput::from_spec(&plugin["tools"][1]).unwrap();
+    assert_eq!(contract.parameters()["additionalProperties"], false);
+    for invalid in [
+        json!([]),
+        json!({"title":"x"}),
+        json!({"title":"x","priority":"高"}),
+        json!({"title":"x","priority":"普通","done":"false"}),
+        json!({"title":"x","priority":"普通","minutes":1.5}),
+        json!({"title":"x","priority":"普通","progress":1.01}),
+        json!({"title":"x","priority":"普通","other":true}),
+        json!({"title":"x".repeat(81),"priority":"普通"}),
+    ] {
+        assert!(contract.encode(&invalid).is_err());
+        save["input"] = json!(invalid.to_string());
+        assert!(command(d, &save).unwrap_err().contains("参数"));
+    }
+    let mut last = run(id, "last", "{}");
+    last["session_permissions"] = json!(["kv"]);
+    last["expected_revision"] = plugin["revision"].clone();
+    last["expected_sha256"] = plugin["sha256"].clone();
+    assert!(
+        bo_plugin::run_guarded(d, &last, || true)
+            .unwrap_err()
+            .contains("手动")
+    );
+    let result = command(d, &last).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(result["result"].as_str().unwrap()).unwrap(),
+        card
+    );
+    assert_eq!(list(d)[0]["status"], "enabled");
+}
+
+#[test]
+fn invalid_tool_contracts_are_rejected_before_install() {
+    let _scenario = scenario();
+    let tmp = tempdir().unwrap();
+    let text = include_str!("../examples/task/plugin.toml");
+    let wasm = wat::parse_str(include_str!("../examples/task/plugin.wat")).unwrap();
+    for (from, to) in [
+        ("permissions = []", "permissions = [\"config\"]"),
+        ("permissions = []", "permissions = [\"kv\", \"kv\"]"),
+        (
+            "api = 1",
+            "api = 1\n\n[[tasks]]\nname = \"watch\"\ntool = \"missing\"",
+        ),
+        ("required = [\"title\"]", "required = [\"unknown\"]"),
+        ("minLength = 1", "minLength = 99"),
+        ("maximum = 1440", "maximum = 0"),
+        ("type = \"boolean\"", "type = \"array\""),
+        ("type = \"boolean\"", "type = \"boolean\", unknown = true"),
+        ("\"普通\", \"紧急\"", "\"普通\", \"普通\""),
+    ] {
+        let pkg = pack(&text.replace(from, to), &wasm);
+        assert!(command(tmp.path(), &pkg).is_err(), "{to}");
+    }
+    assert_eq!(list(tmp.path()), json!([]));
+}
+
+#[test]
 fn portable_sample_rebuild_and_lifecycle() {
+    let _scenario = scenario();
     assert_eq!(pack(&manifest(), &echo()), sample());
     let tmp = tempdir().unwrap();
     let d = tmp.path();
@@ -112,6 +216,7 @@ fn portable_sample_rebuild_and_lifecycle() {
 
 #[test]
 fn isolation_revocation_and_atomic_upgrade() {
+    let _scenario = scenario();
     let tmp = tempdir().unwrap();
     let d = tmp.path();
     let id = "demo.echo";
@@ -156,6 +261,7 @@ fn isolation_revocation_and_atomic_upgrade() {
 
 #[test]
 fn reject_unsupported_packages_and_untrusted_imports() {
+    let _scenario = scenario();
     let tmp = tempdir().unwrap();
     let d = tmp.path();
     for (a, b) in [
@@ -196,6 +302,7 @@ fn reject_unsupported_packages_and_untrusted_imports() {
 
 #[test]
 fn bounded_faults_and_manual_recovery() {
+    let _scenario = scenario();
     let tmp = tempdir().unwrap();
     let d = tmp.path();
     let id = "demo.echo";

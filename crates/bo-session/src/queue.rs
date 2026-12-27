@@ -120,6 +120,9 @@ pub fn append(dir: &Path, id: &str, text: &str) -> Reply {
         .iter()
         .find(|t| t.dir == dir && t.id == id)
         .ok_or("本轮已结束，请重新发送")?;
+    if t.sid.starts_with("design:") {
+        return Err("设计任务不接受追加消息".into());
+    }
     if t.sid.starts_with("onebot:") {
         return Err("渠道来信不能从应用内追加".into());
     }

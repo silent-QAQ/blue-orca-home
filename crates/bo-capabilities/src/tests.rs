@@ -25,6 +25,53 @@ fn pcm() -> net::Payload {
 }
 
 #[test]
+fn gif_is_preserved_for_stickers_and_only_first_frame_reaches_vision() {
+    use image::{Frame, Rgba, RgbaImage, codecs::gif::GifEncoder};
+
+    let frames = |count| {
+        let mut bytes = Vec::new();
+        {
+            let mut gif = GifEncoder::new(&mut bytes);
+            for index in 0..count {
+                let pixel = if index == 0 {
+                    [255, 0, 0, 255]
+                } else {
+                    [0, 0, 255, 255]
+                };
+                gif.encode_frame(Frame::new(RgbaImage::from_pixel(2, 2, Rgba(pixel))))
+                    .unwrap();
+            }
+        }
+        bytes
+    };
+    let dir = tempdir().unwrap();
+    let gif = frames(2);
+    let saved = store::save_image(dir.path(), Some("onebot"), &gif, "image/gif").unwrap();
+    let id = saved["id"].as_str().unwrap().to_owned();
+    assert!(id.ends_with(".gif"));
+    assert_eq!(store::sticker_bytes(dir.path(), &id).unwrap(), gif);
+    let parts = image_parts(dir.path(), &[id]).unwrap();
+    let data = parts[0]["image_url"]["url"].as_str().unwrap();
+    let (prefix, encoded) = data.split_once(',').unwrap();
+    assert_eq!(prefix, "data:image/png;base64");
+    let png = STANDARD.decode(encoded).unwrap();
+    assert_eq!(
+        image::load_from_memory(&png)
+            .unwrap()
+            .into_rgba8()
+            .get_pixel(0, 0)
+            .0,
+        [255, 0, 0, 255]
+    );
+    assert!(store::save_image(dir.path(), Some("onebot"), &gif[..gif.len() - 1], "").is_err());
+    assert!(
+        store::save_image(dir.path(), Some("onebot"), &frames(301), "")
+            .unwrap_err()
+            .contains("GIF 帧数")
+    );
+}
+
+#[test]
 fn validate_types_sizes_and_reference_only_history() {
     let home = tempdir().unwrap();
     let dir = home.path();
@@ -159,12 +206,90 @@ fn model(
         }
         let mut body = vec![0; len];
         reader.read_exact(&mut body).unwrap();
-        let request = serde_json::from_slice(&body).unwrap();
+        let request = if route.contains("/audio/transcriptions ") {
+            Value::String(String::from_utf8_lossy(&body).into_owned())
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
         write!(socket,"HTTP/1.1 {status} Test\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",response.len()).unwrap();
         socket.write_all(&response).unwrap();
         (route, request)
     });
     (ep, worker)
+}
+#[tokio::test]
+async fn onebot_audio_keeps_the_container_and_rejects_unknown_bytes() {
+    let temp = tempdir().unwrap();
+    for (prefix, ext, mime) in [("ID3", "mp3", "audio/mpeg"), ("OggS", "ogg", "audio/ogg")] {
+        let (ep, mock) = model(200, "application/json", br#"{"text":"test"}"#.to_vec());
+        let sample = format!("{prefix}{}", "x".repeat(40 - prefix.len()));
+        let mut req = json!({"op":"media_stt","purpose":"stt","encoded_audio":true,"data":STANDARD.encode([0;40])});
+        let error = command(temp.path(), &req, Some(&ep), "mock")
+            .await
+            .unwrap_err();
+        assert!(error.contains("音频格式"));
+        req["data"] = json!(STANDARD.encode(&sample));
+        command(temp.path(), &req, Some(&ep), "mock").await.unwrap();
+        let (_, body) = mock.join().unwrap();
+        let parts = body.as_str().unwrap();
+        assert!(parts.contains(&format!("filename=\"audio.{ext}\"")));
+        assert!(parts.contains(mime));
+        assert!(parts.contains(&format!("\r\n\r\n{sample}\r\n")));
+    }
+}
+
+#[tokio::test]
+async fn capture_uses_wav_and_ephemeral_jpeg() {
+    let temp = tempdir().unwrap();
+    let (mut ep, mock) = model(200, "application/json", br#"{"text":" test "}"#.to_vec());
+    ep.base_url.push_str("/v1/audio/transcriptions/");
+    let mut req = json!({"op":"media_stt","purpose":"stt","language":"zh-Hans","data":STANDARD.encode([0;640])});
+    assert_eq!(
+        command(temp.path(), &req, Some(&ep), "whisper-test")
+            .await
+            .unwrap()["text"],
+        "test"
+    );
+    let (route, body) = mock.join().unwrap();
+    assert!(route.starts_with("POST /v1/audio/transcriptions "));
+    let parts = body.as_str().unwrap();
+    for part in [
+        "filename=\"audio.wav\"",
+        "audio/wav",
+        "RIFF",
+        "WAVEfmt ",
+        "name=\"language\"\r\n\r\nzh",
+        "name=\"model\"\r\n\r\nwhisper-test",
+    ] {
+        assert!(parts.contains(part), "{part}");
+    }
+    req["data"] = json!(STANDARD.encode([0; 3]));
+    assert!(
+        command(temp.path(), &req, Some(&ep), "whisper-test")
+            .await
+            .unwrap_err()
+            .contains("采样")
+    );
+    let (ep, mock) = model(
+        200,
+        "application/json",
+        br#"{"choices":[{"message":{"content":"done"}}]}"#.to_vec(),
+    );
+    let req = json!({"op":"media_screen","purpose":"vision","data":STANDARD.encode(sample(8,ImageFormat::Jpeg))});
+    assert_eq!(
+        command(temp.path(), &req, Some(&ep), "vision")
+            .await
+            .unwrap()["text"],
+        "done"
+    );
+    let (_, body) = mock.join().unwrap();
+    assert!(
+        body["messages"][0]["content"][1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,")
+    );
+    assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 0);
 }
 #[tokio::test]
 async fn speech_vision_drawing_and_sanitized_failure() {

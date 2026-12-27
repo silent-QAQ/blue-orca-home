@@ -1,11 +1,12 @@
 package com.blueorca.home
 
 import android.content.Intent
+import android.Manifest
+import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
 import android.media.projection.MediaProjectionManager
 import android.os.Bundle
 import android.speech.RecognizerIntent
-import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -31,10 +32,15 @@ class QuickChatActivity : ComponentActivity() {
     private val home get() = (application as OrcaApplication).home
     private var mode by mutableStateOf("")
     private var issue by mutableStateOf("")
-    private var spoken by mutableStateOf("")
-    private var speakTurn by mutableStateOf<String?>(null)
-    private var speaker: TextToSpeech? = null
-    private var speechReady by mutableStateOf(false)
+    private var spoken = ""
+    private var voiceJob: Job? = null
+    private var voiceMode by mutableStateOf("")
+    private var speechMode by mutableStateOf(SpeechMode.Local)
+    private var permission by mutableStateOf(false)
+    private val microphone = registerForActivityResult(ActivityResultContracts.RequestPermission()) {
+        permission = it
+        if (!it) { voiceMode = ""; issue = "需要麦克风权限才能录音。" }
+    }
     private var ticket = ""
     private var recognizing = false
     private val recognize = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
@@ -43,6 +49,10 @@ class QuickChatActivity : ComponentActivity() {
         spoken = if (result.resultCode == RESULT_OK)
             result.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)?.firstOrNull()?.trim().orEmpty() else ""
         if (spoken.isBlank()) issue = "没有识别到语音，可重新说话或输入文字。"
+        else {
+            speechMode = SpeechMode.System
+            voiceMode = "recognized"
+        }
     }
     private val capture = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
         if (result.resultCode != RESULT_OK || result.data == null) { finish(); return@registerForActivityResult }
@@ -50,13 +60,14 @@ class QuickChatActivity : ComponentActivity() {
             startForegroundService(Intent(this, ScreenFrameService::class.java).putExtra("consent", result.data).putExtra("ticket", ticket))
         } catch (_: RuntimeException) { ScreenFrame.issue = "系统未允许截图，请重新尝试。" }
     }
-    private fun listen() {
+    private fun listen(free: Boolean = false) {
+        mode = "chat"
         issue = ""
-        speaker?.stop()
-        speakTurn = null
-        if (speaker == null) speaker = TextToSpeech(this) { status ->
-            speechReady = status == TextToSpeech.SUCCESS
-            if (!speechReady) issue = "系统朗读不可用，回复将显示为文字。"
+        speechMode = SpeechMode.read(livePrefs()).let { if (free && it == SpeechMode.System) SpeechMode.Local else it }
+        if (speechMode != SpeechMode.System) {
+            permission = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            voiceMode = if (free) "free" else "voice"
+            return
         }
         try {
             recognizing = true
@@ -65,7 +76,8 @@ class QuickChatActivity : ComponentActivity() {
                 .putExtra(RecognizerIntent.EXTRA_PROMPT, "对大肥鱼说话 · 识别完成后发送"))
         } catch (_: RuntimeException) { recognizing = false; mode = "chat"; issue = "手机没有可用的语音识别服务，请输入文字。" }
     }
-    override fun onCreate(state: Bundle?) {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        val state = savedInstanceState
         super.onCreate(state)
         home.start()
         home.service?.suspendBall(true)
@@ -74,7 +86,7 @@ class QuickChatActivity : ComponentActivity() {
         mode = state?.getString("mode") ?: intent.getStringExtra("mode").orEmpty()
         if (mode == "capture" && state != null && ticket != ScreenFrame.owner) { finish(); return }
         if (state == null) when (mode) {
-            "voice" -> listen()
+            "voice", "free" -> listen(mode == "free")
             "capture" -> {
                 ScreenFrame.clear(); ScreenFrame.owner = ticket
                 try { capture.launch(requireNotNull(getSystemService(MediaProjectionManager::class.java)).createScreenCaptureIntent()) }
@@ -83,11 +95,28 @@ class QuickChatActivity : ComponentActivity() {
         }
         setContent {
             MaterialTheme(colorScheme = palette) {
+                LaunchedEffect(home.status) {
+                    if (home.status is CoreStatus.Ready && home.thread == null && home.lastSession.isNotBlank()) {
+                        try {
+                            val snapshot = org.json.JSONObject(orcaCall(home.path, chatRequest("snapshot")))
+                            val session = snapshot.getJSONArray("sessions").rows {
+                                ChatSession(it.getString("id"), it.string("title"), it.string("persona_id"), it.flag("isolated"))
+                            }.find { it.id == home.lastSession }
+                            if (home.thread == null && session != null) home.select(session, false)
+                        } catch (e: Exception) { issue = chatError(e) }
+                    }
+                }
                 if (mode == "chat" || ScreenFrame.bytes != null || ScreenFrame.issue.isNotEmpty()) {
                     Panel(home.thread)
                     if (!home.visible) ApprovalDialog(home.path, false)
                 }
             }
+        }
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.getStringExtra("mode") == "free" && mode == "chat" && ScreenFrame.bytes == null && !recognizing) {
+            if (voiceMode.isEmpty()) listen(true) else endVoice()
         }
     }
     override fun onSaveInstanceState(outState: Bundle) {
@@ -96,13 +125,13 @@ class QuickChatActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
     }
     override fun onStop() {
+        endVoice()
         super.onStop()
         if (!isChangingConfigurations && !recognizing && (mode == "chat" || ScreenFrame.bytes != null || ScreenFrame.issue.isNotEmpty())) {
             finish()
         }
     }
     override fun onDestroy() {
-        speaker?.shutdown()
         if (!isChangingConfigurations) {
             if (ticket == ScreenFrame.owner) {
                 ScreenFrame.clear()
@@ -113,6 +142,100 @@ class QuickChatActivity : ComponentActivity() {
         super.onDestroy()
     }
 
+    private fun endVoice() {
+        voiceJob?.cancel()
+        voiceJob = null
+        voiceMode = ""
+        spoken = ""
+    }
+
+    @Composable
+    private fun VoicePanel(thread: ChatThread?, free: Boolean, submit: (String) -> Boolean) {
+        val local = speechMode == SpeechMode.Local
+        val system = speechMode == SpeechMode.System
+        var stage by remember { mutableStateOf("正在检查转写模型…") }
+        var destination by remember { mutableStateOf<org.json.JSONObject?>(null) }
+        var accepted by remember { mutableStateOf(false) }
+        val prefs = livePrefs()
+        LaunchedEffect(home.status) {
+            if (home.status !is CoreStatus.Ready) return@LaunchedEffect
+            if (system) { accepted = true; return@LaunchedEffect }
+            if (local) {
+                accepted = true
+                if (!permission) microphone.launch(Manifest.permission.RECORD_AUDIO)
+                return@LaunchedEffect
+            }
+            try {
+                val target = mediaRequest(home.path, chatRequest("capture_target", "purpose" to "stt"))
+                destination = target
+                accepted = prefs.getString("speech_destination", "") == target.toString()
+                if (accepted && !permission) microphone.launch(Manifest.permission.RECORD_AUDIO)
+            } catch (e: Exception) { issue = chatError(e); voiceMode = "" }
+        }
+        LaunchedEffect(accepted, permission, thread, thread?.ready, thread?.loading) {
+            if (!accepted || (!system && !permission) || thread == null || !thread.ready || thread.loading) return@LaunchedEffect
+            val job = currentCoroutineContext().job
+            voiceJob = job
+            val offline = if (local) LocalSpeech() else null
+            AvatarSound.beginConversation(job)
+            try {
+                if (offline != null) {
+                    stage = "正在加载本地中文模型，首次使用需要解压…"
+                    offline.prepare(applicationContext)
+                }
+                suspend fun recognizeMessage(): String {
+                    if (system) return spoken.also { spoken = "" }
+                    stage = "正在听…"
+                    val audio = NanoWhisper.record(free) { stage = if (free) "正在听 · 停顿 2 秒后发送" else "正在听 · 说完自动发送" }
+                    stage = if (local) "正在本地转写…" else "正在在线转写…"
+                    return if (offline != null) offline.transcribe(audio) else {
+                        val target = checkNotNull(destination) { "请重新确认在线转写模型。" }
+                        val request = withContext(Dispatchers.Default) {
+                            chatRequest("media_stt", "purpose" to "stt", "target" to target,
+                                "data" to Base64.encodeToString(audio, Base64.NO_WRAP))
+                        }
+                        mediaRequest(home.path, request).getString("text")
+                    }
+                }
+                do {
+                    check(thread === home.thread && thread.ready && !thread.loading && thread.turn == null &&
+                        thread.images.isEmpty() && thread.draft.isBlank()) { "请先处理当前会话的草稿或等待回复。" }
+                    val result = recognizeMessage()
+                    if (voiceMode.isEmpty() || isFinishing || result.isBlank() || !submit(result)) break
+                    val id = thread.turn ?: break
+                    stage = "等待回复 · 已暂停收音"
+                    while (thread.turn == id) delay(100)
+                    if (thread.error != null) break
+                    readVoiceReply(applicationContext, thread, id) { stage = "$it · 已暂停收音" }
+                    delay(300)
+                } while (free)
+                voiceMode = ""
+            } catch (_: LinkageError) {
+                issue = "此设备无法加载本地语音识别库，录音未上传。"
+                voiceMode = ""
+            } catch (e: Exception) { issue = chatError(e); voiceMode = "" }
+            finally {
+                AvatarSound.endConversation(job)
+                if (voiceJob === job) voiceJob = null
+                if (offline != null) withContext(NonCancellable + Dispatchers.IO) { offline.close() }
+            }
+        }
+        val target = destination
+        val input = when { local -> "本地中文"; system -> "系统识别"; else -> "NanoWhisper 在线" }
+        Text((if (free) "自由语音" else "语音") + " · $input", fontWeight = FontWeight.Bold)
+        if (local) Text("录音不上传，识别后的文字自动发给当前会话。", color = chatMuted)
+        if (target != null) {
+            Text("录音将发送到 ${target.string("provider")} · ${target.string("model")} 转写，文字自动发给当前会话。", color = chatMuted)
+            if (!accepted && thread != null) Button(onClick = {
+                prefs.edit().putString("speech_destination", target.toString()).apply()
+                accepted = true
+                if (!permission) microphone.launch(Manifest.permission.RECORD_AUDIO)
+            }) { Text("允许并开始说话") }
+        }
+        if (target == null || accepted) Text(if (thread == null) "等待当前会话…" else stage)
+        OutlinedButton(onClick = ::endVoice) { Text("结束语音") }
+    }
+
     @Composable
     private fun Panel(thread: ChatThread?) {
         val scope = rememberCoroutineScope()
@@ -120,7 +243,7 @@ class QuickChatActivity : ComponentActivity() {
         var importing by remember { mutableStateOf(false) }
         val bytes = ScreenFrame.bytes
         val available = thread != null && thread.ready && thread.turn == null && !thread.loading && !importing
-        fun send(message: String, image: String? = null, read: Boolean = false): Boolean {
+        fun send(message: String, image: String? = null): Boolean {
             if (thread == null || thread !== home.thread || thread.turn != null || !thread.ready || thread.loading ||
                 thread.stopping || thread.appending || thread.draft.isNotBlank() || thread.images.isNotEmpty()) {
                 issue = "当前会话有草稿或正在处理消息，请先回到应用处理。"
@@ -130,23 +253,7 @@ class QuickChatActivity : ComponentActivity() {
             thread.draft = message
             if (image != null) thread.images = listOf(image)
             thread.submit()
-            speakTurn = if (read) thread.turn else null
             return thread.turn != null
-        }
-        LaunchedEffect(spoken) {
-            if (spoken.isNotBlank()) {
-                val message = spoken
-                spoken = ""
-                if (bytes != null || text.isNotBlank() || !send(message, read = true)) text = listOf(text, message).filter { it.isNotBlank() }.joinToString(" ")
-            }
-        }
-        LaunchedEffect(thread?.turn, speakTurn, speechReady) {
-            val id = speakTurn ?: return@LaunchedEffect
-            if (thread != null && thread.turn == null && speechReady) {
-                speakTurn = null
-                val reply = thread.history.lastOrNull { it.turnId == id && it.role == "assistant" }?.text
-                if (!reply.isNullOrBlank()) speaker?.speak(reply.take(TextToSpeech.getMaxSpeechInputLength()), TextToSpeech.QUEUE_FLUSH, null, id)
-            }
         }
         Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .32f)).safeDrawingPadding().imePadding().padding(16.dp),
             contentAlignment = Alignment.Center) {
@@ -159,7 +266,7 @@ class QuickChatActivity : ComponentActivity() {
                     if (thread == null) Text("请先打开大肥鱼之家并选择会话。")
                     else {
                         Text(if (thread.turn != null) thread.answer.ifBlank { "正在回复…" }
-                            else thread.history.lastOrNull { it.role == "assistant" }?.text ?: "想聊点什么？",
+                            else thread.history.lastOrNull { it.role == "assistant" }?.text?.replace(replyVoiceMarker, " [语音]") ?: "想聊点什么？",
                             Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState()))
                         thread.error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                         if (thread.turn != null) TextButton(onClick = thread::stop) { Text("停止生成") }
@@ -171,12 +278,18 @@ class QuickChatActivity : ComponentActivity() {
                     }
                     if (ScreenFrame.issue.isNotBlank()) Text(ScreenFrame.issue, color = MaterialTheme.colorScheme.error)
                     if (issue.isNotBlank()) Text(issue, color = MaterialTheme.colorScheme.error)
-                    OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), enabled = !importing, maxLines = 4,
+                    if (voiceMode.isNotEmpty()) key(voiceMode) {
+                        VoicePanel(thread, voiceMode == "free") { message ->
+                            if (text.isBlank() && send(message)) true
+                            else { text = listOf(text, message).filter(String::isNotBlank).joinToString(" "); false }
+                        }
+                    }
+                    OutlinedTextField(text, { text = it }, Modifier.fillMaxWidth(), enabled = !importing && voiceMode.isEmpty(), maxLines = 4,
                         placeholder = { Text(if (bytes != null) "请帮我分析这张截图" else "输入消息") })
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         TextButton(onClick = { startActivity(Intent(this@QuickChatActivity, MainActivity::class.java)); finish() }) { Text("打开应用") }
-                        if (bytes == null) TextButton(onClick = ::listen, enabled = available) { Text("语音") }
-                        Button(enabled = available && (text.isNotBlank() || bytes != null), onClick = {
+                        if (bytes == null && voiceMode.isEmpty()) TextButton(onClick = { listen() }, enabled = available) { Text("语音") }
+                        Button(enabled = available && voiceMode.isEmpty() && (text.isNotBlank() || bytes != null), onClick = {
                             if (bytes == null) { if (send(text)) text = "" }
                             else if (thread != null) scope.launch {
                                 importing = true

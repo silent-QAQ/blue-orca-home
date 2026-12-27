@@ -1,0 +1,13 @@
+(module
+  (import "bo" "argument_get" (func $arg (param i32 i32 i32 i32) (result i32)))
+  (import "bo" "kv_set" (func $save (param i32 i32 i32 i32) (result i32)))
+  (import "bo" "kv_get" (func $load (param i32 i32 i32 i32) (result i32)))
+  (memory (export "memory") 1)
+  (data (i32.const 50000) "title")
+  (data (i32.const 50010) "last")
+  (func (export "run") (param $tool i32) (param $size i32) (result i32)
+    (if (i32.eq (local.get $tool) (i32.const 2))
+      (then (return (call $load (i32.const 50010) (i32.const 4) (i32.const 0) (i32.const 16384)))))
+    (if (i32.eq (local.get $tool) (i32.const 1))
+      (then (drop (call $save (i32.const 50010) (i32.const 4) (i32.const 32768) (local.get $size)))))
+    (call $arg (i32.const 50000) (i32.const 5) (i32.const 0) (i32.const 320))))

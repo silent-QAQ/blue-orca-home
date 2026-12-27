@@ -104,6 +104,7 @@ internal fun PluginPage(path: String, back: () -> Unit) {
                 val detail = buildString {
                     appendLine("插件 ID  $id")
                     appendLine("版本  ${info.getString("version")}")
+                    appendLine("工具  ${info.getJSONArray("tools").rows { it.getString("name") }.joinToString("、")}")
                     previous?.let { appendLine("当前版本  ${it.getString("version")}，更新会撤销已有授权。") }
                     appendLine("请求权限\n$permissions")
                     appendLine("SHA-256\n${info.getString("sha256")}")
@@ -170,13 +171,22 @@ private fun PluginCard(plugin: JSONObject, enabled: Boolean, running: Boolean, o
     val status = plugin.getString("status")
     val granted = plugin.getJSONArray("granted").pluginStrings()
     val permissions = plugin.getJSONArray("permissions").pluginStrings()
-    val domains = permissions.filter { it.startsWith("net:https://") && it in granted }
-    val local = granted.filter { it == "kv" || it == "config" }
-    var once by remember(granted, status) { mutableStateOf(emptySet<String>()) }
     val settings = plugin.getJSONObject("settings")
-    val tools = plugin.getJSONArray("tools")
-    val source = if (plugin.getString("source") == "example") "随附示例" else "本地导入"
-    var input by remember { mutableStateOf("") }
+    val tools = plugin.getJSONArray("tools").rows { it }
+    val tasks = plugin.optJSONArray("tasks")?.rows { it } ?: emptyList()
+    val digest = plugin.getString("sha256")
+    var selected by remember(id, digest) { mutableStateOf(tools.first().getString("name")) }
+    val tool = tools.first { it.getString("name") == selected }
+    val rights = tool.optJSONArray("permissions")?.pluginStrings() ?: permissions
+    val available = tool.getJSONArray("granted").pluginStrings()
+    val domains = available.filter { it.startsWith("net:https://") }
+    val local = available.filter { it == "kv" || it == "config" }
+    var once by remember(selected, digest, plugin.getLong("revision")) { mutableStateOf(emptySet<String>()) }
+    val source = when (plugin.getString("source")) {
+        "example" -> "随附示例"
+        "market" -> "云端市场"
+        else -> "本地导入"
+    }
     var detail by remember { mutableStateOf(false) }
     fun request(op: String) = JSONObject().put("op", "plugin_$op").put("id", id)
         .put("expected_sha256", plugin.getString("sha256"))
@@ -188,6 +198,31 @@ private fun PluginCard(plugin: JSONObject, enabled: Boolean, running: Boolean, o
         if (!plugin.isNull("last_error")) Text(plugin.getString("last_error"), color = MaterialTheme.colorScheme.error)
         TextButton(onClick = { detail = !detail }) { Text(if (detail) "收起包信息" else "查看包信息") }
         if (detail) SelectionContainer { Text("$id\nSHA-256  ${plugin.getString("sha256")}", style = MaterialTheme.typography.bodySmall) }
+        if (tasks.isNotEmpty()) {
+            HorizontalDivider()
+            Text("后台任务", style = MaterialTheme.typography.titleSmall)
+            for (task in tasks) {
+                val taskId = task.getString("id")
+                val taskState = when (task.getString("state")) {
+                    "scheduled" -> "等待运行"
+                    "running" -> "正在运行"
+                    "completed" -> "已完成"
+                    "cancelled" -> "已取消"
+                    else -> task.getString("state")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(taskId)
+                        Text("$taskState · 尝试 ${task.getInt("attempts")}", style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (task.getString("state") in listOf("scheduled", "running")) {
+                        TextButton(enabled = enabled, onClick = {
+                            send(request("task_cancel").put("task_id", taskId))
+                        }) { Text("取消") }
+                    }
+                }
+            }
+        }
         HorizontalDivider()
         for (permission in permissions) {
             val network = permission.startsWith("net:https://")
@@ -227,8 +262,14 @@ private fun PluginCard(plugin: JSONObject, enabled: Boolean, running: Boolean, o
                 enabled = enabled && values.any { settings.getString(it.key) != it.value }) { Text("保存设置") }
         }
         if (status == "enabled") {
-            OutlinedTextField(input, { if (it.toByteArray().size <= 16384) input = it }, Modifier.fillMaxWidth(),
-                label = { Text("工具输入") }, maxLines = 5, enabled = enabled)
+            HorizontalDivider()
+            ChatChoice("工具", selected, tools.map { it.getString("name") to it.getString("name") }, enabled) { selected = it }
+            Text(tool.getString("description").ifBlank { selected })
+            if (!tool.optBoolean("agent", true)) Text("仅手动运行", style = MaterialTheme.typography.bodySmall)
+            val missing = rights.filterNot { it in granted }
+            if (missing.isNotEmpty()) Text("未授权：${missing.joinToString("、")}。需要时可在上方授权。",
+                style = MaterialTheme.typography.bodySmall)
+            val input = key(id, digest, selected) { PluginInput(tool, enabled) }
             if (domains.isNotEmpty()) {
                 Text("仅本次运行允许访问", style = MaterialTheme.typography.titleSmall)
                 Text("不勾选就不会联网。勾选后，插件可将输入和已获准读取的数据发送到所选网站。", style = MaterialTheme.typography.bodySmall)
@@ -241,18 +282,13 @@ private fun PluginCard(plugin: JSONObject, enabled: Boolean, running: Boolean, o
                     }
                 }
             }
-            for (i in 0 until tools.length()) {
-                val tool = tools.getJSONObject(i)
-                Button(onClick = {
-                    val session = local + domains.filter { it in once }
-                    once = emptySet()
-                    send(request("run").put("tool", tool.getString("name")).put("input", input)
-                        .put("expected_revision", plugin.getLong("revision"))
-                        .put("session_permissions", JSONArray(session)))
-                }, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-                    Text(tool.getString("description").ifBlank { tool.getString("name") })
-                }
-            }
+            Button(onClick = {
+                val session = local + domains.filter { it in once }
+                once = emptySet()
+                send(request("run").put("tool", selected).put("input", input)
+                    .put("expected_revision", plugin.getLong("revision"))
+                    .put("session_permissions", JSONArray(session)))
+            }, enabled = enabled && input != null, modifier = Modifier.fillMaxWidth()) { Text("运行 $selected") }
             if (output != null) SelectionContainer { Text("运行结果\n${output.ifEmpty { "（空）" }}") }
         }
         Row {

@@ -84,10 +84,12 @@ internal class ChatSnapshot(private val json: JSONObject, val providers: List<Co
     val personas = json.getJSONArray("personas").rows {
         ChatPersona(it.getString("id"), it.getString("name"), it.string("prompt"))
     }
-    private fun sessions(key: String) = json.getJSONArray(key).rows {
+    private fun sessions(key: String) = (json.optJSONArray(key) ?: JSONArray()).rows {
         ChatSession(it.getString("id"), it.getString("title"), it.string("persona_id"), it.flag("isolated"))
     }
     val sessions = sessions("sessions")
+    val agents = sessions("agents")
+    val designs = sessions("designs")
     val trash = sessions("trash")
 }
 
@@ -165,11 +167,15 @@ internal class ChatThread(
     private val onTurn: (Boolean) -> Unit,
     private val avatarActions: () -> List<String> = { emptyList() },
     private val onAvatarAction: (String) -> Unit = {},
+    private val onReply: (String) -> Unit = {},
 ) {
+    val isAgent = sessionId.startsWith("agent:")
     var images by mutableStateOf(emptyList<String>())
     private val pageSize = 40
     var history by mutableStateOf(emptyList<ChatLine>())
     var toolSummaries by mutableStateOf(emptyMap<String, String>())
+        private set
+    var rejectedSpeech: Pair<String, String>? = null
         private set
     var diaryWarning by mutableStateOf(false)
     val openThoughts = mutableStateMapOf<String, Boolean>()
@@ -280,16 +286,20 @@ internal class ChatThread(
             try {
                 val raw = orcaCall(path, chatRequest("send", "session_id" to sessionId,
                     "turn_id" to id, "text" to message, "images" to JSONArray(attachments),
-                    "avatar_actions" to JSONArray(avatarActions())), buffer::add)
+                    "avatar_actions" to JSONArray(avatarActions())), delta = buffer::add)
                 images = emptyList()
                 ticker.cancel()
                 val result = JSONObject(raw)
                 answer = result.string("content")
                 thinking = result.string("reasoning")
+                onReply(answer)
                 result.string("avatar_action").takeIf { it in avatarActions() }?.let(onAvatarAction)
                 if (result.string("diary_warning").isNotBlank()) diaryWarning = true
                 result.optJSONArray("tools")?.let { records ->
-                    val summary = summarizeTools((0 until records.length()).mapNotNull { records.optJSONObject(it) })
+                    val tools = (0 until records.length()).mapNotNull { records.optJSONObject(it) }
+                    rejectedSpeech = tools.firstOrNull { it.string("name") == "voice_say" && !it.flag("ok") }
+                        ?.let { id to it.string("reason").ifBlank { "本轮语音合成未完成。" } }
+                    val summary = summarizeTools(tools)
                     if (summary.isNotEmpty()) {
                         toolSummaries = mapOf(id to summary) + toolSummaries.entries.take(99).associate { it.toPair() }
                     }

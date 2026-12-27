@@ -7,6 +7,12 @@ pub(crate) mod compatibility;
 pub mod delivery;
 mod facts;
 pub(crate) mod memory;
+pub use memory::group_topic;
+mod community;
+mod plans;
+pub use community::{PublishOutcome, publish_confirmed};
+pub mod stickers;
+pub use community::draft_preview;
 mod retrieval;
 #[cfg(test)]
 mod tests;
@@ -43,6 +49,9 @@ fn run(dir: &Path, req: &Value) -> ChatResult<Value> {
     }
     let result = match op {
         "snapshot" => snapshot(&tx)?,
+        "create_community_draft" | "community_drafts" | "change_community_draft" => {
+            community::command(dir, &tx, req, op)?
+        }
         "get_people" | "save_people" => memory::settings(&tx, req)?,
         "memory_tick" => memory::maintain(&tx, None)?,
         "daily_memories" => memory::list(&tx, &Session::load(&tx, token(req, "session_id")?)?)?,
@@ -51,6 +60,11 @@ fn run(dir: &Path, req: &Value) -> ChatResult<Value> {
         "put_model" | "bind" | "delete_model" => model(&tx, req, op)?,
         "put_persona" => put_persona(&tx, req)?,
         "put_session" => put_session(&tx, req)?,
+        "save_design" => save_design(&tx, req)?,
+        "claim_plan" | "finish_plan" | "plan_active" | "add_plan" | "change_plan" | "plans"
+        | "has_plans" | "clear_notes" | "save_note" | "study_sharing" => {
+            plans::command(&tx, req, op)?
+        }
         "trash" | "restore" => move_session(&tx, req, op == "trash")?,
         "history" | "commit" | "context" | "facts" | "put_fact" | "delete_fact"
         | "fact_history" | "search" | "pin" | "edit_facts" | "recall_memory"
@@ -58,7 +72,12 @@ fn run(dir: &Path, req: &Value) -> ChatResult<Value> {
             let session = Session::load(&tx, token(req, "session_id")?)?;
             match op {
                 "history" => Value::Array(history(&tx, &session, req, false)?),
-                "commit" => commit(&tx, &session, req)?,
+                "commit" => {
+                    if req["scheduled"] == true {
+                        plans::command(&tx, req, "plan_active")?;
+                    }
+                    commit(&tx, &session, req)?
+                }
                 "context" => context(&tx, &session, req)?,
                 "recall_memory" | "inspect_execution" => {
                     check_tool_access(&tx, &session, req)?;
@@ -134,7 +153,7 @@ fn snapshot(db: &Connection) -> ChatResult<Value> {
     db.execute(
         "INSERT INTO sessions(id,title,current_persona_id)
                 SELECT lower(hex(randomblob(16))),'新对话','default'
-                WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE deleted_at IS NULL)",
+                WHERE NOT EXISTS(SELECT 1 FROM sessions WHERE deleted_at IS NULL AND id NOT GLOB 'agent:*' AND id NOT GLOB 'design:*')",
         [],
     )?;
     let models = compatibility::models(db)?;
@@ -172,7 +191,7 @@ fn snapshot(db: &Connection) -> ChatResult<Value> {
             )
         },
     )?;
-    let sessions = rows(
+    let mut sessions = rows(
         db,
         "SELECT id,title,current_persona_id,isolated FROM sessions
         WHERE deleted_at IS NULL ORDER BY updated_at DESC,rowid DESC",
@@ -183,6 +202,20 @@ fn snapshot(db: &Connection) -> ChatResult<Value> {
             )
         },
     )?;
+    // Session IDs are minted here and survive renames, backups and restores.
+    let mut agents = Vec::new();
+    let mut designs = Vec::new();
+    sessions.retain(|row| {
+        let id = row["id"].as_str().unwrap_or_default();
+        if id.starts_with("agent:") {
+            agents.push(row.clone());
+        } else if id.starts_with("design:") {
+            designs.push(row.clone());
+        } else {
+            return true;
+        }
+        false
+    });
     let trash = rows(
         db,
         "SELECT id,title FROM sessions WHERE deleted_at IS NOT NULL ORDER BY deleted_at DESC,rowid DESC",
@@ -190,7 +223,7 @@ fn snapshot(db: &Connection) -> ChatResult<Value> {
         |r| Ok(json!({"id":string(r,0)?,"title":string(r,1)?})),
     )?;
     Ok(
-        json!({"models":models,"bindings":bindings,"routes":routes,"configured":configured,"personas":personas,"sessions":sessions,"trash":trash}),
+        json!({"models":models,"bindings":bindings,"routes":routes,"configured":configured,"personas":personas,"sessions":sessions,"agents":agents,"designs":designs,"trash":trash}),
     )
 }
 
@@ -286,6 +319,28 @@ fn put_persona(db: &Connection, req: &Value) -> ChatResult<Value> {
     Ok(json!({"id":id}))
 }
 
+// A design is one standalone exchange. The session and both messages commit together;
+// failed or cancelled requests never leave empty sessions or technical prompts behind.
+fn save_design(db: &Connection, req: &Value) -> ChatResult<Value> {
+    let avatar = token(req, "avatar_id")?;
+    if avatar.len() > 48
+        || !avatar
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(INVALID);
+    }
+    let id = format!("design:{avatar}:{}", new_id(db)?);
+    let title = label(req, "title", 160)?;
+    db.execute(
+        "INSERT INTO sessions(id,title,current_persona_id,isolated) VALUES(?,?,'default',1)",
+        params![id, title],
+    )?;
+    let session = Session::load(db, &id)?;
+    commit(db, &session, req)?;
+    Ok(json!({"session_id":id}))
+}
+
 fn put_session(db: &Connection, req: &Value) -> ChatResult<Value> {
     let title = label(req, "title", 160)?;
     let persona = token(req, "persona_id")?;
@@ -298,7 +353,11 @@ fn put_session(db: &Connection, req: &Value) -> ChatResult<Value> {
         return Err(Input("人格不存在"));
     }
     let id = if req["id"].is_null() {
-        let id = new_id(db)?;
+        let id = match req.get("kind").and_then(Value::as_str) {
+            Some("agent") => format!("agent:{}", new_id(db)?),
+            None | Some("chat") => new_id(db)?,
+            _ => return Err(INVALID),
+        };
         db.execute(
             "INSERT INTO sessions(title,current_persona_id,isolated,id) VALUES(?,?,?,?)",
             params![title, persona, isolated, id],
@@ -306,6 +365,9 @@ fn put_session(db: &Connection, req: &Value) -> ChatResult<Value> {
         id
     } else {
         let id = token(req, "id")?;
+        if id.starts_with("design:") {
+            return Err(Input("请在角色外观中管理设计记录"));
+        }
         if db.execute("UPDATE sessions SET title=?,current_persona_id=?,isolated=?,updated_at=CURRENT_TIMESTAMP
             WHERE id=? AND deleted_at IS NULL",params![title,persona,isolated,id])? == 0 {
             return Err(UNAVAILABLE);
@@ -419,9 +481,18 @@ fn commit(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Value> {
     let mut seq = next_seq(db, s.id)? - 1;
     for (role, body, thought) in pair {
         seq = seq.checked_add(1).ok_or(Input("会话已满，请新建会话"))?;
-        db.execute("INSERT INTO messages(id,session_id,seq,type,role,text,reasoning,persona_id,persona_name,persona_revision,turn_id,sender)
-            VALUES(lower(hex(randomblob(16))),?,?,'message',?,?,?,?,?,?,?,?)",
-            params![s.id,seq,role,body,thought,s.persona,s.name,s.revision,turn,req["sender_qq"].as_str()])?;
+        let has_image = role == "user" && req["has_image"] == true;
+        let description = if has_image && memory::local_image_memory(db, s.id)? {
+            req["image_description"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.contains('\0') && s.chars().count() <= 600)
+        } else {
+            None
+        };
+        db.execute("INSERT INTO messages(id,session_id,seq,type,role,text,reasoning,persona_id,persona_name,persona_revision,turn_id,sender,has_image,image_description)
+            VALUES(lower(hex(randomblob(16))),?,?,'message',?,?,?,?,?,?,?,?,?,?)",
+            params![s.id,seq,role,body,thought,s.persona,s.name,s.revision,turn,req["sender_qq"].as_str(),has_image,description])?;
     }
     retrieval::index_pending(db, s.id)?;
     memory::maintain(db, Some(s.id))?;
@@ -569,6 +640,11 @@ fn context(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Value> {
     } else {
         retrieval::search(db, s, req, true)?
     };
+    let study_notes = if external {
+        Vec::new()
+    } else {
+        retrieval::study_notes(db, s, req, false)?
+    };
     let diaries = if external {
         json!([])
     } else {
@@ -576,6 +652,6 @@ fn context(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Value> {
     };
     Ok(
         json!({"persona_id":s.persona,"persona_revision":s.revision,"prompt":s.prompt,
-        "identity":identity,"explicit":explicit,"recall_budget":req["recall_tokens"],"history":history,"facts":facts,"fact_versions":fact_versions,"recall":recall,"diaries":diaries}),
+        "identity":identity,"explicit":explicit,"recall_budget":req["recall_tokens"],"history":history,"facts":facts,"fact_versions":fact_versions,"recall":recall,"diaries":diaries,"study_notes":study_notes}),
     )
 }

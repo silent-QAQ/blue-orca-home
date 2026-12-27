@@ -181,7 +181,7 @@ pub(super) fn archive_sender(db: &Connection, sid: &str, sender: Option<&str>) -
 }
 
 fn person<'a>(sid: &'a str, sender: Option<&'a str>, cfg: &Value, origin: &str) -> Option<&'a str> {
-    if origin == "unknown" {
+    if origin == "unknown" || sid.starts_with("design:") {
         return None;
     }
     if !sid.starts_with("onebot:") && origin != "qq" {
@@ -358,6 +358,442 @@ pub(super) fn list(db: &Connection, s: &Session<'_>) -> ChatResult<Value> {
     summaries(db, s, None, false)
 }
 
+// Repeated feedback is weaker than an explicit preference. A contrary
+// observation immediately breaks the streak, even before a new habit forms.
+#[derive(Default)]
+struct Feedback {
+    latest: Option<&'static str>,
+    repeated: bool,
+    stopped: bool,
+}
+
+impl Feedback {
+    fn observe(&mut self, value: &'static str) {
+        if self.stopped {
+            return;
+        }
+        if let Some(latest) = self.latest {
+            self.repeated = latest == value;
+            self.stopped = true;
+        } else {
+            self.latest = Some(value);
+        }
+    }
+
+    fn preference(self) -> Option<String> {
+        self.latest
+            .filter(|_| self.repeated)
+            .map(|v| format!("近期多次反馈：{v}"))
+    }
+}
+
+/// Evaluate only locally; callers never receive persona text or past messages.
+pub fn group_topic(dir: &Path, sid: &str, sender: u64, question: &str) -> bool {
+    if sender == 0 || !sid.starts_with("onebot:") || !sid.contains(":group:") {
+        return false;
+    }
+    let check = || -> ChatResult<bool> {
+        let db = crate::open(dir)?;
+        // Match receive_media_segment's initial persona without creating a session.
+        // A deleted session still has an id and must never inherit the fallback.
+        let (persona, revision, prompt, existing) = db.query_row(
+            "SELECT p.id,p.revision,p.prompt,s.id IS NOT NULL FROM (SELECT ?1 AS sid) incoming
+             LEFT JOIN sessions s ON s.id=incoming.sid
+             JOIN personas p ON p.id=CASE WHEN s.id IS NULL THEN 'default' ELSE s.current_persona_id END
+             WHERE s.deleted_at IS NULL",
+            [sid], |r| Ok((string(r, 0)?, r.get::<_, i64>(1)?, string(r, 2)?, r.get::<_, bool>(3)?)),
+        )?;
+        let question = question
+            .chars()
+            .take(512)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        for line in prompt.lines() {
+            let Some((label, list)) = line.split_once(['：', ':']) else {
+                continue;
+            };
+            if !matches!(label.trim(), "兴趣" | "爱好" | "擅长" | "关注话题") {
+                continue;
+            }
+            for topic in list
+                .split(['、', '，', ',', '；', ';', '。'])
+                .map(str::trim)
+            {
+                if (2..=32).contains(&topic.chars().count())
+                    && question.contains(&topic.to_ascii_lowercase())
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        if !existing {
+            return Ok(false);
+        }
+        let cfg = policy(&db)?;
+        let who = sender.to_string();
+        if cfg["enabled"] != true || person(sid, Some(&who), &cfg, "qq").is_none() {
+            return Ok(false);
+        }
+        let mut stmt = db.prepare(
+            "SELECT substr(u.text,1,512) FROM messages u JOIN messages a
+             ON a.session_id=u.session_id AND a.seq=u.seq+1 AND a.turn_id=u.turn_id
+             WHERE u.session_id=?1 AND u.sender=?2 AND a.sender=u.sender AND u.persona_id=?3
+             AND a.persona_id=u.persona_id AND u.persona_revision=CAST(?4 AS TEXT)
+             AND a.persona_revision=u.persona_revision AND u.role='user' AND a.role='assistant'
+             AND u.type='message' AND a.type='message' AND u.excluded=0 AND a.excluded=0
+             AND u.transient=0 AND a.transient=0 AND u.memory_origin='native' AND a.memory_origin='native'
+             AND u.ts>=datetime('now','-7 days') ORDER BY u.seq DESC LIMIT 12")?;
+        let mut rows = stmt.query(params![sid, who, persona, revision])?;
+        let mut topic = question;
+        for filler in [
+            "怎么办",
+            "为什么",
+            "怎么样",
+            "能不能",
+            "怎么",
+            "这个",
+            "那个",
+            "上次",
+            "之前",
+            "可以",
+            "什么",
+            "有没有",
+            "语音转写",
+        ] {
+            topic = topic.replace(filler, " ");
+        }
+        let chars: Vec<_> = topic.chars().collect();
+        let phrases: Vec<String> = chars
+            .windows(4)
+            .filter(|w| w.iter().all(|c| c.is_alphanumeric()))
+            .map(|w| w.iter().collect())
+            .collect();
+        while let Some(row) = rows.next()? {
+            let text = string(row, 0)?;
+            let prior = text
+                .split("[[")
+                .next()
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if phrases.iter().any(|p| prior.contains(p)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    check().unwrap_or(false)
+}
+
+// Derive from attributable statements so a removed source cannot leave a stale profile.
+fn interaction(
+    db: &Connection,
+    s: &Session<'_>,
+    who: &str,
+    current: Option<&str>,
+) -> ChatResult<Vec<String>> {
+    let mut stmt = db.prepare(
+        "SELECT substr(m.text,1,512) FROM messages m JOIN memory_sources x ON x.message_id=m.id
+         WHERE m.session_id=?1 AND x.session_id=?1 AND x.persona=?2 AND x.person=?3
+         AND m.persona_revision=CAST(?4 AS TEXT) AND m.role='user' AND m.type='message'
+         AND m.transient=0 AND m.excluded=0 AND m.memory_origin!='unknown'
+         AND m.turn_id IS NOT NULL AND m.turn_id IS NOT ?5
+         AND m.text NOT LIKE '[定时计划，非用户实时发言]%'
+         ORDER BY m.seq DESC LIMIT 256",
+    )?;
+    let mut name = None;
+    let mut length = None;
+    let mut order = None;
+    let mut detail = Feedback::default();
+    let mut examples = Feedback::default();
+    let mut example_setting = None;
+    for row in stmt.query_map(params![s.id, s.persona, who, s.revision, current], |r| {
+        string(r, 0)
+    })? {
+        let text = row?;
+        // Normalize only the standalone OneBot transcript envelope, including
+        // the old space separator. The archive and attribution stay untouched.
+        let text = if s.id.starts_with("onebot:") {
+            let trimmed = text.trim();
+            match trimmed.strip_prefix("[语音]") {
+                Some(tail) => {
+                    let Some(spoken) = tail.trim_start().strip_prefix("[语音转写] ") else {
+                        continue;
+                    };
+                    if spoken.contains("[语音") {
+                        continue;
+                    }
+                    spoken.trim()
+                }
+                None if trimmed.contains("[语音转写]") => continue,
+                None => trimmed,
+            }
+        } else {
+            text.as_str()
+        };
+        // Only standalone feedback counts. Quotes, embedded snippets and
+        // repeated phrases within one message cannot establish a habit.
+        match text.trim().trim_end_matches(['。', '！', '!', '？', '?']) {
+            "太长了" | "说短点" | "简短点" | "说重点" | "能简短点吗" => {
+                detail.observe("回答简短些")
+            }
+            "太简略了" | "展开说说" | "详细点" | "再详细一点" | "能展开说说吗" => {
+                detail.observe("回答详细些")
+            }
+            "举个例子" | "能举个例子吗" | "给个例子" => {
+                examples.observe("解释时配个例子")
+            }
+            "不用举例" | "不用举例了" | "别举例了" => examples.observe("少举例"),
+            _ => {}
+        }
+        for part in text
+            .split(['。', '！', '!', '；', ';', '\n'])
+            .rev()
+            .map(str::trim)
+        {
+            match part {
+                "以后回复简短些" | "以后简短回答" | "以后简洁一点" => {
+                    length.get_or_insert("简短回答");
+                }
+                "以后回复详细些" | "以后详细回答" | "以后详细一点" => {
+                    length.get_or_insert("详细回答");
+                }
+                "取消回复长度偏好" => {
+                    length.get_or_insert("");
+                }
+                "以后先说结论" | "以后先给结论" => {
+                    order.get_or_insert("结论在前");
+                }
+                "以后先说原因" => {
+                    order.get_or_insert("原因在前");
+                }
+                "取消回答顺序偏好" => {
+                    order.get_or_insert("");
+                }
+                "以后解释时举例" => {
+                    example_setting.get_or_insert("解释时配个例子");
+                }
+                "以后不用举例" => {
+                    example_setting.get_or_insert("少举例");
+                }
+                "取消举例偏好" => {
+                    example_setting.get_or_insert("");
+                }
+                "取消称呼偏好" | "以后不用昵称" => {
+                    name.get_or_insert(String::new());
+                }
+                _ if name.is_none() => {
+                    if let Some(value) = part
+                        .strip_prefix("以后叫我")
+                        .or_else(|| part.strip_prefix("以后请叫我"))
+                    {
+                        let value = value.trim();
+                        if (1..=12).contains(&value.chars().count())
+                            && value.chars().all(char::is_alphanumeric)
+                        {
+                            name = Some(format!("称呼：{value}"));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok([
+        name,
+        length.map(String::from).or_else(|| detail.preference()),
+        order.map(String::from),
+        example_setting
+            .map(String::from)
+            .or_else(|| examples.preference()),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|s| !s.is_empty())
+    .collect())
+}
+
+// Recompute from visible pairs: a failed send, a hidden answer or a policy
+// change must not leave an independent record of a shared experience.
+fn relationship(
+    db: &Connection,
+    s: &Session<'_>,
+    who: &str,
+    current: Option<&str>,
+) -> ChatResult<Value> {
+    let mut stmt = db.prepare(
+        "SELECT x.day,substr(u.text,1,512) FROM messages u JOIN memory_sources x ON x.message_id=u.id
+         JOIN messages a ON a.session_id=u.session_id AND a.seq=u.seq+1 AND a.turn_id=u.turn_id
+         WHERE u.session_id=?1 AND x.session_id=?1 AND x.persona=?2 AND u.persona_id=?2 AND x.person=?3
+         AND u.persona_revision=CAST(?4 AS TEXT) AND a.persona_revision=u.persona_revision
+         AND a.persona_id=u.persona_id AND a.sender IS u.sender AND u.turn_id IS NOT ?5
+         AND u.role='user' AND a.role='assistant' AND u.type='message' AND a.type='message'
+         AND u.transient=0 AND a.transient=0 AND u.excluded=0 AND a.excluded=0
+         AND u.memory_origin!='unknown' AND a.memory_origin!='unknown'
+         AND u.text NOT LIKE '[定时计划，非用户实时发言]%'
+         ORDER BY u.seq DESC LIMIT 256",
+    )?;
+    let mut rows = stmt.query(params![s.id, s.persona, who, s.revision, current])?;
+    let mut days = std::collections::BTreeSet::new();
+    let mut turns = 0;
+    let mut first_day = std::collections::HashMap::<String, String>::new();
+    let mut recurring = Vec::<String>::new();
+    while let Some(row) = rows.next()? {
+        let day = string(row, 0)?;
+        days.insert(day.clone());
+        turns += 1;
+        if recurring.len() >= 3 {
+            continue;
+        }
+        let text = string(row, 1)?;
+        for rest in text.split('《').skip(1) {
+            let Some((title, _)) = rest.split_once('》') else {
+                continue;
+            };
+            let title = title.trim();
+            if !(2..=24).contains(&title.chars().count())
+                || !title
+                    .chars()
+                    .all(|c| c.is_alphanumeric() || matches!(c, ' ' | '·' | '-' | '：'))
+                || !title.chars().any(char::is_alphabetic)
+            {
+                continue;
+            }
+            let seen = first_day
+                .entry(title.to_owned())
+                .or_insert_with(|| day.clone());
+            if *seen != day && !recurring.iter().any(|t| t == title) {
+                recurring.push(title.to_owned());
+                if recurring.len() == 3 {
+                    break;
+                }
+            }
+        }
+    }
+    if turns == 0 {
+        return Ok(Value::Null);
+    }
+    let mut result = json!({"turns":turns,"days":days.len(),"last":days.last()});
+    if !recurring.is_empty() {
+        result["recurring_titles"] = json!(recurring);
+    }
+    Ok(result)
+}
+
+pub(super) fn local_image_memory(db: &Connection, sid: &str) -> ChatResult<bool> {
+    Ok(!sid.starts_with("onebot:") && policy(db)?["enabled"] == true)
+}
+
+pub(super) fn channel_image_memory(db: &Connection, sid: &str, sender: &str) -> ChatResult<bool> {
+    let cfg = policy(db)?;
+    Ok(sid.starts_with("onebot:")
+        && cfg["enabled"] == true
+        && person(sid, Some(sender), &cfg, "native").is_some())
+}
+
+// Read only archived text, never reopen or retransmit the old image.
+fn image_memory(
+    db: &Connection,
+    s: &Session<'_>,
+    who: &str,
+    req: &Value,
+) -> ChatResult<Option<String>> {
+    let query = req["query"].as_str().unwrap_or_default();
+    if !retrieval::explicit(req)
+        || !["图片", "照片", "截图", "张图", "的图", "表情包"]
+            .iter()
+            .any(|word| query.contains(word))
+    {
+        return Ok(None);
+    }
+    let terms = retrieval::image_terms(query);
+    let mut stmt = db.prepare(
+        "SELECT x.day,substr(a.text,1,4096),substr(u.text,1,1024),coalesce(u.image_description,'') FROM messages u
+         JOIN memory_sources x ON x.message_id=u.id
+         JOIN messages a ON a.session_id=u.session_id AND a.seq=u.seq+1 AND a.turn_id=u.turn_id
+         WHERE u.session_id=?1 AND x.session_id=?1 AND u.persona_id=?2 AND x.persona=?2 AND x.person=?3
+         AND u.has_image=1 AND u.role='user' AND a.role='assistant' AND a.type='message'
+         AND u.persona_revision=CAST(?4 AS TEXT) AND a.persona_id=u.persona_id AND a.persona_revision=u.persona_revision
+         AND a.sender IS u.sender AND u.turn_id IS NOT ?5 AND a.text IS NOT NULL
+         AND u.excluded=0 AND u.transient=0 AND a.excluded=0 AND a.transient=0
+         AND u.memory_origin!='unknown' AND a.memory_origin!='unknown'
+         ORDER BY u.seq DESC LIMIT 128",
+    )?;
+    let mut rows = stmt.query(params![
+        s.id,
+        s.persona,
+        who,
+        s.revision,
+        req["current_turn"].as_str()
+    ])?;
+    let mut best = None;
+    let mut best_score = 0;
+    while let Some(row) = rows.next()? {
+        let body = string(row, 1)?;
+        let text = body.split("[[").next().unwrap_or_default().trim();
+        let input = string(row, 2)?;
+        let caption = input.split("[[").next().unwrap_or_default().trim();
+        let description = string(row, 3)?;
+        let description = description.split("[[").next().unwrap_or_default().trim();
+        if text.is_empty() && description.is_empty() {
+            continue;
+        }
+        let caption_lower = caption.to_ascii_lowercase();
+        let answer_lower = text.to_ascii_lowercase();
+        let description_lower = description.to_ascii_lowercase();
+        let caption_terms: Vec<_> = terms
+            .iter()
+            .filter(|term| caption_lower.contains(term.as_str()))
+            .cloned()
+            .collect();
+        let answer_terms: Vec<_> = terms
+            .iter()
+            .filter(|term| answer_lower.contains(term.as_str()))
+            .cloned()
+            .collect();
+        let description_terms: Vec<_> = terms
+            .iter()
+            .filter(|term| description_lower.contains(term.as_str()))
+            .cloned()
+            .collect();
+        let score = terms
+            .iter()
+            .filter(|term| {
+                caption_terms.contains(term)
+                    || answer_terms.contains(term)
+                    || description_terms.contains(term)
+            })
+            .count();
+        // Rows arrive newest first. Never substitute an unrelated recent image.
+        if !terms.is_empty() && score <= best_score {
+            continue;
+        }
+        best_score = score;
+        let day = string(row, 0)?;
+        let excerpt = retrieval::snippet(text, &answer_terms);
+        let mut note = format!("[{day} 图片对话节选，未重看原图，可能有误]");
+        if !caption_terms.is_empty() {
+            note.push_str(&format!(
+                "\n用户说明：{}",
+                retrieval::snippet(caption, &caption_terms)
+            ));
+        }
+        if !description.is_empty() {
+            note.push_str(&format!(
+                "\n当时的识图描述：{}",
+                retrieval::snippet(description, &description_terms)
+            ));
+        }
+        if !text.is_empty() {
+            note.push_str(&format!("\n助手答复：{excerpt}"));
+        }
+        best = Some(note);
+        if score == terms.len() {
+            break;
+        }
+    }
+    Ok(best)
+}
+
 pub(super) fn context(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Value> {
     maintain(db, Some(s.id))?;
     let cfg = policy(db)?;
@@ -371,6 +807,15 @@ pub(super) fn context(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResu
     if let Some(who) = person(s.id, sender, &cfg, "native") {
         result["person"] = json!(who);
         if cfg["enabled"] == true && req["recall_tokens"] != 0 {
+            if local || (s.id.starts_with("onebot:") && sender == Some(who)) {
+                result["describe_images"] = json!(true);
+                result["interaction"] =
+                    json!(interaction(db, s, who, req["current_turn"].as_str())?);
+                result["relationship"] = relationship(db, s, who, req["current_turn"].as_str())?;
+                if let Some(note) = image_memory(db, s, who, req)? {
+                    result["image_memory"] = json!(note);
+                }
+            }
             result["daily"] = summaries(db, s, Some(who), true)?;
         }
     }

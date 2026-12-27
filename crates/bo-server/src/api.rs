@@ -100,10 +100,19 @@ impl Connections {
 pub enum Command {
     Snapshot {},
     Diagnostics {},
+    AiPreview {
+        config: Value,
+    },
+    AiImport {
+        config: Value,
+        revision: i64,
+        confirmed: bool,
+    },
     RemoteModels {
         provider_id: String,
     },
     Probe {
+        purpose: Option<String>,
         provider_id: String,
         name: String,
     },
@@ -218,6 +227,14 @@ pub enum Command {
         mime: String,
         session: String,
     },
+    Stickers,
+    AddSticker {
+        media: String,
+        label: String,
+    },
+    RemoveSticker {
+        id: String,
+    },
     MediaList {
         offset: u32,
     },
@@ -313,10 +330,60 @@ pub enum Command {
     },
     PutSession {
         #[serde(skip_serializing_if = "Option::is_none")]
+        kind: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         id: Option<String>,
         title: String,
         persona_id: String,
         isolated: bool,
+    },
+    CommunityDrafts {
+        session_id: String,
+    },
+    CommunityPublishOptions,
+    PublishCommunityDraft {
+        session_id: String,
+        id: String,
+        version: i64,
+        numbers_reviewed_version: Option<i64>,
+        account: String,
+    },
+    ChangeCommunityDraft {
+        session_id: String,
+        id: String,
+        version: i64,
+        action: String,
+        draft: Option<serde_json::Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        numbers_reviewed_version: Option<i64>,
+    },
+    Plans {
+        session_id: String,
+    },
+    AddPlan {
+        session_id: String,
+        task: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        minutes: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        delay: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        first_at: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        daily: Option<DailyPlan>,
+    },
+    ChangePlan {
+        session_id: String,
+        id: String,
+        action: String,
+    },
+    ClearNotes {
+        session_id: String,
+    },
+    StudySharing {
+        session_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        enabled: Option<bool>,
     },
     History {
         session_id: String,
@@ -342,26 +409,13 @@ pub enum Command {
         #[serde(default)]
         approved: Vec<String>,
     },
-    AccountStatus {},
-    AccountLogin {
-        username: String,
-        password: String,
-    },
-    AccountRegister {
-        username: String,
-        password: String,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        email: Option<String>,
-    },
-    AccountSync {},
-    AccountEnsureKey {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        force: Option<bool>,
-    },
-    AccountApi {
-        path: String,
-    },
-    AccountLogout {},
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DailyPlan {
+    time: String,
+    zone: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -419,7 +473,7 @@ fn valid_resource(id: &str, audio: bool) -> bool {
         || folder
             .strip_prefix("media/uploads/")
             .is_some_and(media_token))
-        && matches!(ext, "png" | "jpg" | "jpeg" | "webp")
+        && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
 }
 
 pub(super) fn valid_media_id(id: &str) -> bool {
@@ -427,10 +481,40 @@ pub(super) fn valid_media_id(id: &str) -> bool {
 }
 
 impl Command {
-    pub fn run(self, dir: &Path, vault: &Vault, uploads: &Uploads) -> Result<Value, Failure> {
+    pub fn allowed_on(&self, local_publish: bool) -> bool {
+        local_publish || !matches!(self, Self::PublishCommunityDraft { .. })
+    }
+
+    pub fn run(
+        self,
+        dir: &Path,
+        vault: &Vault,
+        uploads: &Uploads,
+        local_publish: bool,
+    ) -> Result<Value, Failure> {
         let execute =
             |req| bo_session::execute(dir, req, vault, &|_, _| {}).map_err(|e| safe_error(&e));
         let mut request = match self {
+            Self::CommunityPublishOptions => return Ok(crate::publish::options(local_publish)),
+            Self::PublishCommunityDraft {
+                session_id,
+                id,
+                version,
+                numbers_reviewed_version,
+                account,
+            } => {
+                if !local_publish {
+                    return Err("请在本机控制台发布");
+                }
+                return crate::publish::run(
+                    dir,
+                    &session_id,
+                    &id,
+                    version,
+                    numbers_reviewed_version,
+                    &account,
+                );
+            }
             Self::History {
                 limit: 0 | 51.., ..
             }
@@ -459,10 +543,10 @@ impl Command {
                 if !media_token(&session)
                     || !matches!(
                         mime.as_str(),
-                        "" | "image/png" | "image/jpeg" | "image/webp"
+                        "" | "image/png" | "image/jpeg" | "image/webp" | "image/gif"
                     )
                 {
-                    return Err("请选择 PNG、JPEG 或 WebP 图片");
+                    return Err("请选择 PNG、JPEG、WebP 或 GIF 图片");
                 }
                 let mut req = json!({"op":"media_import", "session":session, "mime":mime});
                 req["data"] = Value::String(uploads.take(&upload, false)?);
@@ -580,7 +664,9 @@ pub fn safe_error(error: &str) -> Failure {
     // Never echo upstream messages, request fields or database errors.
     let message = error.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
-    if has(&["取消", "停止", "cancel"]) {
+    if has(&["ai 配置"]) {
+        "AI 配置无效或已变化，请检查地址、模型列表并重新导入"
+    } else if has(&["取消", "停止", "cancel"]) {
         "已停止生成"
     } else if has(&["超时", "timeout", "timed out"]) {
         "连接超时，请检查网络和超时设置"
@@ -627,11 +713,47 @@ pub fn safe_error(error: &str) -> Failure {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn community_dispatch_requires_local_console_and_rejects_credentials() {
+        let mut payload = json!({"op":"publish_community_draft","session_id":"agent:test",
+            "id":"draft","version":3,"numbers_reviewed_version":3,"account":"123"});
+        let command = serde_json::from_value::<Command>(payload.clone()).unwrap();
+        assert!(!command.allowed_on(false));
+        assert!(command.allowed_on(true));
+        assert_eq!(serde_json::to_value(command).unwrap(), payload);
+        payload["cookie"] = json!("fixture");
+        assert!(serde_json::from_value::<Command>(payload).is_err());
+        assert_eq!(crate::publish::options(false), json!({}));
+    }
+
+    #[test]
+    fn agent_commands_preserve_fields_required_by_storage() {
+        for request in [
+            json!({"op":"study_sharing","session_id":"agent:test"}),
+            json!({"op":"study_sharing","session_id":"agent:test","enabled":false}),
+            json!({"op":"add_plan","session_id":"agent:test","task":"学习","minutes":60,"first_at":1800000000}),
+            json!({"op":"add_plan","session_id":"agent:test","task":"学习","daily":{"time":"09:00","zone":"Asia/Shanghai"}}),
+            json!({"op":"change_community_draft","session_id":"agent:test","id":"draft","version":2,
+                "action":"handoff","draft":null,"numbers_reviewed_version":2}),
+        ] {
+            let command = serde_json::from_value::<Command>(request.clone()).unwrap();
+            assert_eq!(serde_json::to_value(command).unwrap(), request);
+        }
+        assert!(
+            serde_json::from_value::<Command>(json!({"op":"add_plan","session_id":"agent:test",
+            "task":"学习","daily":{"time":"09:00","zone":"Asia/Shanghai","path":"extra"}}))
+            .is_err()
+        );
+    }
+
     #[test]
     fn only_desktop_operations_are_accepted() {
         for payload in [
             json!({"op":"send"}),
             json!({"op":"export"}),
+            json!({"op":"account_status"}),
+            json!({"op":"account_login","username":"fixture","password":"fixture"}),
             json!({"op":"bind","purpose":"chat","model_id":"m","path":"x"}),
             json!({"op":"bind","purpose":"unknown","model_id":"m"}),
         ] {

@@ -3,12 +3,27 @@ use std::path::Path;
 
 #[uniffi::export(callback_interface)]
 pub trait MobileBridge: Send + Sync {
+    fn plan_started(&self, turn_id: String) -> bool;
     fn seal(&self, context: Vec<u8>, plaintext: Vec<u8>) -> Option<Vec<u8>>;
     fn unseal(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>>;
     fn delta(&self, text: String, reasoning: String);
+    fn browser_request(&self, request: String) -> Option<String>;
 }
 struct Mobile(Box<dyn MobileBridge>);
+#[cfg(target_os = "android")]
+impl bo_session::WebView for Mobile {
+    fn browser_request(&self, request: String) -> Option<String> {
+        self.0.browser_request(request)
+    }
+}
 impl bo_session::Platform for Mobile {
+    fn plan_started(&self, turn_id: &str) -> bool {
+        self.0.plan_started(turn_id.into())
+    }
+    #[cfg(target_os = "android")]
+    fn webview(&self) -> Option<&dyn bo_session::WebView> {
+        Some(self)
+    }
     fn seal(&self, context: Vec<u8>, plaintext: Vec<u8>) -> Option<Vec<u8>> {
         self.0.seal(context, plaintext)
     }
@@ -31,7 +46,9 @@ fn request(path: &str, raw: &str, bridge: Mobile) -> Result<String, String> {
     if raw.len() > 512 * 1024
         && !matches!(
             req["op"].as_str(),
-            Some("media_import" | "plugin_install" | "plugin_update")
+            Some(
+                "media_import" | "media_stt" | "media_screen" | "plugin_install" | "plugin_update"
+            )
         )
     {
         return Err("请求过大".into());

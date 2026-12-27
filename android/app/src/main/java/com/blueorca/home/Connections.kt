@@ -26,6 +26,11 @@ import kotlinx.coroutines.withContext
 
 private fun newConnection() = ConnectionInfo(UUID.randomUUID().toString(), "", "openai-compatible", "", true, 60u, 0L, false)
 
+// 大肥鱼反代只监听本机。不要匹配远端主机、其他端口或自定义前缀。
+private val gatewayAddress = Regex("""http://(?:127\.0\.0\.1|localhost):7863(?:/v1(?:/models|/chat/completions)?)?/*""")
+internal const val WORKBUDDY_BASE = "http://127.0.0.1:7863/v1"
+internal fun isLocalGateway(address: String) = gatewayAddress.matches(address.trim())
+
 private fun failure(e: Exception) = when (e) {
     is CancellationException -> throw e
     is ConnectionException.Invalid -> "请检查名称、协议和地址。地址须以 https:// 或 http:// 开头，不能包含账号、参数或片段。"
@@ -143,7 +148,9 @@ private fun ColumnScope.ConnectionEditor(path: String, original: ConnectionInfo,
             withContext(Dispatchers.IO) { checkConnectionKey(path, original, ProviderKey()) }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
     }
-    val changed = address.trim() != original.baseUrl || protocol.trim() != original.protocol
+    val local = isLocalGateway(address) && protocol.trim() in listOf("openai-compatible", "openai")
+    val base = if (local && address.trim() != original.baseUrl) WORKBUDDY_BASE else address.trim()
+    val changed = base != original.baseUrl || protocol.trim() != original.protocol
     val seconds = timeout.toIntOrNull() ?: 0
     val tooLong = remember(secret) {
         val bytes = secret.toByteArray()
@@ -155,6 +162,11 @@ private fun ColumnScope.ConnectionEditor(path: String, original: ConnectionInfo,
         OutlinedTextField(name, { name = it.take(80) }, field, enabled = !busy, singleLine = true, label = { Text("连接名称") })
         OutlinedTextField(address, { address = it }, field, enabled = !busy, singleLine = true,
             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri), label = { Text("服务地址") }, placeholder = { Text("https://example.com/v1") })
+        if (local) {
+            Text("WorkBuddy 反代需要调用密钥。建议从同一台手机上的反代导出 WorkBuddy-AI.json，在「模型库」快捷导入。",
+                style = MaterialTheme.typography.bodySmall)
+            if (base != address.trim()) Text("将保存为 $base", color = MaterialTheme.colorScheme.primary)
+        }
         OutlinedTextField(protocol, { protocol = it }, field, enabled = !busy, singleLine = true,
             label = { Text("协议") }, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Ascii))
         if (original.hasKey) {
@@ -163,7 +175,7 @@ private fun ColumnScope.ConnectionEditor(path: String, original: ConnectionInfo,
             if (changed && !clear && secret.isEmpty()) Text("地址或协议已修改，请重新输入密钥或勾选清除。", color = MaterialTheme.colorScheme.error)
         }
         OutlinedTextField(secret, { secret = it }, field, enabled = !clear && !busy, singleLine = true,
-            label = { Text("API 密钥（可选）") }, visualTransformation = PasswordVisualTransformation(),
+            label = { Text(if (local) "API 调用密钥" else "API 密钥（可选）") }, visualTransformation = PasswordVisualTransformation(),
             keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password))
         if (original.hasKey) Row(verticalAlignment = Alignment.CenterVertically) {
             Checkbox(clear, { clear = it; if (it) secret = "" }, enabled = !busy)
@@ -177,7 +189,7 @@ private fun ColumnScope.ConnectionEditor(path: String, original: ConnectionInfo,
         }
         if (tooLong) Text("密钥长度不能超过 4096 字节", color = MaterialTheme.colorScheme.error)
         Button(onClick = {
-            save(original.copy(name = name.trim(), baseUrl = address.trim(), protocol = protocol.trim(),
+            save(original.copy(name = name.trim(), baseUrl = base, protocol = protocol.trim(),
                 timeoutSeconds = seconds.toUShort(), enabled = enabled), secret.trim(), clear)
         }, modifier = field, enabled = !busy && name.isNotBlank() && address.isNotBlank() && protocol.isNotBlank() &&
             seconds in 1..600 && !tooLong && !(original.hasKey && changed && !clear && secret.isBlank())) {

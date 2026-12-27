@@ -13,14 +13,20 @@ import java.time.OffsetDateTime
 internal val activeTurns = MutableStateFlow(0)
 internal fun stopTurn(id: String) = cancelTurn(id)
 
-internal suspend fun orcaCall(path: String, req: JSONObject, delta: (String, String) -> Unit = { _, _ -> }): String =
+internal suspend fun orcaCall(
+    path: String,
+    req: JSONObject,
+    planStarted: (String) -> Boolean = { true },
+    delta: (String, String) -> Unit = { _, _ -> },
+): String =
     withContext(Dispatchers.IO) {
-        val send = req.optString("op") == "send"
-        if (send) {
-            req.put("offset_seconds", OffsetDateTime.now().offset.totalSeconds)
-            activeTurns.update { it + 1 }
-        }
+        val send = req.optString("op") in setOf("send", "avatar_design")
+        val mayRequestApproval = send || req.optString("op") == "plan_tick"
+        if (send) req.put("offset_seconds", OffsetDateTime.now().offset.totalSeconds)
+        if (mayRequestApproval) activeTurns.update { it + 1 }
         val bridge = object : MobileBridge {
+            override fun planStarted(turnId: String) = planStarted.invoke(turnId)
+            override fun browserRequest(request: String): String? = OffscreenBrowser.request(request)
             override fun seal(context: ByteArray, plaintext: ByteArray) = ProviderKey(plaintext).seal(context)
             override fun unseal(context: ByteArray, envelope: ByteArray) = ProviderKey().decrypt(context, envelope)
             override fun delta(text: String, reasoning: String) { delta.invoke(text, reasoning) }
@@ -30,6 +36,6 @@ internal suspend fun orcaCall(path: String, req: JSONObject, delta: (String, Str
         } catch (e: CommandException.Failed) {
             throw IllegalStateException(e.reason)
         } finally {
-            if (send) activeTurns.update { it - 1 }
+            if (mayRequestApproval) activeTurns.update { it - 1 }
         }
     }

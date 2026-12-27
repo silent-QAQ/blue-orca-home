@@ -6,6 +6,7 @@ publish.workspace = true
 
 [dependencies]
 bo-storage.workspace = true
+bo-capabilities = { path = "../bo-capabilities" }
 # Source: crates.io. Direct dependency licenses, pending release audit.
 base64 = "0.22" # MIT OR Apache-2.0
 futures-util = { version = "0.3", features = ["sink"] } # MIT OR Apache-2.0
@@ -17,6 +18,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 url = "2" # MIT OR Apache-2.0
 rusqlite = { version = "0.37", features = ["bundled"] } # MIT, SQLite public domain
 sha2 = "0.10" # MIT OR Apache-2.0
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] } # MIT OR Apache-2.0
 
 [dev-dependencies]
 tempfile = "3" # crates.io, MIT OR Apache-2.0

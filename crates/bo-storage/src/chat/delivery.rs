@@ -22,13 +22,46 @@ pub struct Incoming<'a> {
     pub managed: bool,
 }
 
+fn has_receipt(db: &Connection, digest: &[u8]) -> rusqlite::Result<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM delivery_receipts WHERE digest=?1 UNION ALL SELECT 1 FROM segment_seen WHERE digest=?1)",
+        [digest],
+        |r| r.get(0),
+    )
+}
+
+/// Read-only shortcut before media processing. Only receive can reserve a turn.
+pub fn already_received(dir: &Path, digest: &[u8]) -> Result<bool, String> {
+    let db = crate::open(dir).map_err(|e| e.to_string())?;
+    has_receipt(&db, digest).map_err(|_| "读取渠道回执失败".to_owned())
+}
+
 pub fn receive(dir: &Path, event: Incoming<'_>) -> Result<Option<(u64, String, bool)>, String> {
+    receive_segment(dir, event, &[])
+}
+
+/// Reserve all members together. Only the last member owns a sendable receipt.
+pub fn receive_segment(
+    dir: &Path,
+    event: Incoming<'_>,
+    earlier: &[[u8; 32]],
+) -> Result<Option<(u64, String, bool)>, String> {
+    receive_media_segment(dir, event, earlier, false)
+}
+
+pub fn receive_media_segment(
+    dir: &Path,
+    event: Incoming<'_>,
+    earlier: &[[u8; 32]],
+    has_image: bool,
+) -> Result<Option<(u64, String, bool)>, String> {
     write(dir, |db| {
-        if db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM delivery_receipts WHERE digest=?)",
-            [event.digest],
-            |r| r.get::<_, bool>(0),
-        )? {
+        for digest in earlier {
+            if has_receipt(db, digest)? {
+                return Ok(None);
+            }
+        }
+        if has_receipt(db, event.digest)? {
             return Ok(None);
         }
         let sid = event.source;
@@ -52,11 +85,17 @@ pub fn receive(dir: &Path, event: Incoming<'_>) -> Result<Option<(u64, String, b
             VALUES(?,?,?,?,?,?,?,'generating','正在生成')",
             params![event.digest,sid,turn,persona,revision,sender,archived])?;
         let id = db.last_insert_rowid();
+        for digest in earlier {
+            db.execute("INSERT INTO segment_seen(digest) VALUES(?)", [&digest[..]])?;
+        }
+        if !earlier.is_empty() {
+            db.execute("DELETE FROM segment_seen WHERE rowid <= (SELECT rowid FROM segment_seen ORDER BY rowid DESC LIMIT 1 OFFSET 8192)", [])?;
+        }
         if archived {
             let seq = super::next_seq(db, sid)?;
-            db.execute("INSERT INTO messages(id,session_id,seq,type,role,text,persona_id,persona_name,persona_revision,turn_id,sender,external_message_id,delivery_id)
-                SELECT lower(hex(randomblob(16))),?,?,'message','user',?,id,name,revision,?,?,?,? FROM personas WHERE id=?",
-                params![sid,seq,event.text,turn,sender,event.external_id.to_string(),id.to_string(),persona])?;
+            db.execute("INSERT INTO messages(id,session_id,seq,type,role,text,persona_id,persona_name,persona_revision,turn_id,sender,external_message_id,delivery_id,has_image)
+                SELECT lower(hex(randomblob(16))),?,?,'message','user',?,id,name,revision,?,?,?,?,? FROM personas WHERE id=?",
+                params![sid,seq,event.text,turn,sender,event.external_id.to_string(),id.to_string(),has_image,persona])?;
             db.execute(
                 "UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 [sid],
@@ -93,6 +132,18 @@ pub fn finish(
     body: Option<&str>,
     voice: Option<&str>,
 ) -> Result<bool, String> {
+    finish_with_image_description(dir, id, status, reason, body, voice, None)
+}
+
+pub fn finish_with_image_description(
+    dir: &Path,
+    id: u64,
+    status: &str,
+    reason: &str,
+    body: Option<&str>,
+    voice: Option<&str>,
+    description: Option<&str>,
+) -> Result<bool, String> {
     write(dir, |db| {
         let (prior,archive,sid,sender,managed):(String,bool,String,String,bool) = db.query_row(
             "SELECT status,archived,session_id,sender,persona<>'' FROM delivery_receipts WHERE id=?",[id],
@@ -117,6 +168,18 @@ pub fn finish(
                 SELECT lower(hex(randomblob(16))),m.session_id,m.seq+1,'message','assistant',?,m.persona_id,m.persona_name,m.persona_revision,m.turn_id,m.sender,m.delivery_id
                 FROM messages m JOIN delivery_receipts d ON d.turn_id=m.turn_id AND m.session_id=d.session_id
                 WHERE d.id=? AND m.role='user'",params![answer,id])? != 1 { return Err(INVALID); }
+            if let Some(description) = description.map(str::trim).filter(|s| {
+                !s.is_empty() && !s.chars().any(char::is_control) && s.chars().count() <= 600
+            }) && memory::channel_image_memory(db, &sid, &sender)?
+            {
+                db.execute("UPDATE messages SET image_description=?1
+                    WHERE session_id=?2 AND delivery_id=CAST(?3 AS TEXT) AND role='user'
+                    AND has_image=1 AND transient=0 AND excluded=0
+                    AND EXISTS(SELECT 1 FROM sessions s JOIN personas p ON p.id=s.current_persona_id
+                        WHERE s.id=messages.session_id AND s.deleted_at IS NULL AND p.id=messages.persona_id
+                        AND CAST(p.revision AS TEXT)=messages.persona_revision)",
+                    params![description,sid,id])?;
+            }
             db.execute(
                 "UPDATE sessions SET updated_at=CURRENT_TIMESTAMP WHERE id=?",
                 [&sid],

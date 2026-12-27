@@ -9,6 +9,36 @@ pub(crate) struct Config {
     pub bearer: String,
     users: HashSet<u64>,
     groups: HashSet<u64>,
+    group_names: Vec<String>,
+}
+
+fn group_names(value: &Value) -> Result<Vec<String>, &'static str> {
+    if value.is_null() {
+        return Ok(Vec::new());
+    }
+    const INVALID: &str = "点名称呼最多 8 个，每个限 2 至 24 个文字或数字";
+    value
+        .as_array()
+        .filter(|v| v.len() <= 8)
+        .ok_or(INVALID)?
+        .iter()
+        .map(|v| {
+            let name = v.as_str().ok_or(INVALID)?.trim();
+            if !(2..=24).contains(&name.chars().count()) || !name.chars().all(char::is_alphanumeric)
+            {
+                return Err(INVALID);
+            }
+            Ok(name.to_owned())
+        })
+        .collect()
+}
+
+fn calls_name(text: &str, name: &str) -> bool {
+    text.strip_prefix(name).is_some_and(|rest| {
+        let rest = rest.trim_start_matches([' ', '\t']);
+        rest.is_empty()
+            || rest.starts_with(['，', ',', '：', ':', '！', '!', '？', '?', '、', '。'])
+    })
 }
 
 pub(crate) fn id(value: &Value) -> Option<u64> {
@@ -76,6 +106,7 @@ impl Config {
             } else {
                 HashSet::new()
             },
+            group_names: group_names(&req["groupMentionNames"])?,
         })
     }
 
@@ -119,9 +150,17 @@ impl Config {
         };
         let mid = &v["message_id"];
         let message_id = mid.as_i64().or_else(|| mid.as_str()?.parse().ok())?;
-        let (text, mentioned) = decode_message(&v["message"], bot)?;
+        let (text, mentioned, records, images) = decode_message(&v["message"], bot)?;
         let text = text.trim();
-        if (matches!(peer, Peer::Group(_)) && !mentioned) || text.is_empty() || text.len() > 32768 {
+        let mentioned = mentioned
+            || (matches!(peer, Peer::Group(_))
+                && self.group_names.iter().any(|name| calls_name(text, name)));
+        let text = if text.is_empty() && mentioned && matches!(peer, Peer::Group(_)) {
+            "[点名]"
+        } else {
+            text
+        };
+        if text.is_empty() || text.len() > 32768 {
             return None;
         }
         let source = match peer {
@@ -134,6 +173,9 @@ impl Config {
             source,
             message_id,
             text: text.into(),
+            mentioned,
+            records,
+            images,
         })
     }
 }
@@ -144,22 +186,97 @@ pub(crate) enum Peer {
     Group(u64),
 }
 
+#[derive(Clone)]
 pub(crate) struct Incoming {
     pub sender: u64,
     pub peer: Peer,
     pub source: String,
     pub message_id: i64,
     pub text: String,
+    pub mentioned: bool,
+    /// OneBot record identifiers. They are passed back to get_record; they
+    /// are never interpreted as local paths.
+    pub records: Vec<String>,
+    pub images: Vec<String>,
 }
 
-fn decode_message(value: &Value, bot: u64) -> Option<(String, bool)> {
+fn record(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.is_empty() || value.len() > 2048 || value.bytes().any(|b| b.is_ascii_control()) {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn face_name(id: &str) -> Option<&'static str> {
+    match id {
+        "14" => Some("微笑"),
+        "13" => Some("呲牙"),
+        "76" => Some("赞"),
+        "78" => Some("握手"),
+        "63" => Some("玫瑰"),
+        "66" => Some("爱心"),
+        _ => None,
+    }
+}
+
+fn incoming_face(id: &str) -> String {
+    if let Some(name) = face_name(id) {
+        format!("[QQ表情：{name}]")
+    } else if !id.is_empty() && id.len() <= 8 && id.bytes().all(|b| b.is_ascii_digit()) {
+        format!("[QQ表情：{id}]")
+    } else {
+        "[表情]".to_owned()
+    }
+}
+
+// Managed replies may select one known face, never a local media path.
+pub(crate) fn trailing_sticker(text: &str) -> Option<(&str, &str)> {
+    let (body, id) = text
+        .trim_end()
+        .strip_suffix("]]")?
+        .rsplit_once("[[sticker:")?;
+    (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some((body.trim_end(), id))
+}
+
+pub(crate) fn trailing_face(text: &str) -> Option<(&str, &str)> {
+    let (body, id) = text.trim_end().strip_suffix("]]")?.rsplit_once("[[face:")?;
+    face_name(id)?;
+    Some((body.trim_end(), id))
+}
+
+fn decode_message(value: &Value, bot: u64) -> Option<(String, bool, Vec<String>, Vec<String>)> {
     let mut text = String::new();
     let mut at = false;
+    let mut records = Vec::new();
+    let mut images = Vec::new();
     if let Some(parts) = value.as_array() {
         for seg in parts {
             match seg["type"].as_str()? {
                 "text" => text.push_str(seg["data"]["text"].as_str()?),
                 "at" => at |= id(&seg["data"]["qq"]) == Some(bot),
+                "face" => {
+                    let value = &seg["data"]["id"];
+                    if let Some(n) = value.as_u64() {
+                        text.push_str(&incoming_face(&n.to_string()));
+                    } else {
+                        text.push_str(&incoming_face(value.as_str().unwrap_or_default()));
+                    }
+                }
+                "image" => {
+                    text.push_str("[图片]");
+                    if let Some(file) = seg["data"]["file"].as_str().and_then(record) {
+                        images.push(file);
+                    }
+                }
+                "record" => {
+                    text.push_str("[语音]");
+                    if let Some(file) = seg["data"]["file"].as_str().and_then(record) {
+                        records.push(file);
+                    }
+                }
+                "video" => text.push_str("[视频]"),
                 _ => {}
             }
         }
@@ -169,9 +286,33 @@ fn decode_message(value: &Value, bot: u64) -> Option<(String, bool)> {
             text.push_str(before);
             let (body, after) = code.split_once(']')?;
             let mut args = body.split(',');
-            if args.next() == Some("at") {
+            let kind = args.next();
+            if kind == Some("at") {
                 at |= args
                     .any(|arg| arg.strip_prefix("qq=").and_then(|n| n.parse().ok()) == Some(bot));
+            } else if matches!(kind, Some("face")) {
+                let face = args
+                    .find_map(|arg| arg.strip_prefix("id="))
+                    .unwrap_or_default();
+                text.push_str(&incoming_face(face));
+            } else if matches!(kind, Some("image")) {
+                text.push_str("[图片]");
+                if let Some(file) = args
+                    .clone()
+                    .find_map(|arg| arg.strip_prefix("file=").and_then(record))
+                {
+                    images.push(file);
+                }
+            } else if matches!(kind, Some("record")) {
+                text.push_str("[语音]");
+                if let Some(file) = args
+                    .clone()
+                    .find_map(|arg| arg.strip_prefix("file=").and_then(record))
+                {
+                    records.push(file);
+                }
+            } else if matches!(kind, Some("video")) {
+                text.push_str("[视频]");
             }
             tail = after;
         }
@@ -182,7 +323,7 @@ fn decode_message(value: &Value, bot: u64) -> Option<(String, bool)> {
             .replace("&#93;", "]")
             .replace("&amp;", "&");
     }
-    Some((text, at))
+    Some((text, at, records, images))
 }
 
 const INVALID: &str = "语音引用无效或超过 12 MiB";
@@ -232,6 +373,7 @@ pub(crate) struct Reply {
 
 pub(crate) enum Format {
     Markup,
+    Managed,
     Text,
     Voice(String),
 }
@@ -239,12 +381,41 @@ pub(crate) enum Format {
 pub(crate) struct Delivery {
     pub reply: Reply,
     pub format: Format,
+    pub image_description: Option<String>,
 }
 
 impl Delivery {
     pub fn prepare(&self, dir: &Path) -> Result<(Value, Option<Reply>), &'static str> {
         match &self.format {
             Format::Markup => self.reply.prepare(dir),
+            Format::Managed => {
+                let mut segments = Vec::new();
+                if let Some((body, id)) = trailing_sticker(&self.reply.text) {
+                    use base64::Engine;
+                    let bytes = bo_storage::chat::stickers::resolve(dir, id, |media| {
+                        bo_capabilities::sticker_bytes(dir, media)
+                    })
+                    .ok_or("表情已移除或图片已变化，未发送")?;
+                    if !body.is_empty() {
+                        segments.push(json!({"type":"text","data":{"text":body}}));
+                    }
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    segments
+                        .push(json!({"type":"image","data":{"file":format!("base64://{data}")}}));
+                    return Ok((self.reply.request(segments), None));
+                }
+                let (body, face) = trailing_face(&self.reply.text)
+                    .map_or((self.reply.text.as_str(), None), |(body, id)| {
+                        (body, Some(id))
+                    });
+                if !body.is_empty() {
+                    segments.push(json!({"type":"text","data":{"text":body}}));
+                }
+                if let Some(id) = face {
+                    segments.push(json!({"type":"face","data":{"id":id}}));
+                }
+                Ok((self.reply.request(segments), None))
+            }
             Format::Text => {
                 let segment = json!({"type":"text","data":{"text":self.reply.text}});
                 Ok((self.reply.request(vec![segment]), None))
@@ -269,22 +440,42 @@ impl Reply {
         let mut plain = String::new();
         let mut remaining = MAX_AUDIO;
         let mut tail = self.text.as_str();
-        while let Some((before, marker)) = tail.split_once("[[voice:") {
-            let (path, after) = marker.split_once("]]").ok_or(INVALID)?;
-            if segments.len() >= 32 {
-                return Err("语音段过多");
-            }
+        loop {
+            let voice = tail.find("[[voice:").map(|n| (n, "voice:"));
+            let face = tail.find("[[face:").map(|n| (n, "face:"));
+            let Some((at, kind)) = [voice, face].into_iter().flatten().min_by_key(|row| row.0)
+            else {
+                if !tail.is_empty() {
+                    plain.push_str(tail);
+                    segments.push(json!({"type":"text","data":{"text":tail}}));
+                }
+                break;
+            };
+            let before = &tail[..at];
             if !before.is_empty() {
                 plain.push_str(before);
                 segments.push(json!({"type":"text","data":{"text":before}}));
             }
-            let file = audio(dir, path, &mut remaining)?;
-            segments.push(json!({"type":"record","data":{"file":file}}));
+            let marker = &tail[at + 2 + kind.len()..];
+            let (value, after) = marker
+                .split_once("]] ")
+                .or_else(|| marker.split_once("]]"))
+                .ok_or(INVALID)?;
+            if segments.len() >= 32 {
+                return Err("媒体段过多");
+            }
+            if kind == "voice:" {
+                let file = audio(dir, value, &mut remaining)?;
+                segments.push(json!({"type":"record","data":{"file":file}}));
+            } else {
+                if value.is_empty() || value.len() > 8 || !value.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return Err("表情标记无效");
+                }
+                segments.push(json!({"type":"face","data":{"id":value}}));
+                plain.push_str("[表情]");
+            }
             tail = after;
-        }
-        if !tail.is_empty() {
-            plain.push_str(tail);
-            segments.push(json!({"type":"text","data":{"text":tail}}));
         }
         let fallback = (remaining != MAX_AUDIO && !plain.trim().is_empty()).then_some(Self {
             text: plain,

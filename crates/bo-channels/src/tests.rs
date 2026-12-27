@@ -48,7 +48,7 @@ fn allow_lists_and_at_are_enforced_for_both_encodings() {
     e["group_id"] = json!(3);
     for text in ["test", "[CQ:at,qq=11]test", "&#91;CQ:at,qq=1&#93;test"] {
         e["message"] = json!(text);
-        assert!(cfg.incoming(1, &e).is_none());
+        assert!(!cfg.incoming(1, &e).unwrap().mentioned);
     }
     e["message"] = json!("[CQ:at,qq=1] hello &amp; &#91;x&#93;");
     assert_eq!(cfg.incoming(1, &e).unwrap().text, "hello & [x]");
@@ -61,6 +61,63 @@ fn allow_lists_and_at_are_enforced_for_both_encodings() {
     e["user_id"] = json!(2);
     e["group_id"] = json!(5);
     assert!(cfg.incoming(1, &e).is_none());
+}
+
+#[test]
+fn configured_group_names_only_match_direct_address() {
+    let mut request = start();
+    request["groupMentionNames"] = json!(["大肥鱼", "蓝鲸"]);
+    let cfg = Config::parse(&request).unwrap();
+    let mut e = event(1);
+    e["message_type"] = json!("group");
+    e["group_id"] = json!(3);
+    for (message, called) in [
+        (json!("大肥鱼，帮我看看"), true),
+        (json!("蓝鲸"), true),
+        (
+            json!([{"type":"text","data":{"text":"大肥鱼：在吗"}}]),
+            true,
+        ),
+        (json!("大肥鱼今天说了什么"), false),
+        (json!("我刚看见大肥鱼"), false),
+        (json!("蓝鲸鱼，帮我看看"), false),
+    ] {
+        e["message"] = message;
+        assert_eq!(cfg.incoming(1, &e).unwrap().mentioned, called);
+    }
+    e["message"] = json!("大肥鱼，帮我看看");
+    assert!(
+        !Config::parse(&start())
+            .unwrap()
+            .incoming(1, &e)
+            .unwrap()
+            .mentioned
+    );
+    e["group_id"] = json!(5);
+    assert!(cfg.incoming(1, &e).is_none());
+    request["groupMentionNames"] = json!(["鱼"]);
+    assert!(Config::parse(&request).is_err());
+}
+
+#[test]
+fn media_segments_are_preserved_as_safe_chat_markers() {
+    let cfg = Config::parse(&start()).unwrap();
+    let mut e = event(99);
+    e["message_type"] = json!("group");
+    e["group_id"] = json!(3);
+    e["message"] = json!([
+        {"type":"face","data":{"id":"14"}},
+        {"type":"image","data":{"file":"/private/path"}},
+        {"type":"record","data":{"file":"/private/audio"}},
+        {"type":"text","data":{"text":"请解释"}}
+    ]);
+    let incoming = cfg.incoming(1, &e).unwrap();
+    assert_eq!(incoming.text, "[QQ表情：微笑][图片][语音]请解释");
+    e["message"] = json!("[CQ:face,id=76]");
+    assert_eq!(cfg.incoming(1, &e).unwrap().text, "[QQ表情：赞]");
+    assert_eq!(incoming.records, vec!["/private/audio"]);
+    assert_eq!(incoming.images, vec!["/private/path"]);
+    assert!(!incoming.mentioned);
 }
 
 #[test]
@@ -111,6 +168,53 @@ fn audio_cannot_read_other_paths() {
     }
 }
 
+#[test]
+fn managed_faces_never_enable_file_markers() {
+    use crate::protocol::{Delivery, Format};
+    let body = "[[voice:media/tts/voice/a.wav]] [[face:999]]";
+    let delivery = Delivery {
+        reply: Reply {
+            bot: 1,
+            peer: Peer::Private(2),
+            text: format!("{body} [[face:14]]"),
+        },
+        format: Format::Managed,
+        image_description: None,
+    };
+    let (request, _) = delivery.prepare(Path::new(".")).unwrap();
+    assert_eq!(
+        request["params"]["message"],
+        json!([
+            {"type":"text","data":{"text":body}},
+            {"type":"face","data":{"id":"14"}}
+        ])
+    );
+    assert!(crate::protocol::trailing_face(body).is_none());
+}
+
+#[test]
+fn face_marker_becomes_a_face_segment() {
+    let root = tempfile::tempdir().unwrap();
+    let reply = Reply {
+        bot: 1,
+        peer: Peer::Private(2),
+        text: "你好 [[face:14]]".into(),
+    };
+    let (request, fallback) = reply.prepare(root.path()).unwrap();
+    assert!(fallback.is_none());
+    assert_eq!(
+        request["params"]["message"][1],
+        json!({
+            "type":"face", "data":{"id":"14"}
+        })
+    );
+    let invalid = Reply {
+        text: "[[face:x]]".into(),
+        ..reply
+    };
+    assert!(invalid.prepare(root.path()).is_err());
+}
+
 fn status(dir: &Path) -> Value {
     let snapshot = command(dir, &json!({"op":"channel_status"})).unwrap();
     assert!(!snapshot.to_string().contains("synthetic-guard"));
@@ -144,7 +248,7 @@ fn frame(v: Value) -> Message {
 
 #[tokio::test]
 async fn loopback_login_reconnect_dedup_retry_and_voice_receipts() {
-    timeout(Duration::from_secs(20), loopback()).await.unwrap();
+    timeout(Duration::from_secs(30), loopback()).await.unwrap();
     timeout(Duration::from_secs(20), managed_restart())
         .await
         .unwrap();
@@ -238,6 +342,9 @@ async fn loopback() {
     let calls = Arc::new(AtomicUsize::new(0));
     let count = calls.clone();
     set_handler(move |_, source, text| {
+        if source == "onebot:1:group:3" {
+            return Ok(text.to_string());
+        }
         assert_eq!(source, "onebot:1:private:2");
         assert_eq!(text, "test");
         count.fetch_add(1, Ordering::SeqCst);
@@ -341,7 +448,7 @@ async fn loopback() {
     ws_req
         .headers_mut()
         .insert("authorization", "Bearer synthetic-guard".parse().unwrap());
-    let (mut socket, _) = connect_async(ws_req).await.unwrap();
+    let (mut socket, _) = connect_async(ws_req.clone()).await.unwrap();
     let login = next(&mut socket).await;
     socket
         .send(frame(
@@ -360,6 +467,110 @@ async fn loopback() {
         .await
         .unwrap();
     wait_until(dir, |s| s["receipts"][0]["status"] == "uncertain").await;
+    let group = |id: i64, message: &str| {
+        frame(json!({"post_type":"message","self_id":1,
+        "message_type":"group","user_id":2,"group_id":3,"message_id":id,"message":message}))
+    };
+    for (id, expected) in [(4, "前文\n第一次"), (5, "第二次")] {
+        socket.send(group(2, "前文")).await.unwrap();
+        let mention = if id == 4 {
+            "[CQ:at,qq=1]第一次"
+        } else {
+            "[CQ:at,qq=1]第二次"
+        };
+        socket.send(group(id, mention)).await.unwrap();
+        let reply = next(&mut socket).await;
+        assert_eq!(reply["action"], "send_group_msg");
+        assert_eq!(reply["params"]["message"][0]["data"]["text"], expected);
+        socket
+            .send(frame(
+                json!({"echo":reply["echo"],"status":"ok","retcode":0}),
+            ))
+            .await
+            .unwrap();
+        wait_until(dir, |s| {
+            s["receipts"][0]["status"] == "sent"
+                && s["receipts"].as_array().unwrap().len() == id as usize
+        })
+        .await;
+    }
+    drop(socket);
+    let (mut socket, _) = connect_async(ws_req).await.unwrap();
+    let login = next(&mut socket).await;
+    socket
+        .send(frame(
+            json!({"echo":login["echo"],"status":"ok","retcode":0,"data":{"user_id":1}}),
+        ))
+        .await
+        .unwrap();
+    wait_until(dir, |s| s["connected"] == true).await;
+    socket.send(group(6, "能不能帮忙？")).await.unwrap();
+    // Wait beyond the quiet interval, then verify the next mention is a new segment.
+    assert!(
+        timeout(Duration::from_millis(3500), socket.next())
+            .await
+            .is_err()
+    );
+    socket.send(group(7, "[CQ:at,qq=1]")).await.unwrap();
+    assert!(
+        timeout(Duration::from_millis(250), socket.next())
+            .await
+            .is_err()
+    );
+    socket.send(group(8, "重连后点名")).await.unwrap();
+    let reply = next(&mut socket).await;
+    assert_eq!(
+        reply["params"]["message"][0]["data"]["text"],
+        "[点名]\n重连后点名"
+    );
+    socket
+        .send(frame(
+            json!({"echo":reply["echo"],"status":"ok","retcode":0}),
+        ))
+        .await
+        .unwrap();
+    wait_until(dir, |s| {
+        s["receipts"].as_array().unwrap().len() == 6 && s["receipts"][0]["status"] == "sent"
+    })
+    .await;
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     command(dir, &json!({"op":"channel_stop"})).unwrap();
+}
+
+#[test]
+fn managed_sticker_requires_current_unchanged_favorite() {
+    use crate::protocol::{Delivery, Format};
+    use base64::Engine;
+    use bo_storage::chat::stickers;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    bo_storage::initialize(dir).unwrap();
+    let media = "media/uploads/test/one.png";
+    let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(png)
+        .unwrap();
+    fs::create_dir_all(dir.join("media/uploads/test")).unwrap();
+    fs::write(dir.join(media), &bytes).unwrap();
+    stickers::add(dir, media, "开心", &bytes).unwrap();
+    let list = stickers::list(dir).unwrap();
+    let id = list["items"][0]["id"].as_str().unwrap();
+    let delivery = Delivery {
+        reply: Reply {
+            bot: 1,
+            peer: Peer::Group(3),
+            text: format!("好呀 [[sticker:{id}]]"),
+        },
+        format: Format::Managed,
+        image_description: None,
+    };
+    let (request, _) = delivery.prepare(dir).unwrap();
+    assert_eq!(request["params"]["message"][0]["data"]["text"], "好呀");
+    assert_eq!(
+        request["params"]["message"][1]["data"]["file"],
+        format!("base64://{png}")
+    );
+    assert!(stickers::resolve(dir, id, |_| Ok(vec![1, 2, 3])).is_none());
+    stickers::remove(dir, id).unwrap();
+    assert!(delivery.prepare(dir).is_err());
 }

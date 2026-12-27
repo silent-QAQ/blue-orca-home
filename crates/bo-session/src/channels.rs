@@ -1,5 +1,6 @@
 //! Bind each receiver to its own revocable platform and set of running turns.
 use super::*;
+use base64::Engine;
 use bo_storage::diagnostics::{self, Event};
 use std::{
     collections::HashSet,
@@ -56,6 +57,39 @@ fn speech(state: &Arc<Running>, dir: &Path, text: &str) -> Result<String, String
     Ok(field(&value, "id")?.to_owned())
 }
 
+fn transcribe(state: &Arc<Running>, dir: &Path, bytes: &[u8]) -> Result<String, String> {
+    let _read = ACCESS.try_read().map_err(|_| "正在恢复数据")?;
+    if !Arc::ptr_eq(state, &live(dir)?) {
+        return Err("渠道实例已失效".into());
+    }
+    let snapshot = chat::command(dir, &json!({"op":"snapshot"}))?;
+    if snapshot["configured"]["stt"] != true {
+        return Err("未绑定语音转文字模型".into());
+    }
+    let (endpoint, name) = model(dir, "stt", None, state.platform.as_ref())?;
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let req = json!({
+        "op":"media_stt",
+        "encoded_audio":true,
+        "purpose":"stt",
+        "data":data,
+        "language":"zh-Hans"
+    });
+    let value = run(bo_capabilities::command(dir, &req, Some(&endpoint), &name))?;
+    field(&value, "text").map(str::to_owned)
+}
+
+fn import_image(dir: &Path, bytes: &[u8]) -> Result<String, String> {
+    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let value = run(bo_capabilities::command(
+        dir,
+        &json!({"op":"media_import","data":data,"mime":"application/octet-stream","session":"onebot"}),
+        None,
+        "",
+    ))?;
+    field(&value, "id").map(str::to_owned)
+}
+
 struct Inbound(Arc<Running>, String);
 impl Drop for Inbound {
     fn drop(&mut self) {
@@ -93,7 +127,8 @@ fn incoming(
     text: &str,
     sender: u64,
     turn: &str,
-) -> Result<String, String> {
+    images: &[String],
+) -> Result<bo_channels::MediaAnswer, String> {
     let _read = ACCESS.try_read().map_err(|_| "正在恢复数据")?;
     if !Arc::ptr_eq(state, &live(dir)?) {
         return Err("渠道实例已失效".into());
@@ -105,7 +140,7 @@ fn incoming(
         .map_err(|_| "渠道状态不可用")?
         .insert(id.clone());
     let _turn = Inbound(state.clone(), id.clone());
-    let req = json!({"op":"send","session_id":origin,"turn_id":id,"text":text,"sender_qq":sender.to_string()});
+    let req = json!({"op":"send","session_id":origin,"turn_id":id,"text":text,"images":images,"sender_qq":sender.to_string()});
     let answer = run(conversation::send(
         dir,
         &req,
@@ -117,7 +152,11 @@ fn incoming(
     if !Arc::ptr_eq(state, &live(dir)?) {
         return Err("渠道已停止".into());
     }
-    Ok(field(&answer?, "content")?.to_owned())
+    let answer = answer?;
+    Ok(bo_channels::MediaAnswer {
+        text: field(&answer, "content")?.to_owned(),
+        image_description: answer["image_description"].as_str().map(str::to_owned),
+    })
 }
 
 pub fn channel(dir: &Path, req: &Value, platform: Arc<dyn Platform>) -> Reply {
@@ -138,11 +177,16 @@ pub fn channel(dir: &Path, req: &Value, platform: Arc<dyn Platform>) -> Reply {
     });
     let lease = Arc::downgrade(&state);
     let audio = state.clone();
-    let result = bo_channels::start_managed_session(
+    let transcriber = state.clone();
+    let result = bo_channels::start_managed_session_with_media(
         dir,
         req,
-        move |path, source, text, sender, turn| incoming(&state, path, source, text, sender, turn),
+        move |path, source, text, sender, turn, images| {
+            incoming(&state, path, source, text, sender, turn, images)
+        },
         move |path, text| speech(&audio, path, text),
+        move |path, bytes| transcribe(&transcriber, path, bytes),
+        import_image,
     );
     if result.is_ok() {
         *current = Some(lease);

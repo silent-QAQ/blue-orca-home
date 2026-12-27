@@ -2,7 +2,10 @@ package com.blueorca.home
 
 import android.content.ContentResolver
 import android.graphics.BitmapFactory
-import android.media.MediaPlayer
+import android.graphics.ImageDecoder
+import android.graphics.drawable.AnimatedImageDrawable
+import android.os.Build
+import android.widget.ImageView
 import android.net.Uri
 import android.util.Base64
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,6 +21,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -110,6 +114,7 @@ private fun preview(file: File): ImageBitmap {
 internal fun MediaPreview(path: String, id: String) {
     var bitmap by remember(path, id) { mutableStateOf<ImageBitmap?>(null) }
     var voice by remember(path, id) { mutableStateOf<File?>(null) }
+    var gif by remember(path, id) { mutableStateOf<File?>(null) }
     var errorText by remember(path, id) { mutableStateOf("") }
     var expanded by remember(path, id) { mutableStateOf(false) }
     LaunchedEffect(path, id) {
@@ -117,8 +122,12 @@ internal fun MediaPreview(path: String, id: String) {
             previewSlots.withPermit {
                 val data = mediaRequest(path, JSONObject().put("op", "media_open").put("id", id))
                 val file = File(path, data.getString("id"))
-                if (data.getString("mime").startsWith("audio/")) voice = file
-                else bitmap = withContext(Dispatchers.IO) { preview(file) }
+                val mime = data.getString("mime")
+                if (mime.startsWith("audio/")) voice = file
+                else {
+                    bitmap = withContext(Dispatchers.IO) { preview(file) }
+                    if (mime == "image/gif") gif = file
+                }
             }
         } catch (e: CancellationException) {
             throw e
@@ -132,7 +141,18 @@ internal fun MediaPreview(path: String, id: String) {
         image != null -> {
             Image(image, "轻触放大图片", Modifier.fillMaxWidth().heightIn(max = 260.dp).clickable { expanded = true })
             if (expanded) Dialog(onDismissRequest = { expanded = false }) {
-                Image(image, "轻触关闭大图", Modifier.fillMaxWidth().clickable { expanded = false })
+                Surface {
+                    Column(Modifier.padding(12.dp)) {
+                        val modifier = Modifier.fillMaxWidth().heightIn(max = 400.dp).weight(1f, fill = false)
+                        val animation = gif
+                        if (animation != null && Build.VERSION.SDK_INT >= 28) {
+                            GifPreview(animation, image, modifier) { expanded = false }
+                        } else {
+                            Image(image, "轻触关闭大图", modifier.clickable { expanded = false })
+                        }
+                        StickerControl(path, id)
+                    }
+                }
             }
         }
         audio != null -> MediaVoice(audio)
@@ -141,14 +161,65 @@ internal fun MediaPreview(path: String, id: String) {
     }
 }
 
+@androidx.annotation.RequiresApi(28)
+@Composable
+private fun GifPreview(file: File, firstFrame: ImageBitmap, modifier: Modifier, close: () -> Unit) {
+    var animation by remember(file) { mutableStateOf<AnimatedImageDrawable?>(null) }
+    LaunchedEffect(file) {
+        animation = withContext(Dispatchers.IO) {
+            try {
+                previewSlots.withPermit {
+                    ImageDecoder.decodeDrawable(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                        val longest = maxOf(info.size.width, info.size.height)
+                        if (longest > 960) decoder.setTargetSize(
+                            maxOf(1, info.size.width * 960 / longest),
+                            maxOf(1, info.size.height * 960 / longest)
+                        )
+                    } as? AnimatedImageDrawable
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                null
+            }
+        }
+    }
+    val drawable = animation
+    if (drawable == null) {
+        Image(firstFrame, "轻触关闭大图", modifier.clickable(onClick = close))
+    } else {
+        AndroidView(
+            modifier = modifier,
+            factory = { ImageView(it).apply {
+                adjustViewBounds = true
+                scaleType = ImageView.ScaleType.FIT_CENTER
+                contentDescription = "GIF 表情，轻触关闭"
+            } },
+            update = {
+                it.setOnClickListener { close() }
+                if (it.drawable !== drawable) {
+                    it.setImageDrawable(drawable)
+                    drawable.start()
+                }
+            },
+            onRelease = {
+                drawable.stop()
+                it.setImageDrawable(null)
+            }
+        )
+    }
+}
+
 @Composable
 private fun MediaVoice(file: File) {
-    var player by remember(file) { mutableStateOf<MediaPlayer?>(null) }
+    val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    var player by remember(file) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var failure by remember(file) { mutableStateOf(false) }
     fun release() {
         val old = player
         player = null
-        old?.release()
+        old?.cancel()
     }
     DisposableEffect(file) { onDispose { release() } }
     OutlinedButton(onClick = {
@@ -156,30 +227,52 @@ private fun MediaVoice(file: File) {
             release()
         } else {
             failure = false
-            try {
-                val current = MediaPlayer()
-                player = current
-                current.setOnCompletionListener { if (player === it) release() }
-                current.setOnErrorListener { failed, _, _ ->
-                    if (player === failed) {
-                        failure = true
-                        release()
-                    }
-                    true
+            if (context.livePrefs().voiceLevel() == VoiceLevel.Silent) {
+                android.widget.Toast.makeText(context,"角色已静音，请先切换声音档位。",android.widget.Toast.LENGTH_SHORT).show()
+            } else {
+                val task = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+                    try { AvatarSound.talk(context) { playSpeechFile(file) } }
+                    catch (e: CancellationException) { throw e }
+                    catch (_: Exception) { failure = true }
+                    finally { if (player === coroutineContext[kotlinx.coroutines.Job]) player = null }
                 }
-                current.setOnPreparedListener {
-                    if (player === it) try { it.start() } catch (_: Exception) {
-                        failure = true
-                        release()
-                    }
-                }
-                current.setDataSource(file.absolutePath)
-                current.prepareAsync()
-            } catch (_: Exception) {
-                release()
-                failure = true
+                player = task
+                task.start()
             }
         }
     }) { Text(if (player == null) "播放语音" else "停止播放") }
     if (failure) Text("播放失败，请检查音频格式或重新合成", color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+private fun StickerControl(path: String, id: String) {
+    val scope = rememberCoroutineScope()
+    var saved by remember(path, id) { mutableStateOf<JSONObject?>(null) }
+    var label by remember(path, id) { mutableStateOf("") }
+    var busy by remember(path, id) { mutableStateOf(true) }
+    var error by remember(path, id) { mutableStateOf("") }
+    suspend fun refresh(request: JSONObject? = null) {
+        busy = true
+        error = ""
+        try {
+            if (request != null) orcaCall(path, request)
+            val items = JSONObject(orcaCall(path, chatRequest("stickers"))).getJSONArray("items")
+            saved = items.rows { it }.find { it.string("media") == id }
+        } catch (e: Exception) { error = chatError(e) }
+        finally { busy = false }
+    }
+    LaunchedEffect(path, id) { refresh() }
+    if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+    val item = saved
+    if (item == null) {
+        Text("收藏后，Agent 可向所有已启用的 QQ 私聊和群聊自动发送此图。")
+        OutlinedTextField(label, { label = it.take(16) }, singleLine = true, label = { Text("表情名称，如开心") })
+        TextButton(enabled = !busy && label.isNotBlank(), onClick = {
+            scope.launch { refresh(chatRequest("add_sticker", "media" to id, "label" to label)) }
+        }) { Text("收藏为 QQ 表情包") }
+    } else {
+        TextButton(enabled = !busy, onClick = {
+            scope.launch { refresh(chatRequest("remove_sticker", "id" to item.string("id"))) }
+        }) { Text("取消收藏「${item.string("label")}」并停止自动发送") }
+    }
 }

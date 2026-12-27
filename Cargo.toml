@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/bo-core", "crates/bo-cli", "crates/bo-server", "crates/bo-ffi", "crates/bo-storage", "crates/bo-llm", "crates/bo-session", "crates/bo-plugin", "crates/bo-channels", "crates/bo-capabilities"]
+members = ["crates/bo-core", "crates/bo-cli", "crates/bo-server", "crates/bo-ffi", "crates/bo-storage", "crates/bo-llm", "crates/bo-session", "crates/bo-plugin", "crates/bo-channels", "crates/bo-capabilities", "crates/town-service"]
 resolver = "3"
 
 [workspace.package]

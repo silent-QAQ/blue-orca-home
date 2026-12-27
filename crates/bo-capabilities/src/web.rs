@@ -7,7 +7,7 @@ use reqwest::Url;
 use scraper::{Html, Selector};
 use serde_json::{Value, json};
 
-fn decode(body: &Payload) -> String {
+pub(crate) fn decode(body: &Payload) -> String {
     let sample =
         String::from_utf8_lossy(&body.bytes[..body.bytes.len().min(2048)]).to_ascii_lowercase();
     let gb = ["gbk", "gb2312", "gb18030"].into_iter().any(|e| {
@@ -159,8 +159,14 @@ fn page(body: Payload, max: usize) -> Result<Value, String> {
     Ok(json!({"title":title,"text":text,"truncated":truncated}))
 }
 pub(crate) async fn read(url: &str, max: usize) -> Result<Value, String> {
-    let body = net::download(url, 3 * 1024 * 1024, true).await?;
-    blocking(move || page(body, max)).await
+    let (body, community) = net::static_page(url).await?;
+    let mut result = blocking(move || page(body, max)).await?;
+    if community {
+        result["evidence_text"] = json!("");
+        result["reading_scope"] =
+            json!("静态页面未区分作者与评论，只作浏览。请用 browse_page 打开详情页核实来源。");
+    }
+    Ok(result)
 }
 
 #[cfg(test)]

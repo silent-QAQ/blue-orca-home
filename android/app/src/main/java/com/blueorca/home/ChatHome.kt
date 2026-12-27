@@ -60,6 +60,7 @@ internal fun ChatHome(
                         Text(persona + if (current?.isolated == true) " · 隔离" else "", color = chatMuted,
                             style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
+                    PhoneControlButton()
                     FilledTonalButton(onClick = { open(AppPage.Sessions) }, enabled = enabled,
                         contentPadding = PaddingValues(horizontal = 16.dp)) { Text("会话") }
                 } else {
@@ -81,7 +82,7 @@ internal fun ChatHome(
                 }
             }
             if (data != null) when (page) {
-                AppPage.Sessions -> ChatSessions(store, data, current?.id) {
+                AppPage.Sessions, AppPage.Personas -> ChatSessions(store, data, current?.id, page == AppPage.Personas) {
                     selected = it
                     open(AppPage.Chat)
                 }
@@ -103,7 +104,7 @@ internal fun ChatHome(
 }
 
 @Composable
-private fun ColumnScope.Conversation(
+internal fun ColumnScope.Conversation(
     thread: ChatThread, list: LazyListState, model: ChatModel?, enabled: Boolean, visible: Boolean, models: () -> Unit
 ) {
     val turn = thread.turn
@@ -115,7 +116,9 @@ private fun ColumnScope.Conversation(
     LaunchedEffect(thread.turn) { if (active) list.scrollToItem(0) }
     if (thread.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
     val welcome = thread.history.isEmpty() && !active && thread.ready
+    val prefs = androidx.compose.ui.platform.LocalContext.current.livePrefs()
     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()
+        .then(if (!welcome && visible && !thread.isAgent) Modifier.fishTouch(prefs, requireEnabled = true) else Modifier)
         .background(Brush.radialGradient(listOf(Color(0xFFD9EEEF), Color.Transparent)))) {
         val sideBySide = welcome && maxWidth > maxHeight * 1.35f
         val fishSpace = when {
@@ -123,14 +126,14 @@ private fun ColumnScope.Conversation(
             sideBySide -> Modifier.fillMaxHeight().fillMaxWidth(.42f).align(Alignment.CenterStart)
             else -> Modifier.fillMaxSize().padding(bottom = minOf(maxHeight * .48f, if (model == null) 146.dp else 90.dp))
         }
-        if (visible) FishBackground(fishSpace, dimmed = !welcome)
+        if (visible && !thread.isAgent) FishBackground(fishSpace, dimmed = !welcome)
         if (welcome) {
-            val greeting = if (sideBySide) Modifier.align(Alignment.CenterEnd).fillMaxWidth(.58f)
+            val greeting = if (thread.isAgent) Modifier.align(Alignment.Center) else if (sideBySide) Modifier.align(Alignment.CenterEnd).fillMaxWidth(.58f)
                 else Modifier.align(Alignment.BottomCenter).heightIn(max = maxHeight * .48f)
             Column(greeting.verticalScroll(rememberScrollState()).padding(vertical = 10.dp),
                 horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("欢迎回家", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-                Text(if (model == null) "请在模型中心选择${scene}模型。" else "今天想聊些什么？",
+                Text(if (thread.isAgent) "新任务" else "欢迎回家", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+                Text(if (model == null) "请在模型中心选择${scene}模型。" else if (thread.isAgent) "描述要完成的任务，模型将按权限调用工具。" else "今天想聊些什么？",
                     color = chatMuted, style = MaterialTheme.typography.bodyMedium)
                 if (model == null) Button(onClick = models, enabled = enabled) { Text("配置${scene}模型") }
             }
@@ -154,6 +157,7 @@ private fun ColumnScope.Conversation(
                 }
             }
         }
+        if (visible && !welcome && !thread.isAgent) AvatarChatBubble()
         if (away) FilledTonalButton(onClick = { scope.launch { list.scrollToItem(0) } },
             modifier = Modifier.align(Alignment.BottomCenter)) { Text("回到最新") }
     }
@@ -184,7 +188,7 @@ private fun ColumnScope.Conversation(
             }
             TextField(thread.draft, { thread.draft = it }, Modifier.fillMaxWidth(), maxLines = if (compact) 1 else 4,
                 enabled = !thread.appending && !thread.stopping,
-                placeholder = { Text(if (active) "补充本轮消息…" else "输入消息…") },
+                placeholder = { Text(if (active) "补充本轮消息…" else if (thread.isAgent) "输入任务要求…" else "输入消息…") },
                 colors = TextFieldDefaults.colors(focusedContainerColor = Color.Transparent,
                     unfocusedContainerColor = Color.Transparent, focusedIndicatorColor = Color.Transparent,
                     unfocusedIndicatorColor = Color.Transparent))

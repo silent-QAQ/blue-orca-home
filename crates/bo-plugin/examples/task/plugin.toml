@@ -1,0 +1,41 @@
+id = "demo.task"
+name = "任务卡"
+version = "1.0.0"
+api = 1
+runtime = "wasm"
+entry = "plugin.wasm"
+permissions = ["kv"]
+
+[[tools]]
+name = "preview"
+description = "预览任务标题，不读取或保存数据"
+input_format = "json"
+permissions = []
+[tools.schema]
+type = "object"
+required = ["title"]
+[tools.schema.properties]
+title = { type = "string", title = "任务标题", minLength = 1, maxLength = 80 }
+
+[[tools]]
+name = "save"
+description = "保存一张任务卡，覆盖上一次保存的卡片，返回标题"
+input_format = "json"
+permissions = ["kv"]
+[tools.schema]
+type = "object"
+required = ["title", "priority"]
+[tools.schema.properties]
+title = { type = "string", title = "任务标题", minLength = 1, maxLength = 80 }
+priority = { type = "string", title = "优先级", enum = ["普通", "紧急"] }
+minutes = { type = "integer", title = "预计分钟数", minimum = 1, maximum = 1440 }
+progress = { type = "number", title = "完成比例", minimum = 0, maximum = 1 }
+done = { type = "boolean", title = "已完成" }
+
+[[tools]]
+name = "last"
+description = "读取上次保存的完整任务卡"
+input_format = "json"
+schema = { type = "object", properties = {} }
+permissions = ["kv"]
+agent = false

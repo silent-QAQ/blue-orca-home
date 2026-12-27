@@ -1,0 +1,17 @@
+[Unit]
+Description=Blue Orca Town %i database backup
+After=postgresql.service
+
+[Service]
+Type=oneshot
+User=blueorca
+Group=blueorca
+UMask=0077
+EnvironmentFile=/etc/blue-orca/backup-%i.env
+ExecStart=/bin/bash /opt/blue-orca/backup-postgres.sh %i /var/lib/blue-orca/backups/%i
+StateDirectory=blue-orca/backups/%i
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true

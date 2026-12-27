@@ -2,6 +2,9 @@
 
 #[cfg(any(windows, target_os = "linux"))]
 mod backup;
+mod publish;
+#[cfg(windows)]
+mod rvc;
 #[cfg(any(windows, target_os = "linux"))]
 mod sidecar_host;
 
@@ -17,6 +20,13 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 预览社区草稿，或通过指定本机适配器投递已确认版本
+    Publish(publish::Args),
+    /// 从本机 NapCat 读取 QQ 空间说说和评论
+    QzoneComments(publish::CommentsArgs),
+    /// 用本机 Applio 和自己的 RVC 音色模型转换干声，可选混入伴奏
+    #[cfg(windows)]
+    Rvc(rvc::Args),
     /// 本机离线备份与恢复。请先退出服务和插件，备份含明文私密数据
     #[cfg(any(windows, target_os = "linux"))]
     Backup(backup::Args),
@@ -129,6 +139,20 @@ async fn main() -> ExitCode {
         tls_cert: None,
         tls_key: None,
     }) {
+        #[cfg(windows)]
+        Command::Rvc(args) => ("翻唱", rvc::run(args)),
+        Command::Publish(args) => {
+            let result = tokio::task::spawn_blocking(move || publish::run(args))
+                .await
+                .unwrap_or_else(|_| Err(io::Error::other("发布任务中断，请核对平台记录")));
+            ("社区投递", result)
+        }
+        Command::QzoneComments(args) => {
+            let result = tokio::task::spawn_blocking(move || publish::comments(args))
+                .await
+                .unwrap_or_else(|_| Err(io::Error::other("QQ 空间读取任务中断")));
+            ("QQ 空间评论", result)
+        }
         Command::Serve {
             port,
             data,

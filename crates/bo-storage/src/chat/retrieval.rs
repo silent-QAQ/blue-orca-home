@@ -73,7 +73,66 @@ pub(super) fn pin(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<V
     Ok(json!({"ok":true}))
 }
 
-fn snippet(body: &str, terms: &[String]) -> String {
+pub(super) fn image_terms(query: &str) -> Vec<String> {
+    let mut topic = query
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_lowercase();
+    // Remove image nouns before classifiers: stripping 那张 first leaves 图 as a false topic.
+    for phrase in [
+        "还记得",
+        "记得",
+        "之前",
+        "以前",
+        "上次",
+        "最近",
+        "最后",
+        "图片",
+        "照片",
+        "截图",
+        "表情包",
+        "那张图",
+        "这张图",
+        "一张图",
+        "张图",
+        "的图",
+        "那张",
+        "这张",
+        "一张",
+        "发给你",
+        "我发",
+        "看过",
+        "是什么",
+        "什么",
+        "怎么样",
+        "怎么说",
+        "当时",
+        "里面",
+        "remember",
+        "last time",
+    ] {
+        topic = topic.replace(phrase, " ");
+    }
+    let mut terms = Vec::new();
+    for word in topic.split(|c: char| !c.is_alphanumeric() || "的了吗呢我你还是在有".contains(c))
+    {
+        if word == "里" || word.is_empty() {
+            continue;
+        }
+        tokenize(word, false, |term| {
+            if terms.len() < 32
+                && (term.chars().count() > 1 || word.trim() == term)
+                && !terms.iter().any(|v| v == term)
+            {
+                terms.push(term.to_owned());
+            }
+        });
+    }
+    terms
+}
+
+pub(super) fn snippet(body: &str, terms: &[String]) -> String {
     let normalized = body.to_ascii_lowercase();
     let start = terms
         .iter()
@@ -105,10 +164,76 @@ fn token_cost(body: &str) -> usize {
     ascii.div_ceil(4) + body.chars().count() - ascii
 }
 
+pub(super) fn study_notes(
+    db: &Connection,
+    s: &Session<'_>,
+    req: &Value,
+    matches_only: bool,
+) -> ChatResult<Vec<String>> {
+    if !s.id.starts_with("agent:") || req["external"] == true || req["recall_tokens"] == 0 {
+        return Ok(Vec::new());
+    }
+    let query: String = req["query"]
+        .as_str()
+        .unwrap_or_default()
+        .chars()
+        .take(512)
+        .collect();
+    let single = query.trim().chars().count() == 1;
+    let mut terms = Vec::new();
+    tokenize(&query, false, |term| {
+        let word = term.to_ascii_lowercase();
+        if terms.len() < 32 && (single || word.chars().count() > 1) && !terms.contains(&word) {
+            terms.push(word);
+        }
+    });
+    let mut stmt = db.prepare(
+        "SELECT n.created,n.sources,n.body,n.sid=?1 AS local
+        FROM study_notes n JOIN sessions origin ON origin.id=n.sid
+        WHERE n.persona=?2 AND (n.sid=?1 OR (?4 AND n.sid LIKE 'agent:%'
+        AND origin.deleted_at IS NULL AND origin.current_persona_id=?2
+        AND origin.study_share_revision=?3))
+        ORDER BY n.rowid DESC",
+    )?;
+    let mut rows = stmt.query(params![s.id, s.persona, s.revision, !terms.is_empty()])?;
+    let mut best = Vec::new();
+    while let Some(row) = rows.next()? {
+        let body = string(row, 2)?;
+        let lower = body.to_ascii_lowercase();
+        let score = terms
+            .iter()
+            .filter(|term| lower.contains(term.as_str()))
+            .count();
+        if score == 0 && (matches_only || !row.get::<_, bool>(3)?) {
+            continue;
+        }
+        let pos = best.partition_point(|(n, _, _, _)| *n >= score);
+        if pos < 5 {
+            let excerpt = snippet(&body, &terms);
+            let source = string(row, 1)?;
+            if best
+                .iter()
+                .any(|(_, _, url, text)| url == &source && text == &excerpt)
+            {
+                continue;
+            }
+            best.insert(pos, (score, string(row, 0)?, source, excerpt));
+            best.truncate(5);
+        }
+        if best.len() == 5 && best[4].0 == terms.len() {
+            break;
+        }
+    }
+    Ok(best
+        .into_iter()
+        .map(|(_, time, url, text)| format!("{time} UTC {url}\n{text}"))
+        .collect())
+}
+
 pub(super) fn recall_tool(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Value> {
     let budget = number(req, "recall_tokens", 800, 0, 4000)?
         .min(number(req, "total_tokens", 12_000, 0, i64::MAX)? / 3) as usize;
-    let mut output = json!({"ok":true,"facts":[],"matches":[]});
+    let mut output = json!({"ok":true,"facts":[],"matches":[],"study_notes":[]});
     if budget == 0 {
         return Ok(output);
     }
@@ -126,6 +251,11 @@ pub(super) fn recall_tool(db: &Connection, s: &Session<'_>, req: &Value) -> Chat
     };
     for body in facts::for_context(db, s, req)? {
         if body.to_lowercase().contains(&keyword) && add("facts", Value::String(body))? {
+            return Ok(output);
+        }
+    }
+    for note in study_notes(db, s, req, true)? {
+        if add("study_notes", Value::String(note))? {
             return Ok(output);
         }
     }

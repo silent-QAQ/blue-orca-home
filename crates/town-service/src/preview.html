@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 小镇地图预览</title>
+<style>
+body{margin:0 auto;padding:1rem;max-width:960px;background:#172b30;color:#f3f4dc;font:16px system-ui}
+canvas{width:100%;height:auto;image-rendering:pixelated;background:#253c41;display:block}
+form{display:flex;align-items:center;flex-wrap:wrap;gap:.65rem;margin:.75rem 0}
+input,button{font:inherit;padding:.35rem}
+</style>
+<h1>AI 小镇地图预览</h1>
+<p>按区块浏览地形。此页面不需要登录，移动角色、社交与经济尚未开放。</p>
+<form id="location">
+<label>X <input id="cx" type="number" min="0" max="83" value="41" required></label>
+<label>Y <input id="cy" type="number" min="0" max="83" value="41" required></label>
+<button>查看区块</button>
+</form>
+<canvas width="960" height="540" id="map" aria-label="小镇像素地图"></canvas>
+<p id="status" role="status"></p>
+<script src="/preview.js" defer></script>
+</html>

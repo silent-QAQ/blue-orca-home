@@ -3,6 +3,8 @@
 mod api;
 mod channel;
 mod lan;
+mod publish;
+mod town;
 mod vault;
 pub use lan::LanServer;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,11 +14,12 @@ use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Extension, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
+use reqwest::{Client as HttpClient, Url};
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -25,7 +28,7 @@ use std::{
     io,
     net::Ipv4Addr,
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
 };
 use tokio::{
     net::TcpListener,
@@ -44,6 +47,7 @@ type ApiResult = Result<Response, (StatusCode, Json<Value>)>;
 
 struct Console {
     secure: bool,
+    local_publish: bool,
     closing: AtomicBool,
     attempts: Mutex<std::collections::VecDeque<Instant>>,
     host: String,
@@ -55,6 +59,7 @@ struct Console {
     unlock: Arc<Semaphore>,
     tasks: Arc<Semaphore>,
     streams: Arc<Semaphore>,
+    town_http: HttpClient,
 }
 
 impl Console {
@@ -74,12 +79,63 @@ struct Login {
     cookie: String,
     csrf: String,
     active: Mutex<HashMap<String, Arc<tokio::sync::Notify>>>,
+    town: Mutex<Option<TownSession>>,
+    town_requests: Semaphore,
+    town_streams: Arc<Semaphore>,
+}
+
+struct PlanKey(Weak<Login>);
+
+impl bo_session::Platform for PlanKey {
+    fn seal(&self, context: Vec<u8>, plaintext: Vec<u8>) -> Option<Vec<u8>> {
+        let login = self.0.upgrade()?;
+        if login.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        bo_session::Platform::seal(&login.vault, context, plaintext)
+    }
+
+    fn decrypt(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>> {
+        let login = self.0.upgrade()?;
+        if login.revoked.load(Ordering::Acquire) {
+            return None;
+        }
+        bo_session::Platform::decrypt(&login.vault, context, envelope)
+    }
+}
+
+fn start_plan_worker(app: App, login: &Arc<Login>) {
+    let weak = Arc::downgrade(login);
+    let dir = app.dir.clone();
+    tokio::spawn(async move {
+        let key = Arc::new(PlanKey(weak.clone()));
+        loop {
+            let Some(owner) = weak.upgrade() else { break };
+            if owner.revoked.load(Ordering::Acquire) {
+                break;
+            }
+            let worker_key = key.clone();
+            let root = dir.clone();
+            let _ = spawn_blocking(move || bo_session::run_due_plan(&root, &*worker_key)).await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+}
+
+#[derive(Clone)]
+struct TownSession {
+    base: String,
+    access_token: String,
+    refresh_token: String,
 }
 
 impl Login {
     fn stop_all(&self) {
         self.revoked.store(true, Ordering::Release);
         self.uploads.clear();
+        if let Ok(mut town) = self.town.lock() {
+            town.take();
+        }
         if let Ok(turns) = self.active.lock() {
             for cancel in turns.values() {
                 cancel.notify_one();
@@ -100,7 +156,9 @@ fn decode<T: DeserializeOwned>(body: &Bytes) -> Result<T, (StatusCode, Json<Valu
     serde_json::from_slice(body).map_err(|_| invalid(INVALID))
 }
 
-fn same_site(headers: &HeaderMap, method: &Method, app: &Console) -> bool {
+fn same_site(req: &Request, app: &Console) -> bool {
+    let headers = req.headers();
+    let method = req.method();
     let hosts = headers.get_all(header::HOST);
     let mut hosts = hosts.iter();
     let origins = headers.get_all(header::ORIGIN);
@@ -116,17 +174,25 @@ fn same_site(headers: &HeaderMap, method: &Method, app: &Console) -> bool {
         return false;
     }
     method != Method::POST
-        || headers
-            .get(header::CONTENT_TYPE)
-            .is_some_and(|v| v == "application/json")
+        || headers.get(header::CONTENT_TYPE).is_some_and(|v| {
+            if town::is_upload(req) {
+                v == "application/octet-stream"
+            } else {
+                v == "application/json"
+            }
+        })
 }
 
+#[path = "../../town-service/src/game/assets.rs"]
+mod town_assets;
+
 async fn protect(State(app): State<App>, req: Request, next: Next) -> Response {
+    let town_frame = req.uri().path() == "/town";
     let mut res = if app.closing.load(Ordering::Acquire) {
         error(StatusCode::SERVICE_UNAVAILABLE, "服务正在关闭").into_response()
-    } else if req.uri().authority().is_some() || !same_site(req.headers(), req.method(), &app) {
+    } else if req.uri().authority().is_some() || !same_site(&req, &app) {
         error(StatusCode::FORBIDDEN, "仅允许控制台同源请求").into_response()
-    } else if app.secure && req.method() == Method::POST {
+    } else if app.secure && req.method() == Method::POST && !town::is_upload(&req) {
         // Limit slow uploads independently of long-running model requests.
         let (parts, body) = req.into_parts();
         match tokio::time::timeout(
@@ -144,7 +210,15 @@ async fn protect(State(app): State<App>, req: Request, next: Next) -> Response {
     };
     let h = res.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    h.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; media-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"));
+    let policy = if town_frame {
+        "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"
+    } else {
+        "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; media-src blob:; base-uri 'none'; form-action 'none'; frame-src 'self'; frame-ancestors 'none'"
+    };
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(policy),
+    );
     h.insert(
         header::REFERRER_POLICY,
         HeaderValue::from_static("same-origin"),
@@ -254,11 +328,255 @@ async fn unlock(State(app): State<App>, body: Bytes) -> ApiResult {
         cookie,
         csrf,
         active: Mutex::default(),
+        town: Mutex::default(),
+        town_requests: Semaphore::new(1),
+        town_streams: Arc::new(Semaphore::new(2)),
     });
+    start_plan_worker(app.clone(), &login);
     change_login(app, None, Some(login))
         .await
         .map_err(invalid)?;
     Ok(response)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TownProxyInput {
+    op: String,
+    base: Option<String>,
+    email: Option<String>,
+    password: Option<String>,
+    path: Option<String>,
+    payload: Option<Value>,
+}
+
+fn town_base(raw: &str) -> Result<Url, Failure> {
+    let url = Url::parse(raw.trim()).map_err(|_| "小镇服务地址无效")?;
+    if !(url.scheme() == "https" || url.scheme() == "http" && url.host_str() == Some("127.0.0.1"))
+        || url.path() != "/"
+        || url.username() != ""
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err("小镇服务地址必须使用 HTTPS 或本机地址");
+    }
+    Ok(url)
+}
+
+fn town_chunk(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/v1/worlds/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    let Some(world) = parts.next() else {
+        return false;
+    };
+    let coord = |s: &str| s.parse::<u8>().is_ok_and(|v| v < 84 && s == v.to_string());
+    !world.is_empty()
+        && world
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        && parts.next() == Some("chunks")
+        && parts.next().is_some_and(coord)
+        && parts.next().is_some_and(coord)
+        && parts.next().is_none()
+}
+
+fn town_path(path: &str) -> Result<(), Failure> {
+    let allowed = path == "/api/v1/me"
+        || path == "/api/v1/game/state"
+        || path == "/api/v1/coop"
+        || path == "/api/v1/market"
+        || path
+            .strip_prefix("/api/v1/market?before=")
+            .is_some_and(|s| s.parse::<u64>().is_ok())
+        || town_chunk(path)
+        || path == "/api/v1/social"
+        || path.starts_with("/api/v1/social?")
+        || path.strip_prefix("/api/v1/community/").is_some_and(|s| {
+            matches!(
+                s,
+                "guild" | "calendar" | "forum" | "school" | "daily" | "council" | "admin"
+            )
+        })
+        || path
+            .strip_prefix("/api/v1/game/home/")
+            .is_some_and(|s| matches!(s, "-1" | "0" | "1" | "2" | "3"))
+        || path == "/api/v1/game/join"
+        || path == "/api/v1/game/action"
+        || path == "/api/v1/auth/logout";
+    if path.len() > 2048 || !allowed {
+        return Err("小镇代理路径不允许");
+    }
+    Ok(())
+}
+
+async fn town_response(response: reqwest::Response) -> ApiResult {
+    let status =
+        StatusCode::from_u16(response.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+    let body = response
+        .json::<Value>()
+        .await
+        .unwrap_or_else(|_| json!({"message":"小镇服务返回了无效响应"}));
+    if !status.is_success() {
+        return Err((status, Json(body)));
+    }
+    Ok(Json(body).into_response())
+}
+
+async fn town_proxy(
+    State(app): State<App>,
+    Extension(login): Extension<Arc<Login>>,
+    body: Bytes,
+) -> ApiResult {
+    let input: TownProxyInput = decode(&body)?;
+    if input.op == "live" {
+        return town::live(login).await;
+    }
+    town_proxy_inner(app, login, input, None).await
+}
+
+async fn town_proxy_inner(
+    app: App,
+    login: Arc<Login>,
+    input: TownProxyInput,
+    file: Option<Bytes>,
+) -> ApiResult {
+    // The login owns one rotating refresh token. Never issue competing rotations.
+    let _permit = login
+        .town_requests
+        .acquire()
+        .await
+        .map_err(|_| invalid(BUSY))?;
+    if login.revoked.load(Ordering::Acquire) {
+        return Err(error(StatusCode::UNAUTHORIZED, "请重新解锁控制台"));
+    }
+    match input.op.as_str() {
+        "login" => {
+            let base = town_base(
+                input
+                    .base
+                    .as_deref()
+                    .ok_or_else(|| invalid("请填写小镇服务地址"))?,
+            )
+            .map_err(invalid)?;
+            let email = input.email.ok_or_else(|| invalid("请填写邮箱"))?;
+            let password = input.password.ok_or_else(|| invalid("请填写密码"))?;
+            let response = app
+                .town_http
+                .post(
+                    base.join("api/v1/auth/login")
+                        .map_err(|_| invalid("小镇服务地址无效"))?,
+                )
+                .json(&json!({"email":email,"password":password}))
+                .send()
+                .await
+                .map_err(|_| error(StatusCode::BAD_GATEWAY, "无法连接小镇服务"))?;
+            let status = response.status();
+            let value = response
+                .json::<Value>()
+                .await
+                .map_err(|_| error(StatusCode::BAD_GATEWAY, "小镇服务返回了无效响应"))?;
+            if !status.is_success() {
+                return Err((
+                    StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+                    Json(value),
+                ));
+            }
+            let access = value["access_token"]
+                .as_str()
+                .ok_or_else(|| invalid("小镇登录响应缺少访问令牌"))?;
+            let refresh = value["refresh_token"]
+                .as_str()
+                .ok_or_else(|| invalid("小镇登录响应缺少刷新令牌"))?;
+            *login.town.lock().map_err(|_| invalid(BUSY))? = Some(TownSession {
+                base: base.to_string(),
+                access_token: access.to_owned(),
+                refresh_token: refresh.to_owned(),
+            });
+            Ok(Json(json!({"ok":true,"resident_id":value["resident_id"]})).into_response())
+        }
+        "logout" => {
+            *login.town.lock().map_err(|_| invalid(BUSY))? = None;
+            Ok(Json(json!({"ok":true})).into_response())
+        }
+        "request" => {
+            let path = input.path.ok_or_else(|| invalid("请选择小镇接口"))?;
+            if file.is_none() {
+                town_path(&path).map_err(invalid)?;
+            }
+            let payload = input.payload.unwrap_or(Value::Null);
+            let mut town = login
+                .town
+                .lock()
+                .map_err(|_| invalid(BUSY))?
+                .clone()
+                .ok_or_else(|| invalid("请先登录小镇"))?;
+            let url = town_base(&town.base)
+                .map_err(invalid)?
+                .join(&path)
+                .map_err(|_| invalid("小镇接口路径无效"))?;
+            let request = |access: &str| {
+                let http = &app.town_http;
+                let req = match &file {
+                    Some(bytes) if !bytes.is_empty() => http
+                        .post(url.clone())
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(bytes.clone()),
+                    _ if payload.is_null() => http.get(url.clone()),
+                    _ => http.post(url.clone()).json(&payload),
+                };
+                req.bearer_auth(access)
+            };
+            let mut result = request(&town.access_token)
+                .send()
+                .await
+                .map_err(|_| error(StatusCode::BAD_GATEWAY, "无法连接小镇服务"))?;
+            if result.status() == StatusCode::UNAUTHORIZED && !town.refresh_token.is_empty() {
+                let refresh = app
+                    .town_http
+                    .post(
+                        town_base(&town.base)
+                            .map_err(invalid)?
+                            .join("api/v1/auth/refresh")
+                            .map_err(|_| invalid("小镇服务地址无效"))?,
+                    )
+                    .json(&json!({"refresh_token":town.refresh_token}))
+                    .send()
+                    .await
+                    .map_err(|_| error(StatusCode::BAD_GATEWAY, "无法刷新小镇令牌"))?;
+                if refresh.status().is_success() {
+                    let value = refresh
+                        .json::<Value>()
+                        .await
+                        .map_err(|_| error(StatusCode::BAD_GATEWAY, "小镇刷新响应无效"))?;
+                    town.access_token = value["access_token"]
+                        .as_str()
+                        .ok_or_else(|| invalid("小镇刷新响应缺少访问令牌"))?
+                        .to_owned();
+                    town.refresh_token = value["refresh_token"]
+                        .as_str()
+                        .ok_or_else(|| invalid("小镇刷新响应缺少刷新令牌"))?
+                        .to_owned();
+                    *login.town.lock().map_err(|_| invalid(BUSY))? = Some(town.clone());
+                    result = request(&town.access_token)
+                        .send()
+                        .await
+                        .map_err(|_| error(StatusCode::BAD_GATEWAY, "无法连接小镇服务"))?;
+                } else if refresh.status() == StatusCode::UNAUTHORIZED {
+                    *login.town.lock().map_err(|_| invalid(BUSY))? = None;
+                } else {
+                    return Err(error(StatusCode::BAD_GATEWAY, "小镇续期暂时不可用"));
+                }
+            }
+            if result.status().is_success() && file.is_some_and(|data| data.is_empty()) {
+                return town::download(result).await;
+            }
+            town_response(result).await
+        }
+        _ => Err(invalid("小镇代理操作无效")),
+    }
 }
 
 async fn change_login(
@@ -360,7 +678,11 @@ async fn command(
     body: Bytes,
 ) -> ApiResult {
     let command: api::Command = decode(&body)?;
+    if !command.allowed_on(app.local_publish) {
+        return Err(invalid("请在本机控制台发布"));
+    }
     let dir = app.dir.clone();
+    let local_publish = app.local_publish;
     work(app, move || {
         if login.revoked.load(Ordering::Acquire) {
             return Err("请重新解锁控制台");
@@ -370,7 +692,7 @@ async fn command(
         {
             return Err("本轮已结束，补充内容仍保留在输入框");
         }
-        command.run(&dir, &login.vault, &login.uploads)
+        command.run(&dir, &login.vault, &login.uploads, local_publish)
     })
     .await
 }
@@ -547,6 +869,7 @@ fn console(address: std::net::SocketAddr, dir: PathBuf, secure: bool) -> (Router
     };
     let state = Arc::new(Console {
         secure,
+        local_publish: address.ip().is_loopback() && !secure,
         closing: AtomicBool::new(false),
         attempts: Mutex::default(),
         origin: format!("{scheme}://{host}"),
@@ -558,10 +881,18 @@ fn console(address: std::net::SocketAddr, dir: PathBuf, secure: bool) -> (Router
         unlock: Arc::new(Semaphore::new(1)),
         tasks: Arc::new(Semaphore::new(8)),
         streams: Arc::new(Semaphore::new(4)),
+        town_http: HttpClient::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .expect("town HTTP client"),
     });
     let app = Router::new()
         .route("/api/channel", post(onebot))
         .route("/api/command", post(command))
+        .route("/api/town", post(town_proxy))
+        .route("/api/town/files/{id}", get(town::file).post(town::file))
         .route("/api/connections", post(connections))
         .route("/api/chat", post(chat))
         .route("/api/stop", post(stop))
@@ -582,6 +913,7 @@ fn console(address: std::net::SocketAddr, dir: PathBuf, secure: bool) -> (Router
         )
         .route("/api/unlock", post(unlock))
         .route("/", get(|| async { Html(include_str!("index.html")) }))
+        .merge(town_assets::routes("/town"))
         .route(
             "/console.css",
             get(|| async {

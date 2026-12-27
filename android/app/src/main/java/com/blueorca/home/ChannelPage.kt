@@ -33,6 +33,7 @@ internal fun ChannelPage(home: HomeRuntime, back: () -> Unit) {
     var token by remember { mutableStateOf("") }
     var users by remember { mutableStateOf("") }
     var groups by remember { mutableStateOf("") }
+    var groupNames by remember { mutableStateOf("") }
     var replyGroups by remember { mutableStateOf(false) }
     var voiceReplies by remember { mutableStateOf(false) }
     val running = snapshot.optBoolean("running")
@@ -111,6 +112,8 @@ internal fun ChannelPage(home: HomeRuntime, back: () -> Unit) {
                     Switch(checked = replyGroups, onCheckedChange = { replyGroups = it })
                 }
                 if (replyGroups) OutlinedTextField(groups, { groups = it }, Modifier.fillMaxWidth(), label = { Text("群号白名单，逗号分隔") })
+                if (replyGroups) OutlinedTextField(groupNames, { groupNames = it }, Modifier.fillMaxWidth(),
+                    label = { Text("点名称呼（选填，逗号分隔）") })
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("本次启动使用语音回复", Modifier.weight(1f))
                     Switch(checked = voiceReplies, enabled = !busy, onCheckedChange = { voiceReplies = it })
@@ -119,7 +122,9 @@ internal fun ChannelPage(home: HomeRuntime, back: () -> Unit) {
                 Button(enabled = !busy && token.isNotBlank() && snapshot.has("running"), modifier = Modifier.fillMaxWidth(), onClick = {
                     submit(JSONObject().put("op", "channel_start").put("voiceReplies", voiceReplies).put("mode", if (reverse) "reverse" else "forward")
                         .put("wsUrl", endpoint.trim()).put("listenPort", port.toIntOrNull() ?: 0).put("accessToken", token)
-                        .put("allowedUsers", channelIds(users)).put("replyGroups", replyGroups).put("groupAllowList", channelIds(groups)))
+                        .put("allowedUsers", channelIds(users)).put("replyGroups", replyGroups).put("groupAllowList", channelIds(groups))
+                        .put("groupMentionNames", org.json.JSONArray(if (replyGroups)
+                            groupNames.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() } else emptyList<String>())))
                     voiceReplies = false
                 }) { Text("启动渠道") }
             }

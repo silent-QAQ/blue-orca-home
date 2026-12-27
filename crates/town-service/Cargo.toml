@@ -1,0 +1,33 @@
+[package]
+name = "town-service"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+name = "town_service"
+path = "src/lib.rs"
+
+[[bin]]
+name = "town-service"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "json", "ws", "query"] }
+argon2 = { version = "0.5", features = ["zeroize"] }
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tokio = { workspace = true, features = ["macros", "net", "sync"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+lettre = { version = "0.11", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"] }
+
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+deadpool-postgres = "0.14"
+rusty-s3 = { version = "0.10.2", default-features = false, features = ["rustcrypto"] } # BSD-2-Clause
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] } # MIT OR Apache-2.0
+
+[dev-dependencies]
+tempfile = "3"

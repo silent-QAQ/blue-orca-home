@@ -1,5 +1,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
-use image::{ImageFormat, ImageReader, Limits};
+use image::{
+    AnimationDecoder, ImageDecoder, ImageFormat, ImageReader, Limits, codecs::gif::GifDecoder,
+};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -38,7 +40,8 @@ fn image_type(bytes: &[u8], declared: &str) -> Result<(&'static str, &'static st
         ImageFormat::Png => ("png", "image/png"),
         ImageFormat::Jpeg => ("jpg", "image/jpeg"),
         ImageFormat::WebP => ("webp", "image/webp"),
-        _ => return Err("只支持 PNG、JPEG、WebP 图片".into()),
+        ImageFormat::Gif => ("gif", "image/gif"),
+        _ => return Err("只支持 PNG、JPEG、WebP、GIF 图片".into()),
     };
     let mime = declared.split(';').next().unwrap_or_default().trim();
     if !(mime.is_empty()
@@ -58,6 +61,28 @@ fn image_type(bytes: &[u8], declared: &str) -> Result<(&'static str, &'static st
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(64 * MIB as u64);
+    if format == ImageFormat::Gif {
+        if !bytes.ends_with(b";") {
+            return Err(BAD.into());
+        }
+        let mut decoder = GifDecoder::new(Cursor::new(bytes)).map_err(|_| BAD)?;
+        decoder.set_limits(limits).map_err(|_| BAD)?;
+        let max_frames = (32_000_000 / (u64::from(w) * u64::from(h))).min(300) as usize;
+        let mut frames = decoder.into_frames();
+        frames.next().ok_or(BAD)?.map_err(|_| BAD)?;
+        for _ in 1..max_frames {
+            match frames.next() {
+                Some(frame) => {
+                    frame.map_err(|_| BAD)?;
+                }
+                None => return Ok(info),
+            }
+        }
+        if frames.next().is_some() {
+            return Err("GIF 帧数或总像素数超限".into());
+        }
+        return Ok(info);
+    }
     let mut r = reader();
     r.limits(limits);
     r.decode().map_err(|_| BAD)?;
@@ -85,7 +110,7 @@ fn allowed(id: &str) -> Result<(&str, &str, &str), String> {
     let supported = if kind == "voice" {
         matches!(ext, "wav" | "mp3" | "ogg")
     } else {
-        matches!(ext, "png" | "jpg" | "jpeg" | "webp")
+        matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
     };
     if !token(stem) || !supported {
         return Err(INVALID.into());
@@ -114,6 +139,10 @@ fn directory(dir: &Path, folder: &str, create: bool) -> Result<PathBuf, String> 
     }
     Ok(path)
 }
+pub fn sticker_bytes(dir: &Path, id: &str) -> Result<Vec<u8>, String> {
+    bytes_of(dir, id, true).map(|(bytes, _)| bytes)
+}
+
 fn bytes_of(dir: &Path, id: &str, image_only: bool) -> Result<(Vec<u8>, &'static str), String> {
     let (folder, kind, _) = allowed(id)?;
     if image_only && kind == "voice" {
@@ -261,7 +290,7 @@ pub(crate) fn save_image(
     };
     save(dir, &folder, ext, bytes)
 }
-fn audio_type(b: &[u8]) -> Result<(&'static str, &'static str), String> {
+pub(crate) fn audio_type(b: &[u8]) -> Result<(&'static str, &'static str), String> {
     if b.len() <= 12 || b.len() > AUDIO {
         return Err("音频为空或超过 12 MiB".into());
     }
@@ -287,7 +316,31 @@ fn part(bytes: &[u8], mime: &str) -> Value {
     json!({"type":"image_url","image_url":{"url":format!("data:{mime};base64,{}",STANDARD.encode(bytes))}})
 }
 pub(crate) fn remote_part(bytes: &[u8], declared: &str) -> Result<Value, String> {
-    Ok(part(bytes, image_type(bytes, declared)?.1))
+    let (bytes, mime) = vision_bytes(bytes, image_type(bytes, declared)?.1)?;
+    Ok(part(&bytes, mime))
+}
+
+fn vision_bytes<'a>(
+    bytes: &'a [u8],
+    mime: &'static str,
+) -> Result<(std::borrow::Cow<'a, [u8]>, &'static str), String> {
+    if mime != "image/gif" {
+        return Ok((bytes.into(), mime));
+    }
+    let mut reader = ImageReader::with_format(Cursor::new(bytes), ImageFormat::Gif);
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(64 * MIB as u64);
+    reader.limits(limits);
+    let first = reader.decode().map_err(|_| "无法读取 GIF 首帧")?;
+    let mut png = Cursor::new(Vec::new());
+    first
+        .write_to(&mut png, ImageFormat::Png)
+        .map_err(|_| "无法转换 GIF 首帧")?;
+    let png = png.into_inner();
+    if png.len() > IMAGE {
+        return Err("GIF 首帧转换后超过 4 MiB".into());
+    }
+    Ok((png.into(), "image/png"))
 }
 /// Resolve only current-turn IDs on a blocking worker. Persist markers, never this result.
 pub fn image_parts(dir: &Path, ids: &[String]) -> Result<Vec<Value>, String> {
@@ -298,6 +351,7 @@ pub fn image_parts(dir: &Path, ids: &[String]) -> Result<Vec<Value>, String> {
     let mut parts = Vec::with_capacity(ids.len());
     for id in ids {
         let (bytes, mime) = bytes_of(dir, id, true)?;
+        let (bytes, mime) = vision_bytes(&bytes, mime)?;
         total += bytes.len();
         if total > 16 * MIB {
             return Err("每轮图片合计不能超过 16 MiB".into());

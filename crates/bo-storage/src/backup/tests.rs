@@ -15,6 +15,79 @@ fn write(root: &Path, name: &str, bytes: impl AsRef<[u8]>) {
 }
 
 #[test]
+fn restored_image_description_remains_available_for_recall() {
+    use crate::chat::command;
+    let from = tempdir().unwrap();
+    let to = tempdir().unwrap();
+    for dir in [from.path(), to.path()] {
+        crate::initialize(dir).unwrap();
+    }
+    let snapshot = command(from.path(), &json!({"op":"snapshot"})).unwrap();
+    let session = &snapshot["sessions"][0]["id"];
+    command(from.path(), &json!({"op":"commit","session_id":session,"persona_id":"default",
+        "turn_id":"photo","user":"这张好看吗","assistant":"可以当头像","reasoning":"","has_image":true,
+        "image_description":"蓝色书包放在木桌旁"})).unwrap();
+    run(from.path(), "backup_export", None, &[]).unwrap();
+    fs::copy(from.path().join(EXPORT), to.path().join(IMPORT)).unwrap();
+    run(to.path(), "backup_restore", None, &[]).unwrap();
+    let context = command(
+        to.path(),
+        &json!({"op":"context","session_id":session,
+        "query":"还记得蓝色书包的照片吗","recall_tokens":800}),
+    )
+    .unwrap();
+    assert!(
+        context["identity"]["image_memory"]
+            .as_str()
+            .unwrap()
+            .contains("当时的识图描述：蓝色书包放在木桌旁")
+    );
+}
+
+#[test]
+fn restore_v8_does_not_reintroduce_the_managed_relay() {
+    use sha2::{Digest, Sha256};
+
+    let root = tempdir().unwrap();
+    let dir = root.path();
+    crate::initialize(dir).unwrap();
+    let db = crate::open(dir).unwrap();
+    let policy = crate::chat::memory::portable(&db).unwrap();
+    let records = [
+        json!(["blue-orca-home", 1, 8, 1]),
+        json!([
+            "providers",
+            "dafeiyu_account",
+            "relay",
+            "openai-compatible",
+            "https://api.dafeiyu.bond/v1",
+            60,
+            1,
+            "t",
+            "t"
+        ]),
+        json!(["models", "m", "dafeiyu_account", "mock"]),
+        json!(["model_bindings", "chat", "m", 0]),
+        json!(["personas", "default", "default", "", 1]),
+        json!(["sessions", "s", "history", "t", "t", "default", null, 0]),
+        json!(["memory_policy", policy]),
+    ];
+    let body: String = records.iter().map(|row| format!("{row},\n")).collect();
+    let digest = format!("{:x}", Sha256::digest(body.as_bytes()));
+    write(
+        dir,
+        IMPORT,
+        format!("[\n{body}{}\n]\n", json!(["end", digest])),
+    );
+    let counts = run(dir, "backup_restore", None, &[]).unwrap();
+    for name in ["providers", "models", "model_bindings"] {
+        assert_eq!(counts[name], 0);
+    }
+    assert!(crate::providers::list(dir).unwrap().is_empty());
+    assert_eq!(title(dir), "history");
+}
+
+#[test]
 fn restore_intersects_rules_and_roundtrips_only_portable_model_settings() {
     use crate::chat::command;
     let from = tempdir().unwrap();

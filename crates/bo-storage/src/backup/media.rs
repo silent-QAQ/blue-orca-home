@@ -20,7 +20,7 @@ pub(super) fn limit(id: &str) -> Result<u64> {
         return Ok(12 * 1024 * 1024);
     }
     if (folder == GENERATED || folder.strip_prefix("media/uploads/").is_some_and(token))
-        && matches!(ext, "png" | "jpg" | "jpeg" | "webp")
+        && matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
     {
         return Ok(4 * 1024 * 1024);
     }
@@ -40,6 +40,11 @@ pub(super) fn validate(id: &str, b: &[u8]) -> Result<()> {
         }
         "jpg" | "jpeg" => b.starts_with(b"\xff\xd8\xff") && b.ends_with(b"\xff\xd9"),
         "webp" => b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP") && b.len() >= 20,
+        "gif" => {
+            (b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a"))
+                && b.len() >= 14
+                && b.ends_with(b";")
+        }
         "wav" => {
             b.starts_with(b"RIFF")
                 && b.get(8..12) == Some(b"WAVE")

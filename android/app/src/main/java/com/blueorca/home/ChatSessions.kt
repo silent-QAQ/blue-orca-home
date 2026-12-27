@@ -16,8 +16,8 @@ import androidx.compose.ui.unit.dp
 import org.json.JSONObject
 
 @Composable
-internal fun ChatSessions(store: ChatStore, data: ChatSnapshot, selected: String?, open: (String) -> Unit) {
-    var tab by remember { mutableIntStateOf(0) }
+internal fun ChatSessions(store: ChatStore, data: ChatSnapshot, selected: String?, showPersonas: Boolean, open: (String) -> Unit) {
+    var tab by remember(showPersonas) { mutableIntStateOf(if (showPersonas) 1 else 0) }
     var session by remember { mutableStateOf<ChatSession?>(null) }
     var persona by remember { mutableStateOf<ChatPersona?>(null) }
     var trash by remember { mutableStateOf<ChatSession?>(null) }
@@ -119,7 +119,7 @@ internal fun ChatSessions(store: ChatStore, data: ChatSnapshot, selected: String
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(row.title, Modifier.weight(1f))
                                 TextButton(onClick = { store.save(chatRequest("restore", "session_id" to row.id)) {
-                                    open(row.id)
+                                    if (!row.id.startsWith("agent:") && !row.id.startsWith("design:")) open(row.id)
                                 } }, enabled = enabled) { Text("恢复会话") }
                             }
                         }

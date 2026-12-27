@@ -1,0 +1,21 @@
+{
+  "spec": "4.2",
+  "status": "proposal",
+  "crops": [
+    {"id":0, "name":"水稻", "wet":true,  "seed_coins":6,  "grow_minutes":45,  "sell_coins":16, "shelf_hours":24},
+    {"id":1, "name":"小麦", "wet":false, "seed_coins":2,  "grow_minutes":15,  "sell_coins":5,  "shelf_hours":24},
+    {"id":2, "name":"玉米", "wet":false, "seed_coins":4,  "grow_minutes":35,  "sell_coins":11, "shelf_hours":18},
+    {"id":3, "name":"土豆", "wet":false, "seed_coins":5,  "grow_minutes":50,  "sell_coins":15, "shelf_hours":24},
+    {"id":4, "name":"胡萝卜", "wet":false, "seed_coins":3,  "grow_minutes":25,  "sell_coins":8,  "shelf_hours":12},
+    {"id":5, "name":"卷心菜", "wet":false, "seed_coins":6,  "grow_minutes":60,  "sell_coins":18, "shelf_hours":12},
+    {"id":6, "name":"西红柿", "wet":false, "seed_coins":7,  "grow_minutes":75,  "sell_coins":22, "shelf_hours":10},
+    {"id":7, "name":"黄瓜", "wet":false, "seed_coins":8,  "grow_minutes":90,  "sell_coins":25, "shelf_hours":10},
+    {"id":8, "name":"辣椒", "wet":false, "seed_coins":9,  "grow_minutes":100, "sell_coins":29, "shelf_hours":18},
+    {"id":9, "name":"大豆", "wet":false, "seed_coins":10, "grow_minutes":120, "sell_coins":34, "shelf_hours":24},
+    {"id":10,"name":"棉花", "wet":false, "seed_coins":12, "grow_minutes":150, "sell_coins":41, "shelf_hours":72},
+    {"id":11,"name":"南瓜", "wet":false, "seed_coins":12, "grow_minutes":180, "sell_coins":47, "shelf_hours":36},
+    {"id":12,"name":"西瓜", "wet":false, "seed_coins":15, "grow_minutes":210, "sell_coins":55, "shelf_hours":12},
+    {"id":13,"name":"草莓", "wet":false, "seed_coins":16, "grow_minutes":240, "sell_coins":62, "shelf_hours":8},
+    {"id":14,"name":"甘蔗", "wet":true,  "seed_coins":20, "grow_minutes":300, "sell_coins":78, "shelf_hours":36}
+  ]
+}

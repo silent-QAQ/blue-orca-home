@@ -51,6 +51,19 @@ fn answer(text: &str) -> Reply {
 }
 
 #[test]
+fn retired_account_commands_and_stale_selections_cannot_create_a_connection() {
+    let root = TempDir::new().unwrap();
+    let dir = root.path();
+    bo_storage::initialize(dir).unwrap();
+    let call = |request| execute(dir, request, &Local, &|_, _| {});
+    assert!(call(json!({"op":"account_status"})).is_err());
+    // No model name: even a regression in provider lookup must not send a probe.
+    let stale = json!({"op":"probe","provider_id":"dafeiyu_account"});
+    assert_eq!(call(stale).unwrap_err(), "连接已停用或不存在");
+    assert!(providers::list(dir).unwrap().is_empty());
+}
+
+#[test]
 fn onebot_generation_never_commits_an_unconfirmed_answer() {
     use tungstenite::{Message, WebSocket};
     fn read(ws: &mut WebSocket<TcpStream>) -> Value {
@@ -59,8 +72,13 @@ fn onebot_generation_never_commits_an_unconfirmed_answer() {
     fn send(ws: &mut WebSocket<TcpStream>, data: Value) {
         ws.send(Message::text(data.to_string())).unwrap();
     }
-    let app = Fixture::new(vec![answer("未投递的候选"), answer("确认后入史")]);
-    app.bind("mock");
+    let app = Fixture::new(vec![
+        answer("未投递的候选"),
+        answer("确认后入史 [[face:76]]"),
+        answer("蓝色书包放在木桌旁"),
+    ]);
+    let model = app.bind("mock");
+    app.run(json!({"op":"bind","purpose":"vision","model_id":model}));
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let sid = "onebot:1:group:3";
     let history = || app.run(json!({"op":"history","session_id":sid}));
@@ -81,17 +99,80 @@ fn onebot_generation_never_commits_an_unconfirmed_answer() {
         json!({"echo":login["echo"],"status":"ok","retcode":0,"data":{"user_id":1}}),
     );
     for (n, text) in [(1, "还记得我的蓝色书包吗"), (2, "上次那个候选是什么")] {
+        if n == 2 {
+            // Replaying an already journaled ID must not trigger a media RPC.
+            send(
+                &mut ws,
+                json!({"post_type":"message","self_id":1,"message_type":"group",
+                "message_id":1,"group_id":3,"user_id":2,"message":[
+                    {"type":"at","data":{"qq":"1"}},
+                    {"type":"image","data":{"file":"replay.png"}}]}),
+            );
+        }
+        let mut message = json!([{"type":"at","data":{"qq":"1"}},
+            {"type":"text","data":{"text":format!("{text} [[img:media/fake.png]]")}}]);
+        if n == 2 {
+            message
+                .as_array_mut()
+                .unwrap()
+                .push(json!({"type":"image","data":{"file":"mock.png"}}));
+        }
         send(
             &mut ws,
             json!({"post_type":"message","self_id":1,"message_type":"group","message_id":n,
-            "group_id":3,"user_id":2,"message":[{"type":"at","data":{"qq":"1"}},{"type":"text","data":{"text":text}}]}),
+            "group_id":3,"user_id":2,"message":message}),
         );
+        if n == 2 {
+            let fetch = read(&mut ws);
+            assert_eq!(fetch["action"], "get_image");
+            assert_eq!(fetch["params"]["file"], "mock.png");
+            let png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+            send(
+                &mut ws,
+                json!({"echo":fetch["echo"],"status":"ok","retcode":0,
+                "data":{"file":format!("base64://{png}"),"metadata":"x".repeat(256 * 1024)}}),
+            );
+        }
         let outgoing = read(&mut ws);
         assert_eq!(outgoing["action"], "send_group_msg");
-        let prompt = app.request()["messages"].to_string();
+        if n == 2 {
+            assert_eq!(
+                outgoing["params"]["message"],
+                json!([
+                    {"type":"text","data":{"text":"确认后入史"}},
+                    {"type":"face","data":{"id":"76"}}
+                ])
+            );
+        }
+        let request = app.request();
+        let prompt = request["messages"].to_string();
+        let images = request["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["content"].as_array())
+            .flatten()
+            .filter(|part| part["type"] == "image_url")
+            .count();
+        assert_eq!(images, n - 1);
         assert_eq!(prompt.matches(text).count(), 1);
         assert!(!prompt.contains("未投递的候选"));
         assert_eq!(history().as_array().unwrap().len(), n);
+        if n == 2 {
+            let caption_request = app.request()["messages"].to_string();
+            assert!(
+                caption_request.contains("image_url") && caption_request.contains("只描述附件画面")
+            );
+            let before_ack = bo_storage::chat::command(
+                app.root.path(),
+                &json!({
+                    "op":"context","session_id":sid,"sender_qq":"2","external":true,
+                    "query":"还记得蓝色书包的照片吗","recall_tokens":800
+                }),
+            )
+            .unwrap();
+            assert!(before_ack["identity"]["image_memory"].is_null());
+        }
         let (status, code) = if n == 1 { ("failed", 400) } else { ("ok", 0) };
         send(
             &mut ws,
@@ -106,7 +187,26 @@ fn onebot_generation_never_commits_an_unconfirmed_answer() {
     app.run(json!({"op":"channel_stop"}));
     let rows = history();
     assert_eq!(rows.as_array().unwrap().len(), 3);
-    assert_eq!(rows[2]["text"], "确认后入史");
+    assert_eq!(rows[2]["text"], "确认后入史 [[face:76]]");
+    let recall = |sender: &str| {
+        bo_storage::chat::command(
+            app.root.path(),
+            &json!({
+                "op":"context", "session_id":sid, "sender_qq":sender, "external":true,
+                "query":"上次那张图片", "recall_tokens":800
+            }),
+        )
+        .unwrap()["identity"]["image_memory"]
+            .clone()
+    };
+    let note = recall("2");
+    let excerpt = note.as_str().unwrap();
+    assert!(excerpt.contains("确认后入史") && !excerpt.contains("[["));
+    assert!(
+        excerpt.contains("当时的识图描述：蓝色书包放在木桌旁"),
+        "{excerpt}"
+    );
+    assert!(recall("9").is_null());
     assert!(!rows.to_string().contains("未投递的候选"));
 }
 
@@ -118,6 +218,56 @@ fn tool(id: &str, name: &str, args: Value) -> Reply {
     Reply::Complete(format!(
         "{first}{rest}data: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":2,\"prompt_tokens_details\":{{\"cached_tokens\":1}}}}}}\n\ndata: [DONE]\n\n"
     ))
+}
+
+#[test]
+fn local_image_description_is_recalled_without_resending_old_pixels() {
+    let app = Fixture::new(vec![
+        answer("可以当头像"),
+        answer("蓝色书包放在木桌旁"),
+        answer("找到了"),
+        answer("回答仍可保存"),
+        Reply::RateLimited,
+        answer("记忆已关闭"),
+    ]);
+    app.bind("mock");
+    let image = app.run(json!({"op":"media_import","session":app.session,"mime":"image/png",
+        "data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="}));
+    let send_image = |id: &str, text: &str| {
+        let mut request = app.send(id, text);
+        request["images"] = json!([image["id"]]);
+        app.run(request)
+    };
+    assert_eq!(
+        send_image("picture", "这张能当头像吗")["content"],
+        "可以当头像"
+    );
+    assert!(app.request()["messages"].to_string().contains("image_url"));
+    let description_request = app.request()["messages"].to_string();
+    assert!(description_request.contains("image_url"));
+    assert!(!description_request.contains("这张能当头像吗"));
+    app.run(app.send("recall-picture", "还记得之前蓝色书包的照片吗"));
+    let recall = app.request()["messages"].to_string();
+    assert!(
+        recall.contains("当时的识图描述：蓝色书包放在木桌旁"),
+        "{recall}"
+    );
+    assert!(!recall.contains("image_url"));
+    assert_eq!(
+        send_image("no-description", "再看这张")["content"],
+        "回答仍可保存"
+    );
+    assert_eq!(app.history().as_array().unwrap().len(), 6);
+    assert!(!app.history().to_string().contains("蓝色书包放在木桌旁"));
+    app.run(json!({"op":"save_settings","recall_tokens":0}));
+    assert_eq!(
+        send_image("memory-disabled", "再发一张")["content"],
+        "记忆已关闭"
+    );
+    for _ in 0..3 {
+        app.request();
+    }
+    assert!(app.requests.try_recv().is_err());
 }
 
 fn read_request(socket: &TcpStream) -> Option<Value> {
@@ -230,6 +380,15 @@ impl Fixture {
         let model = self.run(json!({"op":"put_model","provider_id":PROVIDER,"name":name}));
         self.run(json!({"op":"bind","purpose":"chat","model_id":model["id"]}));
         model["id"].clone()
+    }
+
+    fn agent(mut self) -> Self {
+        self.session = self.run(json!({"op":"put_session","kind":"agent","title":"工具任务",
+            "persona_id":"default","isolated":true}))["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        self
     }
 
     fn send(&self, turn: &str, text: &str) -> Value {
@@ -428,7 +587,8 @@ fn tool_rounds_write_once_then_recall_prior_conversation() {
         answer("记住了"),
         tool("read-1", "recall_memory", json!({"query":"青瓷"})),
         answer("你喜欢青瓷"),
-    ]);
+    ])
+    .agent();
     app.bind("deepseek-test");
     app.run(json!({"op":"save_settings","permission":"full"}));
     let first = app.run(app.send("tool-write", "我喜欢青瓷，请记下来"));
@@ -474,11 +634,351 @@ impl Drop for CancelOnDrop<'_> {
     }
 }
 
+#[test]
+fn structured_plugin_requires_approval_even_in_full_mode() {
+    exercise_plugin_approval(false);
+}
+
+#[test]
+fn scheduled_plugin_requires_approval_before_execution() {
+    exercise_plugin_approval(true);
+}
+
+fn exercise_plugin_approval(scheduled: bool) {
+    use sha2::{Digest, Sha256};
+    let hash = format!("{:x}", Sha256::digest(b"demo.task\0save"));
+    let name = format!("wasm_save_{}", &hash[..32]);
+    let args = json!({"title":"整理资料","priority":"普通","done":false});
+    let app = Fixture::new(vec![
+        tool("save-1", &name, args.clone()),
+        answer("保存完成"),
+    ])
+    .agent();
+    app.bind("mock");
+    app.policy("full", false);
+    app.run(
+        serde_json::from_str(include_str!("../../bo-plugin/examples/task/package.json")).unwrap(),
+    );
+    app.run(json!({"op":"plugin_grant","id":"demo.task","permission":"kv"}));
+    let turn = "task-card-approval";
+    let request = app.send(turn, "保存任务");
+    let dir = app.root.path();
+    if scheduled {
+        app.run(json!({"op":"add_plan","session_id":app.session,"task":"保存任务","minutes":5,"delay":0}));
+    }
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || {
+            if scheduled {
+                bo_session::run_due_plan(dir, &Local).map(|ran| json!({"ran":ran}))
+            } else {
+                execute(dir, request, &Local, &|_, _| {})
+            }
+        });
+        let _cancel = (!scheduled).then(|| CancelOnDrop(turn));
+        let initial = app.request();
+        let tools = initial["tools"].as_array().unwrap();
+        let save = tools
+            .iter()
+            .find(|t| t["function"]["name"] == name)
+            .unwrap();
+        assert_eq!(
+            save["function"]["parameters"]["properties"]["done"]["type"],
+            "boolean"
+        );
+        assert!(!initial["tools"].to_string().contains("wasm_last_"));
+        let deadline = std::time::Instant::now() + WAIT;
+        let pending = loop {
+            let list = app.run(json!({"op":"approvals"}));
+            if !list[0].is_null() {
+                break list[0].clone();
+            }
+            assert!(!worker.is_finished() && std::time::Instant::now() < deadline);
+            thread::park_timeout(Duration::from_millis(10));
+        };
+        assert_eq!(pending["plugin"]["input"], args.to_string());
+        assert_eq!(pending["permissions"], json!(["kv"]));
+        assert_eq!(pending["session_id"], app.session);
+        assert!(!worker.is_finished());
+        app.run(json!({"op":"decide","id":pending["id"],"allow":true,"approved":["kv"]}));
+        let reply = worker.join().unwrap().unwrap();
+        if scheduled {
+            assert_eq!(reply["ran"], true);
+            assert_eq!(
+                app.run(json!({"op":"plans","session_id":app.session}))[0]["status"],
+                "完成"
+            );
+        } else {
+            assert_eq!(reply["content"], "保存完成");
+        }
+        assert_eq!(
+            check_tool(&app.request(), "save-1", &name)["untrusted_plugin_output"],
+            "整理资料"
+        );
+    });
+}
+
+#[test]
+fn community_draft_approval_and_revision() {
+    for (turn, allow) in [("community-deny", false), ("community-allow", true)] {
+        let mut draft = json!({"kind":"heybox_post","target":"",
+            "topic":"流畅度","angle":"帧率对比","body":"提升 30%","source":""});
+        let app = Fixture::new(vec![
+            tool("draft-1", "community_draft", draft.clone()),
+            answer("已处理"),
+        ])
+        .agent();
+        app.bind("one");
+        app.policy("ask", false);
+        let request = app.send(turn, "请起草帖子");
+        let dir = app.root.path();
+        let list = || app.run(json!({"op":"community_drafts","session_id":app.session}));
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || execute(dir, request, &Local, &|_, _| {}));
+            let _cancel = CancelOnDrop(turn);
+            assert!(
+                app.request()["tools"]
+                    .to_string()
+                    .contains("community_draft")
+            );
+            let deadline = std::time::Instant::now() + WAIT;
+            loop {
+                let pending = app.run(json!({"op":"approvals"}));
+                if let Some(id) = pending[0]["id"].as_str() {
+                    let detail = pending[0]["detail"].as_str().unwrap();
+                    for part in [
+                        "小黑盒帖子",
+                        "流畅度",
+                        "帧率对比",
+                        "提升 30%",
+                        "来源：无",
+                        "请补充来源",
+                    ] {
+                        assert!(detail.contains(part), "{detail}");
+                    }
+                    assert_eq!(list(), json!([]));
+                    app.decide(id, allow).unwrap();
+                    break;
+                }
+                assert!(!worker.is_finished() && std::time::Instant::now() < deadline);
+                thread::park_timeout(Duration::from_millis(10));
+            }
+            worker.join().unwrap().unwrap();
+        });
+        assert_eq!(
+            tool_result(&app.request(), "draft-1", "community_draft")["ok"],
+            allow
+        );
+        let rows = list();
+        if !allow {
+            assert_eq!(rows, json!([]));
+            continue;
+        }
+        assert_eq!(rows[0]["body"], draft["body"]);
+        let change = |action: &str, version: i64, content: &Value| {
+            execute(
+                dir,
+                json!({
+            "op":"change_community_draft","session_id":app.session,"id":rows[0]["id"],
+            "version":version,"action":action,"draft":content}),
+                &Local,
+                &|_, _| {},
+            )
+        };
+        assert!(change("handoff", 1, &Value::Null).is_err());
+        draft["body"] = json!("画面更流畅了");
+        change("edit", 1, &draft).unwrap();
+        assert!(change("handoff", 1, &Value::Null).is_err());
+        assert_eq!(
+            change("handoff", 2, &Value::Null).unwrap()["body"],
+            draft["body"]
+        );
+        assert_eq!(list()[0]["state"], "unknown");
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn qzone_agent_reads_then_saves_a_reviewable_reply() {
+    const CHILD: &str = "BO_FLOW_QZONE_CHILD";
+    const POST: &str = "https://user.qzone.qq.com/789/mood/test-post";
+    const TARGET: &str =
+        "https://user.qzone.qq.com/789/mood/test-post?comment_id=parent-7&comment_uin=456";
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "qzone_agent_reads_then_saves_a_reviewable_reply"])
+            .env(CHILD, "1")
+            .env(
+                "ORCA_NAPCAT_URL",
+                format!("http://{}", listener.local_addr().unwrap()),
+            )
+            .env("ORCA_NAPCAT_ACCOUNT", "123")
+            .env("ORCA_NAPCAT_TOKEN", "fixture-token")
+            .spawn()
+            .unwrap();
+        let mut child = status;
+        let deadline = std::time::Instant::now() + WAIT;
+        let result = (|| {
+            let actions = [
+                ("get_login_info", json!({}), json!({"user_id":123})),
+                (
+                    "get_qzone_msg_list",
+                    json!({"target_uin":"789","pos":0,"num":10}),
+                    json!({"msglist":[{"tid":"test-post","content":"拍到了晚霞","time":1700000000},
+                        {"tid":"bad/id","content":"无效目标","time":1700000001}]}),
+                ),
+                ("get_login_info", json!({}), json!({"user_id":123})),
+                ("get_login_info", json!({}), json!({"user_id":123})),
+                (
+                    "get_qzone_msg_detail",
+                    json!({"tid":"test-post","target_uin":"789","pos":0,"num":20}),
+                    json!({"tid":"test-post","content":"拍到了晚霞","comment_num":1,"comments":[
+                        {"comment_id":"parent-7","uin":456,"name":"访客","content":"云层好漂亮"}]}),
+                ),
+                ("get_login_info", json!({}), json!({"user_id":123})),
+            ];
+            for (action, expected, data) in actions {
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((socket, _)) => break socket,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            if child.try_wait()?.is_some() || std::time::Instant::now() >= deadline
+                            {
+                                return Err(std::io::Error::other("未收到预期的 NapCat 请求"));
+                            }
+                            thread::park_timeout(Duration::from_millis(10));
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                stream.set_nonblocking(false)?;
+                stream.set_read_timeout(Some(WAIT))?;
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                reader.read_line(&mut line)?;
+                assert_eq!(line.trim(), format!("POST /{action} HTTP/1.1"));
+                let (mut length, mut authorized) = (0, false);
+                loop {
+                    line.clear();
+                    assert_ne!(reader.read_line(&mut line)?, 0);
+                    let header = line.trim();
+                    if header.is_empty() {
+                        break;
+                    }
+                    let (key, value) = header.split_once(':').unwrap();
+                    if key.eq_ignore_ascii_case("content-length") {
+                        length = value.trim().parse().unwrap();
+                    }
+                    if key.eq_ignore_ascii_case("authorization") {
+                        authorized = value.trim() == "Bearer fixture-token";
+                    }
+                }
+                assert!(authorized);
+                assert!((1..=1024).contains(&length));
+                let mut body = vec![0; length];
+                reader.read_exact(&mut body)?;
+                assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), expected);
+                let body = json!({"status":"ok","retcode":0,"data":data}).to_string();
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait().unwrap();
+        result.unwrap();
+        assert!(status.success());
+        assert!(listener.accept().is_err(), "只读起草期间不应调用发布接口");
+        return;
+    }
+    let draft = json!({"kind":"qzone_reply","target":TARGET,"source":"",
+        "topic":"晚霞","angle":"回应云层","body":"云层被染成了橘色。"});
+    let app = Fixture::new(vec![
+        tool("read-denied", "qzone_comments", json!({"url":POST})),
+        answer("未读取"),
+        tool("list-posts", "qzone_posts", json!({"owner":"789"})),
+        tool("read-allowed", "qzone_comments", json!({"url":POST})),
+        tool("reply-draft", "community_draft", draft.clone()),
+        answer("已保存草稿"),
+    ])
+    .agent();
+    app.bind("one");
+    app.policy("full", false);
+    for (turn, allow, call_id) in [
+        ("qzone-denied", false, "read-denied"),
+        ("qzone-allowed", true, "read-allowed"),
+    ] {
+        let request = app.send(turn, "读取指定说说的评论并起草回复");
+        let dir = app.root.path();
+        thread::scope(|scope| {
+            let worker = scope.spawn(move || execute(dir, request, &Local, &|_, _| {}));
+            let _cancel = CancelOnDrop(turn);
+            assert!(
+                app.request()["tools"]
+                    .to_string()
+                    .contains("qzone_comments")
+            );
+            let deadline = std::time::Instant::now() + WAIT;
+            let steps: &[&str] = if allow {
+                &["qzone_posts", "qzone_comments"]
+            } else {
+                &["qzone_comments"]
+            };
+            for &step in steps {
+                loop {
+                    let pending = app.run(json!({"op":"approvals"}));
+                    if let Some(id) = pending[0]["id"].as_str() {
+                        assert_eq!(pending[0]["name"], step);
+                        assert!(
+                            pending[0]["detail"]
+                                .as_str()
+                                .unwrap()
+                                .contains(if step == "qzone_posts" { "789" } else { POST })
+                        );
+                        app.decide(id, allow).unwrap();
+                        break;
+                    }
+                    assert!(!worker.is_finished() && std::time::Instant::now() < deadline);
+                    thread::park_timeout(Duration::from_millis(10));
+                }
+            }
+            worker.join().unwrap().unwrap();
+        });
+        if allow {
+            let list = tool_result(&app.request(), "list-posts", "qzone_posts");
+            assert_eq!(list["result"]["posts"][0]["url"], POST);
+            assert_eq!(list["result"]["omitted"], 1);
+        }
+        let result = tool_result(&app.request(), call_id, "qzone_comments");
+        assert_eq!(result["ok"], allow);
+        let rows = || app.run(json!({"op":"community_drafts","session_id":app.session}));
+        if allow {
+            assert_eq!(result["result"]["comments"][0]["target"], TARGET);
+            assert_eq!(
+                tool_result(&app.request(), "reply-draft", "community_draft")["ok"],
+                true
+            );
+            assert_eq!(rows()[0]["state"], "draft");
+            assert_eq!(rows()[0]["target"], TARGET);
+            assert_eq!(rows()[0]["body"], draft["body"]);
+        } else {
+            assert_eq!(rows(), json!([]));
+        }
+    }
+}
+
 fn approval_flow(turn: &str, decision: Decision) {
     let app = Fixture::new(vec![
         remember("pending-write", "偏好蓝色"),
         answer("已处理"),
-    ]);
+    ])
+    .agent();
     app.bind("one");
     app.policy("ask", false);
     let request = app.send(turn, "请记住我偏好蓝色");
@@ -583,7 +1083,8 @@ fn off_hides_tools_and_rejects_unsolicited_calls() {
     let app = Fixture::new(vec![
         remember("unsolicited", "禁用时不写入"),
         answer("已处理"),
-    ]);
+    ])
+    .agent();
     app.bind("one");
     app.policy("off", false);
     let result = execute(
@@ -603,7 +1104,8 @@ fn full_limits_writes_across_multiple_model_calls_in_one_turn() {
         remember("first", "喜欢海边"),
         remember("second", "喜欢山顶"),
         answer("已处理"),
-    ]);
+    ])
+    .agent();
     app.bind("one");
     app.policy("full", false);
     let response = app.run(app.send("full-twice", "更新偏好"));
@@ -623,7 +1125,7 @@ fn full_limits_writes_across_multiple_model_calls_in_one_turn() {
 
 #[test]
 fn thinking_without_reasoning_blocks_tool_before_write() {
-    let app = Fixture::new(vec![remember("missing-reasoning", "不应落库")]);
+    let app = Fixture::new(vec![remember("missing-reasoning", "不应落库")]).agent();
     app.bind("one");
     app.policy("full", true);
     let error = execute(
@@ -757,4 +1259,288 @@ fn rate_limit_switches_models_once_and_records_one_exchange() {
     );
     assert!(!f.history().to_string().contains("[[live2d:"));
     assert_eq!(f.history().as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn ordinary_chat_cannot_opt_into_tools_with_full_permissions() {
+    let app = Fixture::new(vec![remember("unoffered", "不得写入")]);
+    app.bind("one");
+    app.policy("full", false);
+    let mut req = app.send("pure-chat", "闲聊");
+    req["kind"] = json!("agent");
+    let result = execute(app.root.path(), req, &Local, &|_, _| {});
+    assert!(app.request()["tools"].is_null());
+    assert!(result.is_err());
+    assert_eq!(app.facts(), json!([]));
+    assert_eq!(app.history(), json!([]));
+}
+
+#[test]
+fn avatar_design_uses_fresh_conversations_without_chat_or_tools() {
+    let draft = r##"{"api":1,"outfit":{"pieces":{"sleeve":"#112233"}}}"##;
+    let app = Fixture::new(vec![answer("私聊回复"), answer(draft), answer(draft)]);
+    app.bind("one");
+    app.policy("full", false);
+    app.run(app.send("before-design", "主会话草图"));
+    app.request();
+    let before = app.history();
+    let mut ids = Vec::new();
+    for turn in ["design-one", "design-two"] {
+        let reply = app.run(json!({"op":"avatar_design","avatar_id":"dafeiyu",
+            "goal":"衣袖换色","text":"设计协议和要求","turn_id":turn}));
+        let sent = app.request();
+        assert!(sent["tools"].is_null());
+        assert_eq!(sent["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(sent["messages"][1]["content"], "设计协议和要求");
+        let sid = reply["session_id"].clone();
+        let pair = app.run(json!({"op":"history","session_id":sid}));
+        assert_eq!(pair[0]["text"], "衣袖换色");
+        assert_eq!(pair[1]["text"], draft);
+        ids.push(sid);
+    }
+    assert_ne!(ids[0], ids[1]);
+    assert_eq!(app.history(), before);
+    let snap = app.run(json!({"op":"snapshot"}));
+    assert_eq!(snap["sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(snap["designs"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn due_plan_calls_memory_tool_without_running_future_plan() {
+    let app = Fixture::new(vec![
+        answer("已记录学习主题"),
+        tool("plan-recall", "recall_memory", json!({"query":"青瓷"})),
+        answer("已查到青瓷学习记录"),
+    ])
+    .agent();
+    app.bind("one");
+    app.policy("full", false);
+    app.run(app.send("study-topic", "学习青瓷烧制"));
+    app.request();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    app.run(
+        json!({"op":"add_plan","session_id":app.session,"task":"未来任务",
+        "minutes":60,"first_at":now+3600}),
+    );
+    let idle = app.run(json!({"op":"plan_tick"}));
+    assert_eq!(idle["ran"], false);
+    assert_eq!(idle["has"], true);
+    assert!((3590..=3600).contains(&idle["wait_seconds"].as_i64().unwrap()));
+    app.run(
+        json!({"op":"add_plan","session_id":app.session,"task":"检索青瓷记录",
+        "minutes":5,"delay":0}),
+    );
+    assert_eq!(app.run(json!({"op":"plan_tick"}))["ran"], true);
+    let initial = app.request();
+    assert!(initial["messages"].to_string().contains("检索青瓷记录"));
+    let result = check_tool(&app.request(), "plan-recall", "recall_memory");
+    assert!(result.to_string().contains("学习青瓷烧制"));
+    assert_eq!(app.run(json!({"op":"plan_tick"}))["ran"], false);
+    let plans = app.run(json!({"op":"plans","session_id":app.session}));
+    assert_eq!(plans[0]["status"], "完成");
+    assert_eq!(plans[1]["due"], now + 3600);
+}
+
+#[test]
+#[cfg(any(windows, target_os = "linux"))]
+fn scheduled_browse_saves_evidence_and_recalls_it_in_a_later_turn() {
+    const URL: &str = "https://example.org/forum/thread";
+    const NOTE: &str = "窑炉升温用时30分钟";
+    struct Host(Mutex<Vec<Value>>);
+    impl bo_session::WebView for Host {
+        fn browser_request(&self, raw: String) -> Option<String> {
+            let request: Value = serde_json::from_str(&raw).unwrap();
+            let op = request["op"].as_str().unwrap();
+            let response = match op {
+                "start" => {
+                    assert_eq!(request["url"], URL);
+                    Some(
+                        json!({"url":URL,"text":NOTE,"evidence_text":NOTE,
+                        "viewer_comments":["升温用时40分钟"]})
+                        .to_string(),
+                    )
+                }
+                "stop" => None,
+                _ => panic!("unexpected browser operation: {op}"),
+            };
+            self.0.lock().unwrap().push(request);
+            response
+        }
+    }
+    impl Platform for Host {
+        fn webview(&self) -> Option<&dyn bo_session::WebView> {
+            Some(self)
+        }
+        fn seal(&self, context: Vec<u8>, plain: Vec<u8>) -> Option<Vec<u8>> {
+            Local.seal(context, plain)
+        }
+        fn decrypt(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>> {
+            Local.decrypt(context, envelope)
+        }
+    }
+    let app = Fixture::new(vec![
+        tool("open", "browse_page", json!({"url":URL})),
+        tool(
+            "bad",
+            "save_study_note",
+            json!({"sources":URL,"body":"窑炉升温用时40分钟"}),
+        ),
+        tool(
+            "good",
+            "save_study_note",
+            json!({"sources":URL,"body":NOTE}),
+        ),
+        answer("笔记已保存"),
+        answer("找到了学习笔记"),
+    ])
+    .agent();
+    app.bind("one");
+    app.policy("full", false);
+    app.run(json!({"op":"add_plan","session_id":app.session,
+        "task":"阅读窑炉升温论坛帖子并保存笔记","minutes":5,"delay":0}));
+    let host = Host(Mutex::new(Vec::new()));
+    assert!(bo_session::run_due_plan(app.root.path(), &host).unwrap());
+    let calls = host.0.into_inner().unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1]["op"], "stop");
+    assert_eq!(calls[0]["id"], calls[1]["id"]);
+    app.request();
+    assert_eq!(
+        check_tool(&app.request(), "open", "browse_page")["result"]["evidence_text"],
+        NOTE
+    );
+    assert_eq!(
+        tool_result(&app.request(), "bad", "save_study_note")["ok"],
+        false
+    );
+    check_tool(&app.request(), "good", "save_study_note");
+    app.run(app.send("recall-note", "还记得窑炉升温的学习笔记吗？"));
+    let request = app.request();
+    let context = request["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .filter(|text| text.contains("[学习笔记，请核对来源]"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        context.contains("[学习笔记，请核对来源]")
+            && context.contains(NOTE)
+            && context.contains(URL),
+        "{context}"
+    );
+    assert!(!context.contains("40分钟"));
+}
+
+#[test]
+fn pause_running_plan_cancels_generation_and_prevents_late_commit() {
+    let app = Fixture::new(vec![Reply::Pause]).agent();
+    app.bind("one");
+    app.run(json!({"op":"add_plan","session_id":app.session,"task":"学习","minutes":5,"delay":0}));
+    let dir = app.root.path();
+    let plans = || app.run(json!({"op":"plans","session_id":app.session}));
+    let id = plans()[0]["id"].clone();
+    let change = |action: &str| {
+        app.run(json!({"op":"change_plan","session_id":app.session,"id":id,"action":action}))
+    };
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || bo_session::run_due_plan(dir, &Local));
+        let _request = app.request();
+        assert_eq!(plans()[0]["status"], "执行中");
+        change("pause");
+        assert!(worker.join().unwrap().is_err());
+    });
+    assert_eq!(app.history(), json!([]));
+    assert_eq!(plans()[0]["status"], "已暂停");
+    change("resume");
+    assert_eq!(plans()[0]["enabled"], true);
+    assert!(!bo_session::run_due_plan(dir, &Local).unwrap());
+    change("delete");
+    assert_eq!(plans(), json!([]));
+}
+
+#[test]
+fn host_can_cancel_scheduled_turn_without_pausing_the_plan() {
+    struct Host(mpsc::Sender<String>);
+    impl Platform for Host {
+        fn plan_started(&self, id: &str) -> bool {
+            self.0.send(id.into()).unwrap();
+            true
+        }
+        fn seal(&self, context: Vec<u8>, plain: Vec<u8>) -> Option<Vec<u8>> {
+            Local.seal(context, plain)
+        }
+        fn decrypt(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>> {
+            Local.decrypt(context, envelope)
+        }
+    }
+    let app = Fixture::new(vec![Reply::Pause]).agent();
+    app.bind("one");
+    app.run(json!({"op":"add_plan","session_id":app.session,"task":"学习","minutes":5,"delay":0}));
+    let dir = app.root.path();
+    let (tx, rx) = mpsc::channel();
+    thread::scope(|scope| {
+        let worker = scope.spawn(move || bo_session::run_due_plan(dir, &Host(tx)));
+        let id = rx.recv_timeout(WAIT).unwrap();
+        let _request = app.request();
+        stop(&id);
+        assert_eq!(worker.join().unwrap().unwrap_err(), "本轮已停止");
+    });
+    assert_eq!(app.history(), json!([]));
+    let plans = app.run(json!({"op":"plans","session_id":app.session}));
+    assert_eq!(plans[0]["enabled"], true);
+    assert_eq!(plans[0]["status"], "本轮已停止");
+    assert!(!bo_session::run_due_plan(dir, &Local).unwrap());
+}
+
+#[test]
+fn community_rejects_unread_target_without_citation() {
+    let draft = json!({"kind":"bili_comment","target":"https://www.bilibili.com/video/BV1234567890",
+        "topic":"性能","angle":"同场景对照","body":"画面流畅","source":""});
+    let app = Fixture::new(vec![
+        tool("unread", "community_draft", draft),
+        answer("需要先阅读"),
+    ])
+    .agent();
+    app.bind("one");
+    app.policy("full", false);
+    app.run(app.send("unread-target", "请起草评论"));
+    let _initial = app.request();
+    let result = tool_result(&app.request(), "unread", "community_draft");
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .contains("未读取的评论目标")
+    );
+    assert_eq!(
+        app.run(json!({"op":"community_drafts","session_id":app.session})),
+        json!([])
+    );
+}
+
+#[test]
+fn community_rejects_unread_source_even_with_full_permission() {
+    let draft = json!({"kind":"heybox_post","target":"","topic":"性能","angle":"同场景对照",
+        "body":"帧率提升 30%","source":"https://example.org/benchmark"});
+    let app = Fixture::new(vec![
+        tool("untested", "community_draft", draft),
+        answer("缺少来源"),
+    ])
+    .agent();
+    app.bind("one");
+    app.policy("full", false);
+    app.run(app.send("unread-source", "请起草性能对比"));
+    let _initial = app.request();
+    let result = tool_result(&app.request(), "untested", "community_draft");
+    assert_eq!(result["ok"], false);
+    assert!(result["error"].as_str().unwrap().contains("未读取的来源"));
+    assert_eq!(
+        app.run(json!({"op":"community_drafts","session_id":app.session})),
+        json!([])
+    );
 }

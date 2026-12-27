@@ -20,7 +20,7 @@ pub(crate) struct Payload {
     pub truncated: bool,
 }
 
-fn public(ip: IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v) => {
             let [a, b, c, _] = v.octets();
@@ -196,7 +196,7 @@ pub async fn plugin_https_get(
     mut allowed: impl FnMut(&str) -> bool,
 ) -> Result<Vec<u8>, PluginHttpError> {
     let url = public_url(input).map_err(|_| PluginHttpError::Denied)?;
-    let get = download_checked(url, max.min(16 * 1024), false, |url, host| {
+    let get = download_checked(url, max.min(16 * 1024), false, 4, |url, host| {
         if url.scheme() != "https"
             || url.port_or_known_default() != Some(443)
             || url.fragment().is_some()
@@ -216,23 +216,64 @@ pub async fn plugin_https_get(
     }
 }
 
+/// Download a OneBot attachment without following redirects or using a proxy.
+pub async fn public_media(input: &str, max: usize) -> Result<Vec<u8>, String> {
+    let url = public_url(input)?;
+    if url.scheme() != "https" || url.fragment().is_some() {
+        return Err("媒体地址无效".into());
+    }
+    let payload = download_checked(url, max, false, 0, |_, _| Ok(())).await?;
+    Ok(payload.bytes)
+}
+
 pub(crate) async fn download(input: &str, max: usize, truncate: bool) -> Result<Payload, String> {
     let url = public_url(input)?;
     timeout(
         Duration::from_secs(20),
-        download_checked(url, max, truncate, |_, _| Ok(())),
+        download_checked(url, max, truncate, 4, |_, _| Ok(())),
     )
     .await
     .map_err(|_| "公网读取超时")?
+}
+
+pub(crate) async fn static_page(input: &str) -> Result<(Payload, bool), String> {
+    let url = public_url(input)?;
+    let mut community = false;
+    let request = download_checked(url, 3 * 1024 * 1024, true, 4, |_, host| {
+        let name = host.trim_end_matches('.');
+        community |= ["bilibili.com", "qzone.qq.com", "xiaoheihe.cn"]
+            .iter()
+            .any(|domain| {
+                name == *domain
+                    || name
+                        .strip_suffix(domain)
+                        .is_some_and(|prefix| prefix.ends_with('.'))
+            });
+        Ok(())
+    });
+    let body = timeout(Duration::from_secs(20), request)
+        .await
+        .map_err(|_| "公网读取超时")??;
+    Ok((body, community))
+}
+
+pub(crate) async fn static_forum_page(url: Url) -> Result<Payload, String> {
+    timeout(
+        Duration::from_secs(8),
+        download_checked(url, 2 * 1024 * 1024, false, 0, |_, _| Ok(())),
+    )
+    .await
+    .map_err(|_| "论坛静态页面读取超时")?
 }
 
 async fn download_checked(
     mut url: Url,
     max: usize,
     truncate: bool,
+    redirects: usize,
     mut authorize: impl FnMut(&Url, &str) -> Result<(), String>,
 ) -> Result<Payload, String> {
-    for _ in 0..=4 {
+    for _ in 0..=redirects {
         let (host, port) = policy(&url)?;
         authorize(&url, host)?;
         let answers = lookup_host((host, port))
@@ -281,10 +322,15 @@ fn route(base: &str, action: &str) -> Result<Url, String> {
         return Err("模型地址无效".into());
     }
     let path = url.path().trim_end_matches('/');
-    let prefix = ["/chat/completions", "/images/generations", "/audio/speech"]
-        .into_iter()
-        .find_map(|suffix| path.strip_suffix(suffix))
-        .unwrap_or(path);
+    let prefix = [
+        "/chat/completions",
+        "/images/generations",
+        "/audio/speech",
+        "/audio/transcriptions",
+    ]
+    .into_iter()
+    .find_map(|suffix| path.strip_suffix(suffix))
+    .unwrap_or(path);
     let target = if path.is_empty() {
         format!("/v1/{action}")
     } else {
@@ -299,17 +345,50 @@ pub(crate) async fn post(
     body: Value,
     max: usize,
 ) -> Result<Payload, String> {
+    let request = model_request(ep, action)?.json(&body);
+    drop(body);
+    read(request.send().await.map_err(network)?, max, false).await
+}
+
+fn model_request(ep: &Endpoint, action: &str) -> Result<reqwest::RequestBuilder, String> {
     let url = route(&ep.base_url, action)?;
     let http = client(u64::from(ep.timeout_seconds.clamp(1, 600)))
         .build()
         .map_err(network)?;
-    let mut request = http.post(url).json(&body);
-    drop(body);
+    let mut request = http.post(url);
     if !ep.key.is_empty() {
         let key = std::str::from_utf8(&ep.key).map_err(|_| "密钥格式无效")?;
         request = request.bearer_auth(key);
     }
-    read(request.send().await.map_err(network)?, max, false).await
+    Ok(request)
+}
+
+// NanoWhisper's OpenAI-compatible transport, using the host's authenticated client.
+pub(crate) async fn transcribe(
+    ep: &Endpoint,
+    model: &str,
+    audio: Vec<u8>,
+    language: &str,
+) -> Result<Payload, String> {
+    use reqwest::multipart::{Form, Part};
+    let (ext, mime) = crate::store::audio_type(&audio)?;
+    let file = Part::bytes(audio)
+        .file_name(format!("audio.{ext}"))
+        .mime_str(mime)
+        .map_err(network)?;
+    let mut form = Form::new()
+        .part("file", file)
+        .text("model", model.to_owned());
+    match language {
+        "auto" => (),
+        "zh-Hans" | "zh-Hant" => form = form.text("language", "zh"),
+        code if code.len() == 2 && code.bytes().all(|b| b.is_ascii_lowercase()) => {
+            form = form.text("language", code.to_owned())
+        }
+        _ => return Err("转写语言无效".into()),
+    }
+    let request = model_request(ep, "audio/transcriptions")?.multipart(form);
+    read(request.send().await.map_err(network)?, 128 * 1024, false).await
 }
 
 #[cfg(test)]

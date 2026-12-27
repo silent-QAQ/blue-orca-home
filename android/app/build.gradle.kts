@@ -14,6 +14,7 @@ val bindingsDir = generated.map { it.dir("kotlin") }
 val cargoTarget = workspace.resolve("target")
 val ndkRevision = "28.2.13676358"
 val localNdk = cargoTarget.resolve("android-ndk-r28c")
+val townPreview = providers.gradleProperty("orcaTownPreview").map { it.toBooleanStrict() }.orElse(false).get()
 
 android {
     namespace = "com.blueorca.home"
@@ -26,13 +27,20 @@ android {
         applicationId = "com.blueorca.home"
         minSdk = api
         targetSdk = 36
-        versionCode = providers.gradleProperty("orcaVersionCode").orElse("13").get().toInt().also {
+        testInstrumentationRunner = "com.blueorca.home.BrowserSmoke"
+        versionCode = providers.gradleProperty("orcaVersionCode").orElse("21").get().toInt().also {
             require(it in 3..2_100_000_000) { "orcaVersionCode 必须高于已有的 v2 安装包" }
         }
         versionName = providers.gradleProperty("orcaVersionName").orElse("0.1.0").get()
         ndk { abiFilters += abis }
     }
-    buildFeatures { compose = true }
+    buildFeatures { compose = true; buildConfig = true }
+    defaultConfig { buildConfigField("boolean", "TOWN_PREVIEW", "false") }
+    if (townPreview) buildTypes.getByName("debug") {
+        applicationIdSuffix = ".townpreview"
+        versionNameSuffix = "-town-preview"
+        buildConfigField("boolean", "TOWN_PREVIEW", "true")
+    }
     val releaseStorePath = System.getenv("ORCA_KEYSTORE_PATH")
     if (!releaseStorePath.isNullOrBlank()) {
         signingConfigs.create("stableRelease") {
@@ -47,6 +55,7 @@ android {
         kotlin.directories.add(bindingsDir.get().asFile.path)
         jniLibs.directories.add(nativeDir.get().asFile.path)
         jniLibs.directories.add(layout.buildDirectory.dir("generated/live2d").get().asFile.path)
+        assets.directories.add(workspace.resolve("assets/town").path)
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -136,6 +145,7 @@ dependencies {
     // Google Maven: AndroidX / Compose (Apache-2.0).
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.core:core-ktx")
+    implementation("androidx.webkit:webkit:1.12.1")
     implementation(platform("androidx.compose:compose-bom:2025.05.01"))
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
@@ -143,8 +153,10 @@ dependencies {
     implementation(project(":terminal-view"))
     implementation(project(":terminal-emulator"))
     // Maven Central: JNA (Apache-2.0 OR LGPL-2.1-or-later); JUnit 4 (EPL-1.0).
-    implementation("net.java.dev.jna:jna:5.17.0@aar")
-    testRuntimeOnly("net.java.dev.jna:jna:5.17.0@jar")
+    implementation("net.java.dev.jna:jna:5.18.1@aar")
+    testRuntimeOnly("net.java.dev.jna:jna:5.18.1@jar")
+    // Offline speech recognition (Apache-2.0). Use the same JNA as UniFFI.
+    implementation("com.alphacephei:vosk-android:0.3.75@aar")
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20230618")
 }

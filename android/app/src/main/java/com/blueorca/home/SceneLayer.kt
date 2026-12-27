@@ -31,9 +31,9 @@ internal class SceneLayer(private val worker: Handler, private val error: () -> 
     private var hasFrame = false
     private var aspect = 1f
 
-    fun load(path: String, visible: Boolean) {
+    fun load(path: String, visible: Boolean, overlay: android.graphics.Bitmap? = null) {
         close()
-        if (path.isBlank()) return
+        if (path.isBlank() && overlay == null) return
         val video = File(path).name == Visual.Video.fileName
         target = if (video) GL_TEXTURE_EXTERNAL_OES else GL_TEXTURE_2D
         Matrix.setIdentityM(matrix, 0)
@@ -48,7 +48,7 @@ internal class SceneLayer(private val worker: Handler, private val error: () -> 
         attach(GL_VERTEX_SHADER, """
             attribute vec2 pos; varying vec2 uv; uniform mat4 transform; uniform vec2 crop;
             void main(){ gl_Position=vec4(pos,0.,1.);
-                uv=(transform*vec4(.5+pos*vec2(.5,-.5)*crop,0.,1.)).xy; }
+                uv=(transform*vec4(.5+pos*.5*crop,0.,1.)).xy; }
         """)
         val extension = if (video) "#extension GL_OES_EGL_image_external : require\n" else ""
         val sampler = if (video) "samplerExternalOES" else "sampler2D"
@@ -67,7 +67,7 @@ internal class SceneLayer(private val worker: Handler, private val error: () -> 
         glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
         glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
         if (!video) {
-            val image = requireNotNull(decodeVisual(path, 2048))
+            val image = overlay ?: requireNotNull(decodeVisual(path, 2048))
             try {
                 aspect = image.width.toFloat() / image.height
                 GLUtils.texImage2D(target, 0, image, 0)
@@ -106,9 +106,9 @@ internal class SceneLayer(private val worker: Handler, private val error: () -> 
         } catch (_: IllegalStateException) { error() }
     }
 
-    fun draw(w: Int, h: Int) {
-        glViewport(0, 0, w, h)
-        glClear(GL_COLOR_BUFFER_BIT)
+    fun draw(w: Int, h: Int, flipX: Boolean, flipY: Boolean, x: Int = 0, y: Int = 0, overlay: Boolean = false) {
+        glViewport(x, y, w, h)
+        if (!overlay) glClear(GL_COLOR_BUFFER_BIT)
         if (pending) {
             pending = false
             stream?.updateTexImage()
@@ -121,7 +121,11 @@ internal class SceneLayer(private val worker: Handler, private val error: () -> 
         glBindTexture(target, texture[0])
         glUniformMatrix4fv(transform, 1, false, matrix, 0)
         val ratio = w.toFloat() / h / aspect
-        glUniform2f(crop, minOf(1f, ratio), minOf(1f, 1f / ratio))
+        // Bitmap rows start at the top. SurfaceTexture already converts from GL
+        // coordinates to the producer's orientation in getTransformMatrix().
+        val xSign = if (flipX) -1f else 1f
+        val ySign = if ((stream == null) xor flipY) -1f else 1f
+        glUniform2f(crop, xSign * minOf(1f, ratio), ySign * minOf(1f, 1f / ratio))
         glDisableVertexAttribArray(1)
         glEnableVertexAttribArray(0)
         glVertexAttribPointer(0, 2, GL_FLOAT, false, 0, quad)

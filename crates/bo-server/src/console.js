@@ -5,6 +5,8 @@ const select = (id, items, label = item => item.name) => {
   $(id).replaceChildren(...items.map(item => new Option(label(item), item.id)));
 };
 let session, creating, providers = [], snapshot, current, turn, pending, before, loading, timer;
+let townConnected = false;
+let townStream;
 const pageSize = 24;
 
 function notice(message = '') {
@@ -30,10 +32,10 @@ async function request(path, data) {
   const r = await fetch('/api/' + path, data === undefined ? {} : {
     method:'POST', headers, body:JSON.stringify(data), redirect:'error',
   });
-  if (r.status === 401) { location.reload(); throw Error('请重新解锁'); }
+  if (r.status === 401 && path !== 'town') { location.reload(); throw Error('请重新解锁'); }
   if (!r.ok) {
     const reason = await r.json().catch(() => ({}));
-    throw Error(reason.error || '本机请求失败，请检查服务');
+    throw Object.assign(Error(reason.error || reason.message || '本机请求失败，请检查服务'), {status:r.status});
   }
   return path === 'chat' ? r : r.json();
 }
@@ -73,6 +75,7 @@ for (const button of document.querySelectorAll('[data-close]')) {
 
 async function refresh() {
   [snapshot, providers] = await Promise.all([command('snapshot'), connection('list')]);
+  snapshot.sessions.push(...(snapshot.agents || []));
   select('persona', snapshot.personas);
   select('model', [{id:'', name:'选择聊天模型'}, ...snapshot.models], m => {
     const p = providers.find(item => item.id === m.provider_id);
@@ -83,7 +86,7 @@ async function refresh() {
   $('setup').hidden = Boolean(snapshot.bindings.chat);
   $('guide').textContent = snapshot.bindings.chat ? '输入消息，开始这段对话。' : '先添加一个连接，再选择要使用的聊天模型。';
   $('sessions').replaceChildren(...snapshot.sessions.map(item => {
-    const button = make('button',item.title);
+    const button = make('button', sessionTitle(item));
     button.title = item.title;
     button.dataset.id = item.id;
     button.classList.toggle('selected', current === item.id);
@@ -117,23 +120,26 @@ function group(style, ...children) {
   return box;
 }
 const activeSession = () => snapshot.sessions.find(row => row.id === current);
-let editingSession;
-function editSession(row) {
+const sessionTitle = row => row.id.startsWith('agent:') ? `Agent · ${row.title}` : row.title;
+let editingSession, creatingAgent;
+function editSession(row, agent = false) {
   if (loading || turn) return;
   editingSession = row?.id;
-  $('sessionTitle').textContent = row ? '会话设置' : '新建会话';
+  creatingAgent = !row && agent;
+  $('sessionTitle').textContent = row ? '会话设置' : creatingAgent ? '新建 Agent 任务' : '新建会话';
   $('saveSession').textContent = row ? '保存会话' : '创建会话';
   $('trashSession').hidden = !row;
-  $('topic').value = row?.title || '新对话';
+  $('topic').value = row?.title || (creatingAgent ? '新任务' : '新对话');
   $('persona').value = row?.persona_id || snapshot.personas[0].id;
-  $('isolated').checked = Boolean(row?.isolated);
+  $('isolated').checked = creatingAgent || Boolean(row?.isolated);
   $('create').showModal();
   $('topic').select();
 }
 on('new','click', () => editSession());
+on('newAgent','click', () => editSession(null, true));
 on('editSession','click', () => editSession(activeSession()));
 on('sessionForm','submit', async () => {
-  const fields = {id:editingSession, title:$('topic').value.trim(), persona_id:$('persona').value, isolated:$('isolated').checked};
+  const fields = {id:editingSession, kind:creatingAgent ? 'agent' : undefined, title:$('topic').value.trim(), persona_id:$('persona').value, isolated:$('isolated').checked};
   if (editingSession && activeSession().isolated && !fields.isolated && !window.confirm('关闭隔离后，当前会话中其他人格的历史也可用于后续对话。继续吗？')) return;
   const {id} = await command('put_session', fields);
   await refresh();
@@ -154,10 +160,102 @@ on('trash','click', async () => {
     await command('restore',{session_id:row.id});
     await refresh();
     $('trashPanel').close();
-    await showSession(row.id);
+    if (!row.id.startsWith('design:')) await showSession(row.id);
   }))));
   if (!snapshot.trash.length) $('trashRows').textContent = '回收站为空';
   $('trashPanel').showModal();
+});
+async function townCall(path, payload) {
+  try {
+    if (path.startsWith('/api/v1/files/')) {
+      const headers = {'X-Orca-Session':session};
+      if (payload) headers['Content-Type'] = 'application/octet-stream';
+      const id = path.slice('/api/v1/files/'.length).split('/').map(encodeURIComponent).join('/');
+      const response = await fetch('/api/town/files/' + id, {
+        method:payload ? 'POST' : 'GET', headers, body:payload, redirect:'error', cache:'no-store',
+      });
+      if (!response.ok) {
+        const reason = await response.json().catch(() => ({}));
+        throw Object.assign(Error(reason.message || reason.error || '小镇文件传输失败'), {status:response.status});
+      }
+      return payload ? response.json() : response.blob();
+    }
+    return await request('town', {op:'request', path, payload});
+  } catch (err) {
+    if (err.status === 401) clearTown();
+    throw err;
+  }
+}
+async function townListen(frame) {
+  const stream = townStream = new AbortController();
+  const signal = stream.signal;
+  const headers = {'X-Orca-Session':session, 'Content-Type':'application/json'};
+  while (!signal.aborted && frame.isConnected) {
+    try {
+      const response = await fetch('/api/town', {
+        method:'POST', headers, body:JSON.stringify({op:'live'}), redirect:'error', signal,
+      });
+      if (response.status === 401) { clearTown(); return; }
+      if (response.ok) {
+        const reader = response.body.getReader();
+        while (!(await reader.read()).done && !signal.aborted && frame.isConnected)
+          frame.contentWindow.feed();
+      }
+    } catch { /* 定时同步在断线期间继续运行。 */ }
+    if (!signal.aborted) await new Promise(resolve => setTimeout(resolve, 2000));
+  }
+}
+function closeTownFrame() {
+  townStream?.abort();
+  $('townBody').replaceChildren();
+}
+function clearTown() {
+  townConnected = false;
+  $('townLoginForm').hidden = false;
+  $('townBody').hidden = true;
+  closeTownFrame();
+  $('townPassword').value = '';
+}
+function townRefresh() {
+  if (!townConnected || !$('townPanel').open) return;
+  closeTownFrame();
+  const frame = make('iframe');
+  frame.title = '小镇与社交';
+  frame.src = '/town';
+  frame.addEventListener('load', () => {
+    if (frame.isConnected) townListen(frame);
+  }, {once:true});
+  $('townBody').replaceChildren(frame);
+}
+on('townPanel','close', closeTownFrame);
+on('town','click', () => {
+  $('townPanel').showModal();
+  $('townLoginForm').hidden = townConnected;
+  $('townBody').hidden = !townConnected;
+  townRefresh();
+});
+on('townLoginForm','submit', async () => {
+  await request('town', {
+    op:'login',
+    base:$('townBase').value.trim(),
+    email:$('townEmail').value.trim(),
+    password:$('townPassword').value,
+  });
+  $('townPassword').value = '';
+  await townCall('/api/v1/game/join', {});
+  townConnected = true;
+  $('townLoginForm').hidden = true;
+  $('townBody').hidden = false;
+  townRefresh();
+});
+on('townRefresh','click', townRefresh);
+on('townLogout','click', async () => {
+  try {
+    if (townConnected) await townCall('/api/v1/auth/logout', {});
+  } finally {
+    clearTown();
+    await request('town', {op:'logout'});
+  }
 });
 function editProfile() {
   const p = snapshot.personas.find(item => item.id === $('profileChoice').value);
@@ -230,7 +328,10 @@ async function showSession(id) {
     drawAttachments();
   }
   current = id;
-  $('title').textContent = activeSession().title;
+  $('title').textContent = sessionTitle(activeSession());
+  $('plans').hidden = !id.startsWith('agent:');
+  $('community').hidden = $('plans').hidden;
+  $('text').placeholder = id.startsWith('agent:') ? '输入任务要求，工具按权限执行' : '输入消息，普通聊天不调用工具';
   for (const button of $('sessions').children) button.classList.toggle('selected',button.dataset.id === id);
   $('state').textContent = '';
   $('messages').replaceChildren();
@@ -240,13 +341,191 @@ async function showSession(id) {
   const rows = await command('tool_history', {session_id:id});
   if (id === current && !turn) showTools(rows);
 }
-
-async function watchApproval(id) {
-  if (turn !== id) return;
+on('community','click', async () => {
+  const session_id = current;
+  const names = {qzone_diary:'QQ 空间日记',qzone_reply:'QQ 空间回复',bili_comment:'B 站评论',heybox_post:'小黑盒发帖',heybox_comment:'小黑盒评论'};
+  async function load() {
+    const [rows, publishers] = await Promise.all([
+      command('community_drafts',{session_id}),
+      command('community_publish_options'),
+    ]);
+    if (current !== session_id) return;
+    $('communityRows').replaceChildren(make('p',rows.length ? '请核对选题、角度和数字依据。复制后需自行到平台发布。' : '暂无草稿，可让 Agent 起草日记、帖子或评论。'));
+    for (const row of rows) {
+      const card = make('section');
+      const editable = row.state === 'draft';
+      card.append(make('h3',`${names[row.kind]} · 第 ${row.version} 版 · ${{draft:'草稿',unknown:'待核实',reported:row.platform_receipt ? `平台已确认 · 回执 ${row.platform_receipt}` : '本人已标记发布'}[row.state]}`));
+      const inputs = {};
+      for (const [key,title] of Object.entries({topic:'选题',angle:'角度',target:'目标（更换需重新起草）',body:'正文',source:'依据链接'})) {
+        if (key === 'target' && !row.target) continue;
+        const label = make('label',title);
+        const field = inputs[key] = make('textarea');
+        field.rows = key === 'body' ? 6 : 2;
+        field.value = row[key];
+        field.readOnly = !editable || key === 'target';
+        label.append(field);
+        card.append(label);
+      }
+      const changed = () => Object.keys(inputs).some(k => inputs[k].value !== row[k]);
+      const reviewed = make('input');
+      reviewed.type = 'checkbox';
+      async function change(action,draft) {
+        const result = await command('change_community_draft',{session_id,id:row.id,version:row.version,action,draft,
+          numbers_reviewed_version:action === 'handoff' && reviewed.checked ? row.version : undefined});
+        try {
+          if (action === 'handoff') {
+            try { await navigator.clipboard.writeText(result.body); }
+            catch { throw Error('复制未完成。请核实未发布后再恢复草稿。'); }
+            notice('已复制正文，请自行到平台发布。');
+          }
+        } finally { await load(); }
+      }
+      if (editable) {
+        card.append(make('p',row.issues.join('；') || (row.numeric ? '含疑似数字，来源尚未核实。' : '请人工核对内容。')));
+        if (row.numeric && !row.issues.length) {
+          const label = make('label');
+          label.append(reviewed, `已对照来源核实第 ${row.version} 版的数字、单位、时间和比较基准`);
+          card.append(label);
+        }
+        const copy = action('确认并复制正文', () => {
+          if (!changed() && confirm(`已核实内容及依据，复制这版${names[row.kind]}用于手动发布？`)) return change('handoff');
+        });
+        const save = action('保存并重新检查', () => {
+          if (changed()) return change('edit',{kind:row.kind,target:'',...Object.fromEntries(Object.entries(inputs).map(([k,v])=>[k,v.value]))});
+        });
+        const account = publishers[row.kind];
+        const publish = typeof account === 'string' ? action('确认并发布', async () => {
+          const destination = row.target ? `目标：${row.target}` : `标题：${row.topic}`;
+          if (changed() || !confirm(`以配置的账号 ${account} 发布第 ${row.version} 版${names[row.kind]}？\n${destination}`)) return;
+          try {
+            const result = await command('publish_community_draft', {
+              session_id,id:row.id,version:row.version,account,
+              numbers_reviewed_version:reviewed.checked ? row.version : undefined,
+            });
+            notice(result.state === 'reported' ? `平台已确认 · 回执 ${result.platform_receipt}` :
+              result.state === 'draft' ? '未完成发布，草稿仍可编辑。' : '请先到平台核实发布结果，避免重复发送。');
+          } finally { await load(); }
+        }) : null;
+        const update = () => {
+          save.disabled = !changed();
+          reviewed.disabled = changed();
+          if (reviewed.disabled) reviewed.checked = false;
+          copy.disabled = changed() || !!row.issues.length || (row.numeric && !reviewed.checked);
+          if (publish) publish.disabled = copy.disabled;
+        };
+        card.oninput = update;
+        update();
+        card.append(save,copy);
+        if (publish) card.append(publish);
+      }
+      if (row.state === 'unknown') {
+        if (row.kind === 'qzone_diary' || row.kind === 'heybox_post') {
+          card.append(action('复制标题', async () => {
+            await navigator.clipboard.writeText(row.topic);
+            notice('已复制选题作为标题。');
+          }));
+          const platform = make('a', row.kind === 'qzone_diary' ? '打开 QQ 空间' : '打开小黑盒');
+          platform.href = row.kind === 'qzone_diary' ? 'https://i.qq.com/' : 'https://www.xiaoheihe.cn/app/bbs/';
+          platform.target = '_blank';
+          platform.rel = 'noopener noreferrer';
+          card.append(platform);
+        }
+        card.append(action('已手动发布',()=>change('sent')),action('核实未发布，恢复草稿',()=>{if(confirm('已在平台核实没有发布？')) return change('unsent');}));
+      } else card.append(action('删除记录',()=>{if(confirm('删除这条本地记录？')) return change('delete');}));
+      $('communityRows').append(card);
+    }
+  }
+  await load();
+  if (current === session_id) $('communityPanel').showModal();
+});
+on('plans','click', async () => {
+  const session_id = current;
+  if (!session_id?.startsWith('agent:')) return;
+  const panel = make('dialog'), list = make('div'), error = make('p');
+  error.className = 'error';
+  async function refresh() {
+    const rows = await command('plans',{session_id});
+    list.replaceChildren();
+    if (!rows.length) list.append(make('p','当前任务还没有长期计划。'));
+    for (const row of rows) {
+      const next = row.enabled ? ` · 下次 ${new Date(row.due*1000).toLocaleString()}` : '';
+      const change = async action => {
+        if (action === 'delete' && !confirm(`删除这项计划？\n${row.task}`)) return;
+        await command('change_plan',{session_id,id:row.id,action});
+        await refresh();
+      };
+      const repeat = row.daily ? `每天 ${row.daily.time}（${row.daily.zone}）` : `每 ${row.minutes} 分钟`;
+      list.append(group('entry',make('p',row.task),make('small',`${repeat} · ${row.status}${next}`),
+        group('bar',action(row.enabled?'暂停':'恢复',()=>change(row.enabled?'pause':'resume')),action('删除',()=>change('delete')))));
+    }
+  }
+  const add = action('新增计划',async () => {
+    const task = window.prompt('让 Agent 定时做什么？');
+    if (!task?.trim()) return;
+    const minutes = Number(window.prompt('间隔分钟，至少 5：','1440'));
+    if (!Number.isInteger(minutes) || minutes < 5 || minutes > 525600) throw Error('间隔应为 5 至 525600 分钟');
+    const first = window.prompt('首次执行：输入等待分钟（0 表示立即到期），或本地日期时间（YYYY-MM-DD HH:mm）。留空使用重复间隔：','');
+    if (first === null) return;
+    await command('add_plan',{session_id,task:task.trim(),minutes,...planFirstRun(first,minutes)});
+    await refresh();
+  });
+  const addDaily = action('新增每日计划',async () => {
+    const task = window.prompt('让 Agent 每天做什么？');
+    if (!task?.trim()) return;
+    const time = window.prompt('当地时间（HH:mm）：','09:00');
+    if (time === null) return;
+    const zone = window.prompt('时区（例如 Asia/Shanghai）：', Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC');
+    if (zone === null) return;
+    await command('add_plan',{session_id,task:task.trim(),daily:{time:time.trim(),zone:zone.trim()}});
+    await refresh();
+  });
+  const share = action('学习笔记共享', async () => {
+    const {enabled} = await command('study_sharing', {session_id});
+    if (!confirm(enabled ? '停止共享此任务的学习笔记？'
+      : '允许同一人格的其他 Agent 任务按主题检索此任务的学习笔记？')) return;
+    await command('study_sharing', {session_id,enabled:!enabled});
+    notice(enabled ? '已停止共享' : '已开启学习笔记共享');
+  });
+  panel.append(group('bar',make('h2','长期计划'),add,addDaily,share,action('刷新',refresh),action('关闭',()=>panel.close())),
+    make('small','每日计划按指定时区重复；下次执行时间以本机时区显示。若计划请求工具审批，请关闭此窗口后查看。'),error,list);
+  await refresh();
+  if (current !== session_id) return;
+  document.body.append(panel);
+  panel.onclose = () => panel.remove();
+  panel.showModal();
+});
+function planFirstRun(input,minutes) {
+  const value = input.trim();
+  if (!value) return {delay:minutes};
+  if (/^\d+$/.test(value)) {
+    if (Number(value) > 525600) throw Error('首次等待应为 0 至 525600 分钟');
+    return {delay:Number(value)};
+  }
+  const parts = /^([1-9]\d{3})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/.exec(value);
+  if (!parts) throw Error('请输入等待分钟，或使用 YYYY-MM-DD HH:mm 格式');
+  const [year,month,day,hour,minute] = parts.slice(1).map(Number);
+  const date = new Date(year,month-1,day,hour,minute);
+  const matches = d => d.getFullYear() === year && d.getMonth() === month-1 &&
+    d.getDate() === day && d.getHours() === hour && d.getMinutes() === minute;
+  if (!matches(date)) throw Error('日期无效或该时间在本地时区不存在');
+  // Compare offset candidates on both sides of the local clock transition.
+  const offset = date.getTimezoneOffset();
+  for (const edge of [-86400000,86400000]) {
+    const diff = new Date(+date+edge).getTimezoneOffset()-offset;
+    if (diff && matches(new Date(+date+diff*60000))) throw Error('该时间在本地时区出现两次，请换一个时间');
+  }
+  return {first_at:date.getTime()/1000};
+}
+let decidingApproval = false;
+let approvalEpoch = 0;
+async function watchApproval() {
+  const sessionId = current, activeTurn = turn, epoch = approvalEpoch;
   try {
+    if (!sessionId || decidingApproval) return;
     const rows = await command('approvals');
-    if (turn !== id) return;
-    const next = rows.find(item => item.session_id === current && item.turn_id === id);
+    if (current !== sessionId || turn !== activeTurn || epoch !== approvalEpoch) return;
+    const local = rows.filter(item => item.session_id === sessionId);
+    const next = local.find(item => item.turn_id === activeTurn) ?? local[0];
     $('approval').hidden = !next;
     if (next?.id !== pending?.id) {
       $('approvalChoices').replaceChildren();
@@ -265,18 +544,29 @@ async function watchApproval(id) {
     }
     pending = next;
     $('allow').disabled = false;
-  } catch (e) { $('allow').disabled = true; notice(e.message); }
-  if (turn === id) setTimeout(() => watchApproval(id), 900);
+  } catch (e) {
+    $('allow').disabled = true;
+    if (pending) notice(e.message);
+  } finally {
+    setTimeout(watchApproval, 900);
+  }
 }
+watchApproval();
 for (const id of ['allow','deny']) on(id,'click', async () => {
-  if (!pending) return;
+  if (!pending || pending.session_id !== current || decidingApproval) return;
   const approval = pending;
+  decidingApproval = true;
+  approvalEpoch++;
   pending = null;
   $('approval').hidden = true;
   const approved = id === 'allow' ? Array.from($('approvalChoices').querySelectorAll('input:checked'), el => el.value) : [];
   $('approvalChoices').replaceChildren();
   $('approvalInput').textContent = $('detail').textContent = '';
-  await command('decide', {id:approval.id, allow:id === 'allow', approved});
+  try {
+    await command('decide', {id:approval.id, allow:id === 'allow', approved});
+  } finally {
+    decidingApproval = false;
+  }
 });
 async function receive(response, preview) {
   const reader = response.body.getReader(), decode = new TextDecoder();
@@ -325,11 +615,12 @@ async function receive(response, preview) {
 }
 function writing(active) {
   $('send').hidden = active;
+  $('newAgent').disabled = active;
   $('stop').hidden = !active;
   $('stop').disabled = false;
   $('appendTurn').hidden = !active;
   $('text').placeholder = active ? '输入补充内容，Enter 追加到本轮' : '输入消息，Enter 发送，Shift + Enter 换行';
-  for (const field of ['new','settings','model','older','memory','editSession','profiles','trash','media','attach','plugins']) $(field).disabled = active;
+  for (const field of ['new','settings','model','older','memory','editSession','plans','profiles','trash','attach','plugins']) $(field).disabled = active;
   $('attachments').hidden = active;
   for (const button of $('sessions').children) button.disabled = active;
   $('state').textContent = active ? '正在生成…' : '';
@@ -376,7 +667,6 @@ on('composer','submit', async event => {
   bottom();
   try {
     const response = await request('chat',{session_id:current,turn_id:turn,text,images,offset_seconds:-new Date().getTimezoneOffset()*60});
-    watchApproval(turn);
     await receive(response,preview);
     attachments.clear();
     drawAttachments();
@@ -513,75 +803,6 @@ for (const id of ['setup','settings']) on(id,'click', async () => {
   $('permission').disabled = true;
   $('permission').value = (await command('get_settings')).permission;
   $('permission').disabled = false;
-  accountStatus().catch(() => {});
-});
-async function accountStatus() {
-  const info = await command('account_status');
-  const user = info.user || {};
-  const groupSelect = $('accountGroup');
-  if (info.logged_in) {
-    const groups = await command('account_groups');
-    groupSelect.replaceChildren(...groups.map(group => {
-      const option = document.createElement('option');
-      option.value = group;
-      option.textContent = group;
-      return option;
-    }));
-    groupSelect.value = info.selected_group || '';
-    groupSelect.disabled = groups.length === 0;
-  } else {
-    groupSelect.replaceChildren(new Option('登录后读取可用分组', ''));
-    groupSelect.disabled = true;
-  }
-  $('accountInfo').textContent = info.logged_in
-    ? `已登录：${user.username || ''} · 分组 ${info.group || '-'} · 额度 ${info.quota ?? '-'} · ${info.has_key ? 'API 密钥已自动配置' : '尚未创建密钥'}`
-    : '尚未登录大肥鱼共用账号';
-  return info;
-}
-on('accountGroup','change', async () => {
-  const group = $('accountGroup').value;
-  if (!group) return;
-  $('accountGroup').disabled = true;
-  try {
-    await accountAction('account_select_group', {group});
-  } catch (error) {
-    notice(error.message || '切换模型分组失败', true);
-    await accountStatus();
-  } finally {
-    $('accountGroup').disabled = false;
-  }
-});
-async function accountAction(op, extra = {}) {
-  const username = $('accountUsername').value.trim();
-  const password = $('accountPassword').value;
-  const email = $('accountEmail').value.trim();
-  const payload = {...extra};
-  if (op === 'account_login' || op === 'account_register') {
-    if (!username || !password) throw Error('请输入用户名和密码');
-    payload.username = username;
-    payload.password = password;
-    if (op === 'account_register' && email) payload.email = email;
-  }
-  const result = await command(op, payload);
-  $('accountPassword').value = '';
-  await refresh();
-  configure($('connection').value);
-  await accountStatus();
-  notice(op === 'account_login' || op === 'account_register'
-    ? `已登录并自动配置，导入 ${result.models_imported || 0} 个模型`
-    : op === 'account_ensure_key' ? '已重新创建并保存 API 密钥'
-    : op === 'account_select_group' ? `已切换分组，导入 ${result.models_imported || 0} 个模型` : '账号与模型已同步');
-}
-on('accountLogin','click', () => accountAction('account_login'));
-on('accountRegister','click', () => accountAction('account_register'));
-on('accountSync','click', () => accountAction('account_sync'));
-on('accountKey','click', async () => {
-  if (!window.confirm('创建新的 API 密钥并替换本机已保存的密钥？')) return;
-  await accountAction('account_ensure_key', {force:true});
-});
-on('accountLogout','click', async () => {
-  if (!window.confirm('退出大肥鱼共用账号？本机已保存的 API 密钥会保留，可继续使用。')) return;
-  await accountAction('account_logout');
 });
 on('permission','change', async () => {
   const permission = $('permission').value;
@@ -634,6 +855,10 @@ on('fetch','click', async () => {
   notice(`获取到 ${list.length} 个模型，亦可手动填写`);
 });
 on('probe','click', async () => {
+  if ($('purpose').value === 'tts') {
+    const row = await command('probe',{...modelFields(),purpose:'tts'});
+    return previewMedia(row.id);
+  }
   await command('probe',modelFields());
   notice('模型连接测试成功');
 });
@@ -770,17 +995,18 @@ async function updateChannel(op = 'channel_status', fields = {}) {
     buttons.forEach(button => { button.disabled = false; });
   }
 }
-on('channels','click', async () => {
-  $('channel').showModal();
-  channelMode();
-  await updateChannel();
-});
 $('channel').onclose = () => {
   clearTimeout(channelTimer);
   $('access').value = '';
 };
 on('reloadChannel','click', () => updateChannel());
 on('stopChannel','click', () => updateChannel('channel_stop'));
+on('openChannels','click', async () => {
+  $('config').close();
+  $('channel').showModal();
+  channelMode();
+  await updateChannel();
+});
 on('channelForm','submit', async () => {
   const ids = input => $(input).value.split(/[，,\s]+/).filter(Boolean);
   const accessToken = $('access').value;
@@ -793,6 +1019,7 @@ on('channelForm','submit', async () => {
     mode:$('direction').value, wsUrl:$('endpoint').value.trim(),
     listenPort:$('port').disabled ? 0 : Number($('port').value), accessToken,
     allowedUsers:ids('users'), replyGroups, groupAllowList:replyGroups ? ids('groups') : [],
+    groupMentionNames:replyGroups ? $('groupNames').value.split(/[,，]/).map(s => s.trim()).filter(Boolean) : [],
   });
 });
 let memoryVersion = 0, editingFact, diaryRevision, searchQuery, searchOffset;
@@ -1017,7 +1244,7 @@ async function previewMedia(id) {
   try {
     const {mime,data} = await command('media_open',{id});
     if (version !== previewVersion || !$('previewPanel').open) return;
-    if (!data || !['image/png','image/jpeg','image/webp','audio/wav','audio/ogg','audio/mpeg'].includes(mime)) throw Error('暂不支持此格式');
+    if (!data || !['image/png','image/jpeg','image/webp','image/gif','audio/wav','audio/ogg','audio/mpeg'].includes(mime)) throw Error('暂不支持此格式');
     const bytes = atob(data), array = new Uint8Array(bytes.length);
     for (let i = 0; i < bytes.length; i++) array[i] = bytes.charCodeAt(i);
     previewURL = URL.createObjectURL(new Blob([array],{type:mime}));
@@ -1070,6 +1297,19 @@ function mediaRow(row) {
   const info = `${kind} · ${new Date(row.time).toLocaleString()} · ${Math.ceil(row.bytes/1024)} KiB`;
   const actions = group('row',action('预览', () => previewMedia(row.id)));
   if (row.kind !== 'voice') {
+    actions.append(action('QQ 表情包', async () => {
+      const saved = (await command('stickers')).items.find(item => item.media === row.id);
+      if (saved) {
+        if (!confirm(`停止自动发送「${saved.label}」并取消收藏？`)) return;
+        await command('remove_sticker',{id:saved.id});
+        notice('已取消收藏');
+      } else {
+        const label = prompt('收藏后，Agent 可向所有已启用的 QQ 私聊和群聊自动发送此图。输入表情名称（如 开心，最多 16 字）确认：');
+        if (!label?.trim()) return;
+        await command('add_sticker',{media:row.id,label:label.trim()});
+        notice('已收藏为 QQ 表情包');
+      }
+    }));
     actions.append(action('识图',() => {
       selectedImage = row.id;
       $('mediaTools').open = true;
@@ -1100,7 +1340,7 @@ function mediaMode() {
   $('mediaResult').textContent = '';
 }
 let mediaVisit = 0;
-for (const id of ['attach','media']) on(id,'click', async () => {
+for (const id of ['attach']) on(id,'click', async () => {
   mediaVisit++;
   selectedImage = null;
   $('imageForm').reset();
@@ -1226,11 +1466,113 @@ async function loadPlugins(output) {
   $('pluginRows').replaceChildren(...plugins.map(p => pluginCard(p,output)));
   if (!plugins.length) $('pluginRows').textContent = '还没有安装插件';
 }
+function pluginFields(panel, tool) {
+  if (tool.input_format !== 'json') {
+    const input = make('textarea');
+    input.placeholder = '工具输入，请勿填写密钥';
+    input.setAttribute('aria-label','插件工具输入');
+    input.maxLength = 16384;
+    panel.append(input);
+    return () => input.value;
+  }
+  const {properties,required = []} = tool.schema;
+  const controls = Object.entries(properties).map(([name,field]) => {
+    const needed = required.includes(name);
+    const title = field.title || name;
+    const label = make('label',title + (needed ? ' *' : '（选填）'));
+    let input;
+    if (field.type === 'boolean' || field.enum) {
+      input = make('select');
+      input.add(new Option(needed ? '请选择' : '不填写',''));
+      if (field.enum) {
+        for (const option of field.enum) input.add(new Option(option,option));
+      } else {
+        input.add(new Option('是','true'));
+        input.add(new Option('否','false'));
+      }
+      input.required = needed;
+    } else if (field.type === 'string') {
+      input = make('textarea');
+      input.maxLength = 8192;
+    } else {
+      input = make('input');
+      input.type = 'number';
+      input.required = needed;
+      input.step = field.type === 'integer' ? '1' : 'any';
+      input.min = field.minimum ?? Number.MIN_SAFE_INTEGER;
+      input.max = field.maximum ?? Number.MAX_SAFE_INTEGER;
+      input.placeholder = field.type === 'integer' ? '整数' : '数字';
+    }
+    input.autocomplete = 'off';
+    label.append(input);
+    if (field.description) label.append(make('small',field.description));
+    panel.append(label);
+    return {name,field,input,needed,title};
+  });
+  return () => {
+    const args = Object.create(null);
+    for (const {name,field,input,needed,title} of controls) {
+      if (!input.reportValidity()) throw Error(`请检查「${title}」`);
+      const value = input.value;
+      if (value === '' && !needed) continue;
+      if (field.type === 'string') {
+        const length = [...value].length;
+        const min = field.minLength ?? 0, max = field.maxLength ?? 4096;
+        if (length < min || length > max) throw Error(`「${title}」需要 ${min} 到 ${max} 个字符`);
+        args[name] = value;
+      } else {
+        args[name] = field.type === 'boolean' ? value === 'true' : input.valueAsNumber;
+      }
+    }
+    return JSON.stringify(args);
+  };
+}
+function pluginRunner(p,apply,previousTool) {
+  const selector = make('select');
+  for (const tool of p.tools) selector.add(new Option(tool.name,tool.name));
+  if (previousTool) selector.value = previousTool;
+  const label = make('label','工具');
+  label.append(selector);
+  const panel = make('div');
+  function render() {
+    const tool = p.tools[selector.selectedIndex];
+    panel.replaceChildren(make('p',tool.description));
+    if (tool.agent === false) panel.append(make('small','仅手动运行'));
+    const read = pluginFields(panel,tool);
+    const missing = (tool.permissions ?? p.permissions).filter(right => !tool.granted.includes(right));
+    if (missing.length) panel.append(make('small','未授权：' + missing.map(permissionLabel).join('、')));
+    const choices = tool.granted.map(permission => {
+      const box = make('input');
+      box.type = 'checkbox';
+      box.value = permission;
+      box.checked = !permission.startsWith('net:');
+      const option = make('label');
+      option.append(box, document.createTextNode(` 本次允许${permissionLabel(permission)}`));
+      panel.append(option);
+      return box;
+    });
+    panel.append(action(`运行 ${tool.name}`,async () => {
+      const input = read();
+      if (new TextEncoder().encode(input).length > 16384) throw Error('工具输入不能超过 16 KiB');
+      const approved = choices.filter(box => box.checked).map(box => box.value);
+      const rights = approved.map(permissionLabel).join('、') || '无';
+      for (const box of choices) if (box.value.startsWith('net:')) box.checked = false;
+      selector.disabled = true;
+      try {
+        await apply('run',{tool:tool.name,input,approved,expected_revision:p.revision},`将输入交给 ${tool.name} 并执行一次？\n本次权限：${rights}`);
+      } finally { selector.disabled = false; }
+    }));
+  }
+  selector.onchange = render;
+  render();
+  return group('plugin-runner',label,panel);
+}
 function pluginCard(p,output) {
   const reference = {id:p.id,expected_sha256:p.sha256};
   const state = {enabled:'已启用',disabled:'已停用',faulted:'故障'}[p.status];
   const title = `${p.name} · ${p.version} · ${state}`;
-  const card = group('entry plugin',make('h3',title),make('small',`${p.id} · ${p.source === 'example' ? '随附示例' : '本机导入'}`),make('p',p.description));
+  const source = p.source === 'example' ? '随附示例' : p.source === 'market' ? '云端市场' : '本机导入';
+  const card = group('entry plugin',make('h3',title),make('small',`${p.id} · ${source}`),make('p',p.description));
   const digest = make('details');
   digest.append(make('summary','包校验值'),make('p',`SHA-256 ${p.sha256}`));
   card.append(digest);
@@ -1241,7 +1583,7 @@ function pluginCard(p,output) {
     let result;
     try {
       const response = await command('plugin_' + op,{...reference,...fields,confirmed:question ? true : undefined});
-      if (op === 'run') result = {...reference,text:response.result};
+      if (op === 'run') result = {...reference,tool:fields.tool,text:response.result};
     } finally {
       if (visit === pluginVisit) await loadPlugins(result);
     }
@@ -1251,6 +1593,15 @@ function pluginCard(p,output) {
     card.append(group('row',make('span',label),action(granted ? '撤销' : '授权',() => granted
       ? apply('revoke',{permission})
       : apply('grant',{permission},`允许${label}？授权持续到撤销、更新或卸载。${permission.startsWith('net:') ? '插件可向此域名发送数据。' : ''}`))));
+  }
+  if (p.tasks?.length) {
+    card.append(make('h4','后台任务'));
+    for (const task of p.tasks) {
+      const state = {scheduled:'等待运行',running:'正在运行',completed:'已完成',cancelled:'已取消'}[task.state] ?? task.state;
+      const row = group('row',make('span',`${task.id} · ${state} · 尝试 ${task.attempts}`));
+      if (['scheduled','running'].includes(task.state)) row.append(action('取消',() => apply('task_cancel',{task_id:task.id})));
+      card.append(row);
+    }
   }
   const controls = [];
   for (const [key,value] of Object.entries(p.settings)) {
@@ -1267,37 +1618,9 @@ function pluginCard(p,output) {
     const settings = Object.fromEntries(controls.map(([key,field]) => [key,field.value]));
     return apply('configure',{settings});
   }));
-  if (p.status === 'enabled') {
-    const input = make('textarea');
-    input.placeholder = '工具输入，请勿填写密钥';
-    input.setAttribute('aria-label','插件工具输入');
-    input.maxLength = 16384;
-    card.append(input);
-    const choices = p.granted.map(permission => {
-      const box = make('input');
-      box.type = 'checkbox';
-      box.value = permission;
-      box.checked = !permission.startsWith('net:');
-      const label = make('label');
-      label.append(box, document.createTextNode(` 本次允许${permissionLabel(permission)}`));
-      card.append(label);
-      return box;
-    });
-    const tools = group('row');
-    for (const tool of p.tools) {
-      const run = action(`运行 ${tool.name}`,() => {
-        if (new TextEncoder().encode(input.value).length > 16384) throw Error('工具输入不能超过 16 KiB');
-        const approved = choices.filter(box => box.checked).map(box => box.value);
-        const rights = approved.map(permissionLabel).join('、') || '无';
-        for (const box of choices) if (box.value.startsWith('net:')) box.checked = false;
-        return apply('run',{tool:tool.name,input:input.value,approved,expected_revision:p.revision},`将输入交给 ${tool.name} 并执行一次？\n本次权限：${rights}`);
-      });
-      run.title = tool.description;
-      tools.append(run);
-    }
-    card.append(tools);
-  }
-  if (output?.id === p.id && output.expected_sha256 === p.sha256) card.append(make('p',`运行结果\n${output.text || '（空）'}`));
+  const result = output?.id === p.id && output.expected_sha256 === p.sha256 ? output : null;
+  if (p.status === 'enabled') card.append(pluginRunner(p,apply,result?.tool));
+  if (result) card.append(make('p',`${result.tool} 运行结果\n${result.text || '（空）'}`));
   const buttons = group('row');
   if (p.status === 'disabled') buttons.append(action('启用',() => apply('enable',{},'启用插件并恢复已授予的权限？')));
   else buttons.append(action('停用',() => apply('disable')),action('重载',() => apply('reload',{},'重新加载并启用插件？')));
@@ -1343,3 +1666,43 @@ on('pluginForm','submit', async () => {
 });
 
 start().catch(e => notice(e.message));
+
+{
+  let config, revision, generation = 0;
+  function clearImport() {
+    generation++;
+    config = undefined;
+    $('aiFile').value = $('aiResult').textContent = '';
+    $('aiDetails').hidden = true;
+    $('aiModels').replaceChildren();
+  }
+  $('config').addEventListener('close', clearImport);
+  $('aiCancel').onclick = clearImport;
+  $('aiChoose').onclick = () => { clearImport(); $('aiFile').click(); };
+  on('aiFile','change',async () => {
+    const file = $('aiFile').files[0], visit = generation;
+    if (!file) return;
+    if (file.size > 96 * 1024) throw Error('配置文件不能超过 96 KiB');
+    let input;
+    try { input = JSON.parse(await file.text()); } catch { throw Error('请选择有效的 AI 配置文件'); }
+    const info = await command('ai_preview',{config:input});
+    if (visit !== generation) return;
+    config = input;
+    revision = info.revision;
+    $('aiOrigin').textContent = info.name + ' · ' + info.base_url + ' · ' + info.models.length + ' 个模型' + (revision ? '，将更新此连接密钥' : '');
+    $('aiModels').replaceChildren(...info.models.map(m => new Option((info.tts.includes(m) ? '语音 · ' : '') + m,m,true,true)));
+    $('aiDetails').hidden = false;
+  });
+  on('aiApply','click', async () => {
+    const models = [...$('aiModels').selectedOptions].map(row => row.value);
+    if (!models.length || !config) throw Error('请至少选择一个模型');
+    const tts = (config.tts || []).filter(m => models.includes(m));
+    const result = await command('ai_import',{config:{...config,models,tts},revision,confirmed:true});
+    clearImport();
+    await refresh();
+    if (!$('config').open) return;
+    if (tts.length && tts.length === models.length) $('purpose').value = 'tts';
+    configure(result.id);
+    $('aiResult').textContent = '已添加 ' + result.added + ' 个模型，跳过 ' + (models.length-result.added) + ' 个已有模型。请选择用途并绑定。';
+  });
+}
