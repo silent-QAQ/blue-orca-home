@@ -76,6 +76,11 @@ jobs:
           apk_version = gradle["elements"][0]["versionCode"]
           if apk_version != int(match.group(1)):
               raise SystemExit(f"Tag versionCode {match.group(1)} does not match APK versionCode {apk_version}.")
+          apk_version_name = gradle["elements"][0]["versionName"]
+          if tag != f"v{apk_version_name}-build{apk_version}":
+              raise SystemExit("Release tag does not match the APK version.")
+          if gradle["applicationId"] != "com.blueorca.home":
+              raise SystemExit("Unexpected Android application ID.")
           apk = Path("release/blue-orca-home-android.apk")
           digest = hashlib.sha256(apk.read_bytes()).hexdigest()
           metadata = {
@@ -93,6 +98,7 @@ jobs:
         with:
           name: 大肥鱼之家 ${{ steps.package.outputs.version }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             release/blue-orca-home-android.apk
             release/update.json
