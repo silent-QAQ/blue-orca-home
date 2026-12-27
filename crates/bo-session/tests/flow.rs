@@ -341,10 +341,10 @@ impl Fixture {
                 let Some(request) = read_request(&socket) else {
                     break;
                 };
-                tx.send(request).unwrap();
                 let (mime, body, paused) = match replies.next() {
                     Some(Reply::RateLimited) => {
                         write!(socket,"HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                        tx.send(request).unwrap();
                         continue;
                     }
                     Some(Reply::Json(value)) => ("application/json", value.to_string(), false),
@@ -358,6 +358,8 @@ impl Fixture {
                 };
                 let len = body.len() + usize::from(paused);
                 write!(socket,"HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n{body}").unwrap();
+                // The cancellation test may close the client socket as soon as it sees the request.
+                tx.send(request).unwrap();
                 if paused {
                     pending.push(socket);
                 }
