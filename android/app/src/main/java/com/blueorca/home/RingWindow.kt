@@ -35,6 +35,15 @@ internal class RingWindow(context: Context) : FrameLayout(context) {
     ).map { PathParser.createPathFromPathData(it) }
     private var pressedSlice = -1
     private var startedSlice = -1
+    var voiceSlice = -1
+    var onVoiceDown: () -> Unit = {}
+    var press: VoicePress? = null
+        private set
+    fun beginPress() = VoicePress().also { press = it }
+    fun finishPress(send: Boolean) {
+        press?.finish(send)
+        press = null
+    }
     private val count get() = childCount - 1 // The last child is always the central ball.
     init { setWillNotDraw(false) }
 
@@ -80,8 +89,23 @@ internal class RingWindow(context: Context) : FrameLayout(context) {
     }
 
     override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+        // The menu is rebuilt on down. Keep the gesture on the window, not its removed button.
+        if (press != null) {
+            when (event.actionMasked) {
+                MotionEvent.ACTION_UP -> finishPress(true)
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> finishPress(false)
+                MotionEvent.ACTION_DOWN -> finishPress(false)
+            }
+            if (event.actionMasked != MotionEvent.ACTION_DOWN) return true
+        }
         val r = width / 2f
         val index = ringIndex(event.x - r, event.y - r, r, count)
+        if (event.actionMasked == MotionEvent.ACTION_DOWN && index >= 0 && index == voiceSlice) {
+            startedSlice = -1
+            pressedSlice = -1
+            onVoiceDown()
+            return true
+        }
         if (event.actionMasked == MotionEvent.ACTION_DOWN) startedSlice = index
         if (startedSlice < 0) return super.dispatchTouchEvent(event)
         val click = event.actionMasked == MotionEvent.ACTION_UP && index == startedSlice

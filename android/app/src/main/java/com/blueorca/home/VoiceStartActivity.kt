@@ -14,7 +14,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.*
 
-internal fun startBallVoice(context: Context, free: Boolean) {
+internal fun startBallVoice(context: Context, free: Boolean, pressId: Long? = null) {
     if (BallVoiceService.running) { BallVoiceService.stop(); return }
     if (context.getSystemService(KeyguardManager::class.java)?.isKeyguardLocked != false) return
     if (!Settings.canDrawOverlays(context) || !context.canNotify()) {
@@ -23,7 +23,8 @@ internal fun startBallVoice(context: Context, free: Boolean) {
     }
     try {
         context.startActivity(Intent(context, VoiceStartActivity::class.java)
-            .putExtra("free", free).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION))
+            .putExtra("free", free).putExtra("press", pressId ?: 0L)
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_NO_ANIMATION))
     } catch (_: RuntimeException) {
         Toast.makeText(context, "请允许后台启动语音，或回到应用再试。", Toast.LENGTH_SHORT).show()
     }
@@ -60,6 +61,12 @@ class VoiceStartActivity : ComponentActivity() {
             }
             return
         }
+        val free = intent.getBooleanExtra("free", false)
+        val pressId = intent.getLongExtra("press", 0L)
+        if (!free && (application as OrcaApplication).home.service?.voiceBall()?.pendingPress(pressId) == null) {
+            if (requested) fail("已授权，请重新按住说话。") else finish()
+            return
+        }
         starting = true
         lifecycleScope.launch {
             try {
@@ -68,7 +75,7 @@ class VoiceStartActivity : ComponentActivity() {
                     BallVoiceService.launching = ready
                     try {
                         startForegroundService(Intent(this@VoiceStartActivity, BallVoiceService::class.java)
-                            .putExtra("free", intent.getBooleanExtra("free", false)))
+                            .putExtra("free", free).putExtra("press", pressId))
                         if (withTimeoutOrNull(5000) { ready.await() } == null) fail("语音启动超时，请重试。")
                     } finally {
                         if (BallVoiceService.launching === ready) BallVoiceService.launching = null

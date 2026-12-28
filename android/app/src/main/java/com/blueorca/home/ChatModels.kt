@@ -314,7 +314,7 @@ private fun ModelScene(store: ChatStore, data: ChatSnapshot, scene: Pair<String,
         "stt" -> when (speech) {
             SpeechMode.Local -> "单次语音和自由语音均在手机上识别普通话，无需绑定 API。录音不上传，识别后的文字发给当前会话。"
             SpeechMode.Online -> "单次语音和自由语音都会将录音发送到下方选定的在线转写模型。请选择支持 audio/transcriptions 的模型。"
-            SpeechMode.System -> "单次语音使用手机系统识别服务，是否联网由系统决定。自由语音使用内置本地中文模型。"
+            SpeechMode.System -> "单次语音使用系统识别，是否联网由系统决定。自由语音和开启悬浮球降噪的单次语音使用本地中文识别。"
         }
         "vision" -> "用于带图聊天、图片识别和识图工具。"
         "diary" -> "用于整理会话历史，不会改变聊天模型。"

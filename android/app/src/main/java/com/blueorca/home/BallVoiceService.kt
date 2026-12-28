@@ -81,9 +81,15 @@ class BallVoiceService : Service() {
                 FloatingBall(this, home).also { it.show() }
             }
             ball = surface
+            val press = if (free) null else surface.pendingPress(intent?.getLongExtra("press", 0L) ?: 0L)
+            if (!free && press == null) {
+                ready.complete(Unit)
+                end()
+                return START_NOT_STICKY
+            }
             surface.voiceState(true)
             ready.complete(Unit)
-            session = scope.launch(start = CoroutineStart.LAZY) { converse(surface, free) }
+            session = scope.launch(start = CoroutineStart.LAZY) { converse(surface, press) }
             session?.start()
         } catch (_: RuntimeException) {
             ready.completeExceptionally(IllegalStateException("无法启动语音"))
@@ -130,8 +136,9 @@ class BallVoiceService : Service() {
         return target
     }
 
-    private suspend fun converse(view: FloatingBall, free: Boolean) {
-        val mode = SpeechMode.read(livePrefs()).let { if (free && it == SpeechMode.System) SpeechMode.Local else it }
+    private suspend fun converse(view: FloatingBall, press: VoicePress?) {
+        val free = press == null
+        val mode = livePrefs().captureMode(free)
         val offline = if (mode == SpeechMode.Local) LocalSpeech() else null
         val conversationJob = currentCoroutineContext().job
         AvatarSound.beginConversation(conversationJob)
@@ -141,7 +148,8 @@ class BallVoiceService : Service() {
             owner = thread
             checkSession(thread)
             val target = if (mode == SpeechMode.Online) onlineTarget(view) else null
-            offline?.prepare(applicationContext)
+            check(press?.held != false) { "准备完成，请重新按住说话。" }
+            if (free) offline?.prepare(applicationContext)
             var first = true
             do {
                 checkSession(thread)
@@ -150,10 +158,11 @@ class BallVoiceService : Service() {
                 if (first) { view.clearSubtitle(); first = false }
                 view.voiceState(true, recording = true)
                 val text = if (mode == SpeechMode.System) {
-                    systemSpeech(this, view::level)
+                    systemSpeech(this, checkNotNull(press), view::level)
                 } else {
-                    val audio = NanoWhisper.record(free, view::level) { view.clearSubtitle() }
+                    val audio = NanoWhisper.record(press, livePrefs(), view::level) { view.clearSubtitle() }
                     view.voiceState(true)
+                    if (!free) offline?.prepare(applicationContext)
                     if (offline != null) offline.transcribe(audio) else {
                         val request = withContext(Dispatchers.Default) {
                             chatRequest("media_stt", "purpose" to "stt", "target" to checkNotNull(target),
@@ -241,7 +250,8 @@ class BallVoiceService : Service() {
     }
 }
 
-private suspend fun systemSpeech(context: Context, onLevel: (Float) -> Unit): String {
+internal suspend fun systemSpeech(context: Context, press: VoicePress, onLevel: (Float) -> Unit = {}): String {
+    check(press.held) { "请重新按住说话。" }
     check(SpeechRecognizer.isRecognitionAvailable(context)) { "系统识别不可用，请切换为本地中文。" }
     val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
     val answer = CompletableDeferred<String>()
@@ -264,8 +274,14 @@ private suspend fun systemSpeech(context: Context, onLevel: (Float) -> Unit): St
             }
         })
         recognizer.startListening(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
-            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
-        return withTimeoutOrNull(60_000) { answer.await() } ?: error("系统语音识别超时。")
+            .putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 60_000L)
+            .putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 60_000L))
+        return withTimeoutOrNull(60_000) {
+            press.awaitRelease()
+            if (!answer.isCompleted) recognizer.stopListening()
+            answer.await()
+        } ?: error("系统语音识别超时。")
     } finally {
         answer.cancel()
         recognizer.destroy()

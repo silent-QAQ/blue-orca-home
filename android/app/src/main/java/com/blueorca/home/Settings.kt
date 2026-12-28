@@ -23,6 +23,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import kotlin.math.roundToInt
 
 @Composable
 internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: () -> Unit) {
@@ -81,7 +82,31 @@ private fun BallSettings() {
                 }.onFailure { issue = "请在系统设置中允许悬浮窗。" }
             })
         }
-        Text("长按说一句，或点「自由语音」连续对话。声波随音量起伏，蓝字显示识别结果和回复。自由语音停顿 2 秒后自动发送，朗读结束再听下一句。点球结束语音。", color = chatMuted)
+        Text("按住「语音」或长按悬浮球说话，松开发送。自由语音停顿 2 秒后发送，朗读结束再听下一句。点球结束语音。", color = chatMuted)
+        val prefs = context.livePrefs()
+        var noiseGate by remember(prefs) { mutableStateOf(prefs.noiseGateEnabled()) }
+        var db by remember(prefs) { mutableIntStateOf(prefs.gateDb()) }
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("语音降噪", Modifier.weight(1f))
+            Switch(noiseGate, {
+                noiseGate = it
+                prefs.edit().putBoolean("voice_noise_gate", it).apply()
+            })
+        }
+        if (noiseGate) {
+            Text("降噪阈值  $db dBFS")
+            Slider(value = db.toFloat(), onValueChange = {
+                val next = it.roundToInt().coerceIn(gateRange)
+                if (next != db) {
+                    db = next
+                    prefs.edit().putInt("voice_gate_db", next).apply()
+                }
+            }, valueRange = gateRange.first.toFloat()..gateRange.last.toFloat(),
+                steps = gateRange.last - gateRange.first - 1)
+            Text("低于阈值的声音按静音处理。底噪多时向右调，轻声说话听不清时向左调。", color = chatMuted)
+            if (SpeechMode.read(prefs) == SpeechMode.System)
+                Text("系统识别无法过滤录音。开启降噪后，普通语音改用本地中文识别。", color = chatMuted)
+        }
         if (issue.isNotEmpty()) Text(issue, color = chatMuted)
         Row {
             VisualPicker(Visual.Ball, "更换球图标") { issue = "图标已更新" }

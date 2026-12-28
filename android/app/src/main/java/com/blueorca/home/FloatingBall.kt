@@ -84,7 +84,8 @@ internal class FloatingBall(private val service: Context, private val home: Home
         icon.setOnClickListener {
             if (active) BallVoiceService.tap() else { caption.clear(); layout(!expanded) }
         }
-        icon.setOnLongClickListener { toggleVoice(false); true }
+        root.onVoiceDown = { toggleVoice(false) }
+        icon.setOnLongClickListener { icon.isPressed = false; toggleVoice(false); true }
         val slop = ViewConfiguration.get(service).scaledTouchSlop
         var dx = 0f; var dy = 0f; var startX = 0; var startY = 0; var moved = false
         icon.setOnTouchListener { view, e ->
@@ -98,10 +99,17 @@ internal class FloatingBall(private val service: Context, private val home: Home
                         x = startX + mx.toInt(); y = startY + my.toInt(); position(size)
                     }
                 }
-                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> if (moved) {
-                    prefs.edit().putInt("ball_x", x).putInt("ball_y", y).apply()
+                MotionEvent.ACTION_UP -> {
+                    if (root.press != null) root.finishPress(true)
+                    if (moved) prefs.edit().putInt("ball_x", x).putInt("ball_y", y).apply()
+                    val handled = moved
                     moved = false
-                    return@setOnTouchListener true
+                    return@setOnTouchListener handled
+                }
+                MotionEvent.ACTION_CANCEL -> {
+                    if (root.press != null) root.finishPress(false)
+                    moved = false
+                    return@setOnTouchListener false
                 }
             }
             moved
@@ -119,6 +127,7 @@ internal class FloatingBall(private val service: Context, private val home: Home
     }
     fun suspendDisplay(hidden: Boolean) {
         if (hidden) {
+            root.finishPress(false)
             if (active) BallVoiceService.stop()
             caption.clear()
         }
@@ -129,13 +138,18 @@ internal class FloatingBall(private val service: Context, private val home: Home
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         if (root.parent != null) runCatching { wm.removeViewImmediate(root) }
     }
-    fun collapse() = layout(false)
+    fun collapse() {
+        root.finishPress(false)
+        layout(false)
+    }
+    fun pendingPress(id: Long) = root.press?.takeIf { it.id == id && it.held }
     fun toggleVoice(free: Boolean) {
         if (active) { BallVoiceService.stop(); return }
+        if (root.press != null) return
         if (expanded) layout(false)
         if (root.visibility != View.VISIBLE) return
         caption.clear()
-        startBallVoice(service, free)
+        startBallVoice(service, free, if (free) null else root.beginPress().id)
     }
     fun voiceState(running: Boolean, recording: Boolean = false) {
         if (expanded) layout(false)
@@ -176,11 +190,13 @@ internal class FloatingBall(private val service: Context, private val home: Home
     }
     private fun layout(open: Boolean) {
         expanded = open
+        root.voiceSlice = -1
         root.removeAllViews()
         val side = if (open) minOf(dp(248), metrics.widthPixels, metrics.heightPixels - dp(48)).coerceAtLeast(size) else size
         position(side)
         if (open) {
-            val items = listOf(BallMenu.Entry("对话") { popup("chat") }, BallMenu.Entry("语音") { toggleVoice(false) },
+            val voice = BallMenu.Entry("语音") { subtitle("按住语音键说话，松开发送") }
+            val items = listOf(BallMenu.Entry("对话") { popup("chat") }, voice,
                 BallMenu.Entry("截图") { popup("capture") }, BallMenu.Entry("打开") {
                     service.startActivity(Intent(service, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                 }, BallMenu.Entry("隐藏") { home.hideBall() }, BallMenu.Entry("自由语音") { toggleVoice(true) },
@@ -189,6 +205,7 @@ internal class FloatingBall(private val service: Context, private val home: Home
                     prefs.setVoiceLevel(next)
                     Toast.makeText(service,"壁纸声音 · ${next.title}",Toast.LENGTH_SHORT).show()
                 }) + BallMenu.entries()
+            root.voiceSlice = items.indexOf(voice)
             val diameter = side / 4
             val r = side * LABEL_RADIUS / 2
             items.forEachIndexed { i, entry ->
@@ -200,6 +217,7 @@ internal class FloatingBall(private val service: Context, private val home: Home
                     setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, side * if (entry.title.length > 3) .046f else .056f)
                     setPadding(0, (side * .095f).roundToInt(), 0, 0)
                     contentDescription = when (i) {
+                        root.voiceSlice -> "按住说话，松开发送"
                         3 -> "打开大肥鱼之家"
                         6 -> "壁纸声音：${prefs.voiceLevel().title}，点击切换"
                         else -> entry.title
