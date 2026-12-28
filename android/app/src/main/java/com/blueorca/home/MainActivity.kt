@@ -106,6 +106,7 @@ internal enum class AppPage(val title: String, val icon: String = "") {
     Chat("聊天", "M6 4 H18 Q21 4 21 7 V15 Q21 18 18 18 H10 L5 21 V18 Q3 17 3 15 V7 Q3 4 6 4 Z M8 9 H16 M8 13 H13"),
     Agent("Agent 任务", "M4 5 H20 V19 H4 Z M8 9 L11 12 L8 15 M13 15 H17"),
     Character("角色外观", "M8 3 Q12 9 16 3 L22 7 L19 12 L17 11 V21 H7 V11 L5 12 L2 7 Z M7 16 H17"),
+    Community("社区工具", "M4 6 H20 V17 H11 L6 21 V17 H4 Z M8 10 H16 M8 13 H14"),
     Social("社交", "M4 7 H20 V18 H4 Z M7 4 H17 M8 11 H16 M8 15 H13"),
     Memory("记忆", "M12 6 Q8 3 3 5 V19 Q8 17 12 20 Q16 17 21 19 V5 Q16 3 12 6 V20 M6 9 L9 10 M15 10 L18 9"),
     Models("模型", "M3 7 L12 2 L21 7 L12 12 Z M3 12 L12 17 L21 12 M3 17 L12 22 L21 17"),
@@ -158,6 +159,7 @@ private fun AppPages(home: HomeRuntime, status: CoreStatus.Ready, linux: () -> L
                     }
                 }
             }
+            AppPage.Community -> CommunityPage(::open)
             AppPage.Models -> ModelCenter(path, modelEntry) { open(AppPage.Connections) }
             AppPage.Connections -> Connections(path, ::back)
             AppPage.Settings -> SettingsMenu(settingsScroll, ::open, ::back)

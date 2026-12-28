@@ -41,6 +41,7 @@
         <activity android:name=".QuickChatActivity" android:exported="false" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.quick" android:launchMode="singleTask"
             android:theme="@style/QuickTheme" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".MediaLoginActivity" android:process=":browse" android:exported="false" android:configChanges="orientation|screenSize|keyboardHidden" />
         <service android:name=".LiveWallpaperService" android:label="@string/live_wallpaper_name"
             android:permission="android.permission.BIND_WALLPAPER" android:exported="true">
             <intent-filter><action android:name="android.service.wallpaper.WallpaperService" /></intent-filter>
