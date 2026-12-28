@@ -129,6 +129,7 @@ pub(super) struct Overlay {
     depleted: bool,
     pub working: bool,
     pub dwelling: Option<String>,
+    rgba: Option<u32>,
     pub farm: Option<Value>,
     door: Option<bool>,
     pub project: Option<String>,
@@ -251,14 +252,34 @@ pub(super) async fn chunk(
     // A teleport during generation invalidates this response. Check again and
     // project only the actors and overrides inside this one authorized block.
     let row=g.pool.get().await.map_err(busy)?.query_opt(
-        "SELECT (SELECT jsonb_agg(jsonb_build_object('id',a.id,'name',a.display_name,
+        "WITH land AS MATERIALIZED (
+             SELECT * FROM travel_land($2,$4,$6,$5,$7)
+         ), facades AS (
+             SELECT h.owner, h.cx-h.level-2+shift.dx-r.origin_x AS x0,
+                    h.cy-h.level-2+shift.dy-r.origin_y AS y0, r.cells
+             FROM (SELECT DISTINCT dwelling FROM land WHERE dwelling IS NOT NULL) visible
+             JOIN frontier_homes h ON h.owner=visible.dwelling AND h.world_id=$2
+             CROSS JOIN LATERAL (
+                 SELECT origin_x,origin_y,cells FROM home_canvas_revisions
+                 WHERE owner=h.owner AND layer='exterior' ORDER BY sequence DESC LIMIT 1
+             ) r
+             CROSS JOIN LATERAL (
+                 SELECT coalesce(sum(expand_left),0)::int AS dx,coalesce(sum(expand_up),0)::int AS dy
+                 FROM home_projects WHERE owner=h.owner AND completed_ms IS NOT NULL
+             ) shift
+         ), artwork AS (
+             SELECT f.owner,f.x0+c.x AS x,f.y0+c.y AS y,c.rgba
+             FROM facades f CROSS JOIN LATERAL jsonb_to_recordset(f.cells) c(x int,y int,rgba bigint)
+         )
+         SELECT (SELECT jsonb_agg(jsonb_build_object('id',a.id,'name',a.display_name,
              'x',a.x-$8,'y',a.y-$8,'appearance_version',coalesce(rp.appearance_version,0),
              'appearance',rp.appearance)) FROM players a LEFT JOIN resident_profiles rp ON rp.id=a.id WHERE a.world_id=p.world_id AND a.id<>p.id
              AND NOT a.suspended AND a.inside IS NULL AND a.last_seen>now()-interval '30 seconds'
              AND a.x BETWEEN $4 AND $5 AND a.y BETWEEN $6 AND $7
              AND NOT EXISTS (SELECT FROM relations r WHERE status='blocked'
                  AND ((r.player=p.id AND r.other=a.id) OR (r.player=a.id AND r.other=p.id)))) ,
-         (SELECT coalesce(jsonb_agg(c),'[]'::jsonb) FROM travel_land(p.world_id,$4,$6,$5,$7) c)
+         (SELECT coalesce(jsonb_agg(to_jsonb(c)||jsonb_build_object('rgba',a.rgba)),'[]'::jsonb)
+          FROM land c LEFT JOIN artwork a ON a.owner=c.dwelling AND a.x=c.x AND a.y=c.y)
          FROM players p WHERE p.id=$1 AND p.world_id=$2 AND p.view_epoch=$3 AND NOT p.suspended AND p.inside IS NULL",
         &[&p.id,&world,&epoch,&x0,&(x0+width-1),&y0,&(y0+height-1),&CENTER])
         .await.map_err(busy)?.ok_or_else(outside)?;
@@ -287,7 +308,7 @@ pub(super) async fn chunk(
         if let Some(owner) = &o.dwelling {
             homes.push(
                 json!({"x":o.x-CENTER,"y":o.y-CENTER,"owner":owner,"door":o.door,
-                "project_id":o.project,"passage":o.passage}),
+                "project_id":o.project,"passage":o.passage,"rgba":o.rgba}),
             );
         }
         if let Some(mut farm) = o.farm.clone() {

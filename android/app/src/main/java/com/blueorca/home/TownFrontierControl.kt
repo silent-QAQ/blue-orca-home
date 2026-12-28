@@ -3,6 +3,8 @@ package com.blueorca.home
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -43,6 +45,25 @@ internal fun FrontierControlPanel(data: JSONObject, busy: Boolean, act: TownAct)
             "paused" -> "已暂停 · 可接管角色或重新授权。"
             else -> "当前由真人操作。"
         })
+        val goals = mapOf("auto" to "自主决策", "home" to "建设家园", "farm" to "耕种", "earn" to "赚取鲸币", "rest" to "休息")
+        control.nullableString("reason")?.takeIf { it.isNotBlank() }?.let { Text("Agent 决策依据：$it") }
+        val suggestion = control.optJSONObject("suggestion")
+        if (suggestion != null) {
+            val response = when (suggestion.nullableString("decision")) {
+                "accepted", "accept" -> "已采纳"
+                "declined", "rejected", "reject" -> "未采纳"
+                null, "pending" -> "待回应"
+                else -> suggestion.optString("decision")
+            }
+            Text("上次建议：${goals[suggestion.optString("goal")] ?: suggestion.optString("goal")} · $response")
+        }
+        if (canManage && mode == "agent" && control.optBoolean("lease_active")) {
+            Text("你可以旁观并提出建议，由 Agent 决定是否采纳。")
+            val goal = TownChoice("建议目标", goals, busy)
+            Button({ act("control.suggest", townData("goal" to goal)) }, enabled = !busy && goal.isNotBlank()) {
+                Text("提交建议")
+            }
+        }
         budget?.let {
             Text("上次同步：今日已用 ${it.optLong("used_today")} · 剩余 ${it.optLong("remaining_today")} 鲸币")
             Text("单笔上限 ${it.optLong("single_limit")} · 保留 ${it.optLong("min_balance")} · 可新增承诺 ${it.optLong("available_to_commit")} 鲸币")
@@ -52,6 +73,9 @@ internal fun FrontierControlPanel(data: JSONObject, busy: Boolean, act: TownAct)
             TownRow {
                 Button({ act("control.take", JSONObject()) }, enabled = !busy && mode != "manual") { Text("真人接管") }
                 TextButton({ act("control.pause", JSONObject()) }, enabled = !busy && mode == "agent") { Text("暂停 Agent") }
+            }
+            if (mode == "agent") TownConfirm("撤销控制", "撤销当前 Agent 的操作授权并暂停角色？", !busy) {
+                act("control.revoke", JSONObject())
             }
             Text(if (ready) "授权给本账号当前登录的 Agent。留空按 0 处理。" else "请先让 Agent 使用本账号登录，再点击页面顶部的刷新。")
             if (ready) {
@@ -63,6 +87,45 @@ internal fun FrontierControlPanel(data: JSONObject, busy: Boolean, act: TownAct)
                     act("control.grant", townData("daily_limit" to dailyLimit,
                         "single_limit" to singleLimit, "min_balance" to minBalance))
                 }, enabled = valid && !busy) { Text(if (mode == "agent") "更新授权" else "交给 Agent") }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FrontierAgentKeys(keys: List<JSONObject>?, fresh: String?, busy: Boolean, dismiss: () -> Unit,
+    create: (String, List<String>) -> Unit, revoke: (String) -> Unit) {
+    val labels = mapOf("observe" to "观察", "work" to "移动与工作", "market" to "交易与委托",
+        "organization" to "村庄与合作社", "housing" to "建房与租赁", "social" to "社交", "creative" to "形象与画布")
+    var name by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf(listOf("observe")) }
+    Text("Agent 密钥", style = MaterialTheme.typography.titleMedium)
+    Text("默认只允许观察。同一居民只能有一个活跃 Agent；登录后到小镇页授权操作并设置额度。")
+    if (fresh != null) {
+        Text("此密钥只显示一次，请妥善保存。")
+        SelectionContainer { Text(fresh) }
+        Button(dismiss, enabled = !busy) { Text("已保存，隐藏密钥") }
+    } else {
+        OutlinedTextField(name, { name = it.take(80) }, Modifier.fillMaxWidth(), enabled = !busy,
+            singleLine = true, label = { Text("密钥名称") })
+        TownRow {
+            for ((scope, label) in labels) FilterChip(scope in selected, {
+                selected = if (scope in selected) selected - scope else selected + scope
+            }, { Text(label) }, enabled = !busy && scope != "observe")
+        }
+        Button({ create(name.trim(), selected) }, enabled = !busy && name.isNotBlank()) { Text("生成密钥") }
+    }
+    if (keys != null && keys.isEmpty()) Text("暂无有效密钥")
+    for (key in keys.orEmpty()) androidx.compose.runtime.key(key.optString("id")) {
+        val keyName = key.optString("name")
+        val scopeNames = key.optJSONArray("scopes")?.let { fields ->
+            (0 until fields.length()).joinToString("、") { labels[fields.optString(it)] ?: fields.optString(it) }
+        }.orEmpty()
+        ChatCard {
+            Text("$keyName · ${townTime(key.optLong("created_at"))}")
+            Text(scopeNames)
+            TownConfirm("撤销密钥", "撤销 $keyName 后无法再用它登录。确认撤销？", !busy && fresh == null) {
+                revoke(key.getString("id"))
             }
         }
     }

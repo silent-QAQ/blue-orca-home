@@ -13,6 +13,9 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.platform.LocalContext
@@ -29,7 +32,8 @@ private const val Rows = 32
 private val Terrain = listOf(0xFF98B866, 0xFFE2C58A, 0xFFA58460, 0xFF5BACC9,
     0xFF376C9F, 0xFFD1B284, 0xFF698751, 0xFF609AA6).map(::Color)
 
-internal data class FrontierTarget(val x: Int, val y: Int, val tile: Int, val farm: JSONObject?, val objectKind: Int?)
+internal data class FrontierTarget(val x: Int, val y: Int, val tile: Int, val farm: JSONObject?,
+    val resource: JSONObject?, val home: JSONObject?)
 
 private class FrontierMapChunk(body: JSONObject, world: String, epoch: Long, cx: Int, cy: Int) {
     val x = cx * ChunkSide - Edge
@@ -37,6 +41,7 @@ private class FrontierMapChunk(body: JSONObject, world: String, epoch: Long, cx:
     val width = minOf(ChunkSide, Edge - x)
     val height = minOf(ChunkSide, Edge - y)
     val tiles: IntArray
+    val entrances: List<GridPoint>
     val layers: List<List<JSONObject>>
     init {
         require(body.getString("world_id") == world && body.getLong("view_epoch") == epoch &&
@@ -46,6 +51,11 @@ private class FrontierMapChunk(body: JSONObject, world: String, epoch: Long, cx:
         val cells = body.getJSONArray("tiles")
         require(cells.length() == width * height)
         tiles = IntArray(cells.length()) { cells.getInt(it) }
+        val villageEntries = body.optJSONArray("village_entries")
+        entrances = List(villageEntries?.length() ?: 0) { index ->
+            val point = requireNotNull(villageEntries).getJSONArray(index)
+            GridPoint(point.getInt(0), point.getInt(1))
+        }
         layers = listOf("decorations", "farm_cells", "home_cells", "market_cells", "facility_cells", "residents")
             .map { body.rows(it).filter { cell -> cell.optInt("x", Int.MIN_VALUE) in x until x + width &&
                 cell.optInt("y", Int.MIN_VALUE) in y until y + height } }
@@ -53,8 +63,8 @@ private class FrontierMapChunk(body: JSONObject, world: String, epoch: Long, cx:
 }
 
 @Composable
-internal fun FrontierMap(base: String, token: String, state: JSONObject,
-    spriteFetch: suspend (String) -> ByteArray, onSelect: (FrontierTarget) -> Unit,
+internal fun FrontierMap(base: String, token: String, state: JSONObject, towers: List<JSONObject>,
+    spriteFetch: suspend (String) -> ByteArray, selection: @Composable (FrontierTarget) -> Unit,
     fetch: suspend (String) -> JSONObject) {
     val place = state.getJSONObject("location")
     val world = place.getString("world_id")
@@ -75,13 +85,14 @@ internal fun FrontierMap(base: String, token: String, state: JSONObject,
     val latestFetch by rememberUpdatedState(fetch)
     val cache = remember(base, resident, world, epoch) { mutableStateMapOf<GridPoint, FrontierMapChunk>() }
     var error by remember(base, resident, world, epoch) { mutableStateOf(false) }
-    LaunchedEffect(base, token, resident, world, epoch, visible) {
+    val fieldSignature = state.rows("fields").map { field ->
+        listOf(field.optInt("x"), field.optInt("y"), field.optBoolean("wet"), field.optJSONObject("plant")?.optInt("crop"))
+    }
+    LaunchedEffect(base, token, resident, world, epoch, visible, fieldSignature) {
         cache.keys.retainAll(visible.toSet())
-        var refresh = false
         while (true) {
             var missed = false
             for (pos in visible) {
-                if (!refresh && pos in cache) continue
                 try {
                     val body = latestFetch("worlds/$world/chunks/${pos.x}/${pos.y}?view_epoch=$epoch")
                     cache[pos] = FrontierMapChunk(body, world, epoch, pos.x, pos.y)
@@ -93,7 +104,6 @@ internal fun FrontierMap(base: String, token: String, state: JSONObject,
             }
             error = missed
             delay(if (missed) 4_000 else 12_000)
-            refresh = true
         }
     }
     val context = LocalContext.current
@@ -102,23 +112,24 @@ internal fun FrontierMap(base: String, token: String, state: JSONObject,
     }
     val frame = frontierSpriteFrame(base, resident, token, state, self, spriteFetch)
     val sprite = frame?.image ?: defaultSprite
-    val actors = remember(resident, world, epoch) { mutableStateMapOf<String, FrontierSpriteFrame>() }
+    val actors = mutableMapOf<String, FrontierSpriteFrame>()
+    val decorations = remember { List(32) { townDecorationBitmap(it).asImageBitmap() } }
+    val hudPaint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { color = android.graphics.Color.WHITE } }
     val visibleResidents = visible.flatMap { cache[it]?.layers?.lastOrNull().orEmpty() }
         .filter { it.optInt("x") in left until left + Columns && it.optInt("y") in top until top + Rows }
         .distinctBy { it.optString("id") }
     for (actor in visibleResidents) {
         val id = actor.optString("id")
         val manifest = actor.optJSONObject("appearance")
-        if (id.isNotBlank() && manifest != null) {
+        if (id.isNotBlank() && manifest != null) key(id) {
             val actorState = remember(id, actor.optLong("appearance_version"), manifest) {
                 JSONObject().put("appearance", manifest).put("appearance_version", actor.optLong("appearance_version"))
             }
             val actorFrame = frontierSpriteFrame(base, id, token, actorState,
                 GridPoint(actor.optInt("x"), actor.optInt("y")), spriteFetch)
-            if (actorFrame != null) actors[id] = actorFrame else actors.remove(id)
-        } else actors.remove(id)
+            actorFrame?.let { actors[id] = it }
+        }
     }
-    actors.keys.retainAll(visibleResidents.map { it.optString("id") }.toSet())
     val weather = when (state.optJSONObject("weather")?.optString("current")) {
         "sunny" -> "晴天"
         "rain" -> "雨天"
@@ -127,20 +138,27 @@ internal fun FrontierMap(base: String, token: String, state: JSONObject,
         else -> "天气未知"
     }
     Text("$weather · ${self.x}, ${self.y}" + if (error) " · 地图加载失败，正在重试" else "")
-    Canvas(Modifier.fillMaxWidth().aspectRatio(960f / 512f).pointerInput(left, top, cache.keys.toList()) {
+    var selected by remember(base, resident, world, epoch) { mutableStateOf<GridPoint?>(null) }
+    Canvas(Modifier.fillMaxWidth().aspectRatio(960f / 540f).pointerInput(left, top, cache) {
         detectTapGestures { tap ->
+            val yPixel = tap.y / size.height * 540f - 28f
+            if (yPixel < 0) return@detectTapGestures
             val x = left + (tap.x / size.width * Columns).toInt().coerceIn(0, Columns - 1)
-            val y = top + (tap.y / size.height * Rows).toInt().coerceIn(0, Rows - 1)
-            val chunk = cache[GridPoint((x + Edge) / ChunkSide, (y + Edge) / ChunkSide)] ?: return@detectTapGestures
-            val farm = chunk.layers[1].firstOrNull { it.optInt("x") == x && it.optInt("y") == y }
-            val objectKind = chunk.layers[0].firstOrNull { it.optInt("x") == x && it.optInt("y") == y }?.optInt("kind")
-            onSelect(FrontierTarget(x,y,chunk.tiles[(y-chunk.y)*chunk.width+x-chunk.x],farm,objectKind))
+            val y = top + (yPixel / 16f).toInt().coerceIn(0, Rows - 1)
+            selected = GridPoint(x, y)
         }
     }) {
         val step = size.width / Columns
+        val hud = size.height * 28f / 540f
         fun tile(x: Int, y: Int, color: Color, inset: Float = 0f) {
-            drawRect(color, Offset((x - left + inset) * step, (y - top + inset) * step),
+            drawRect(color, Offset((x - left + inset) * step, hud + (y - top + inset) * step),
                 Size((1f - 2 * inset) * step, (1f - 2 * inset) * step))
+        }
+        fun DrawScope.icon(x: Int, y: Int, kind: Int) {
+            val pixels = step.toInt().coerceAtLeast(1)
+            drawImage(decorations.getOrNull(kind) ?: return,
+                dstOffset = IntOffset(((x - left) * step).toInt(), (hud + (y - top) * step).toInt()),
+                dstSize = IntSize(pixels, pixels), filterQuality = FilterQuality.None)
         }
         drawRect(Color(0xFF1D2932))
         for (y in top until top + Rows) for (x in left until left + Columns) {
@@ -149,33 +167,62 @@ internal fun FrontierMap(base: String, token: String, state: JSONObject,
             val ground = chunk.tiles[(y - chunk.y) * chunk.width + x - chunk.x]
             tile(x, y, Terrain.getOrElse(ground) { Color(0xFF46565A) })
         }
+        for (tower in towers) {
+            val x = tower.optInt("x")
+            val y = tower.optInt("y")
+            if (x + 15 < left || y + 15 < top || x - 15 >= left + Columns || y - 15 >= top + Rows) continue
+            val origin = Offset((x - left - 15) * step, hud + (y - top - 15) * step)
+            drawRect(Color(0x303ADFD1), origin, Size(step * 30, step * 30))
+            drawRect(Color(0xFF147367), origin, Size(step * 30, step * 30), style = Stroke(step / 6))
+            drawCircle(Color(0xFF175D79), step * 1.5f, origin + Offset(step * 15.5f, step * 15.5f))
+            tile(x, y, Color(0xFFE5FFFF))
+        }
         for (pos in visible) cache[pos]?.layers?.forEachIndexed { kind, entries ->
+            if (kind == 5) return@forEachIndexed
             for (entry in entries) {
                 val x = entry.getInt("x")
                 val y = entry.getInt("y")
                 if (x !in left until left + Columns || y !in top until top + Rows) continue
-                val color = when (kind) {
-                    0 -> when (entry.optInt("kind")) {
-                        in 0..9 -> Color(0xFF2C653B)
-                        in 25..31 -> Color(0xFF757279)
-                        else -> Color(0xFFFFBAD7)
+                when (kind) {
+                    0 -> icon(x, y, entry.optInt("kind"))
+                    1 -> {
+                        tile(x, y, when {
+                            entry.optBoolean("building") -> Color(0xFFC2AD7A)
+                            entry.optBoolean("ditch") -> Color(0xFF39668E)
+                            entry.optBoolean("wet") -> Color(0xFF679EAA)
+                            else -> Color(0xFF86543D)
+                        }, 0.05f)
+                        if (!entry.isNull("crop")) icon(x, y, 10 + entry.optInt("crop") % 15)
                     }
-                    1 -> Color(0xFF86543D)
-                    2 -> if (entry.optBoolean("door")) Color(0xFFF4CC87) else Color(0xFF946D9D)
-                    3 -> Color(0xFFC78C46)
-                    4 -> Color(0xFF476B92)
-                    else -> Color(0xFFEC8588)
+                    2 -> {
+                        if (entry.isNull("rgba")) {
+                            tile(x, y, if (entry.optBoolean("passage")) Color(0xFFDFC8A7) else Color(0xFF946D9D))
+                        } else {
+                            val rgba = entry.getLong("rgba")
+                            val argb = ((rgba and 255L) shl 24) or (rgba ushr 8)
+                            tile(x, y, Color(argb.toInt()))
+                        }
+                        if (entry.optBoolean("door")) {
+                            drawRect(Color(0xFFF4CC87), Offset((x - left) * step, hud + (y - top + 0.8f) * step),
+                                Size(step, step * 0.2f))
+                        }
+                    }
+                    3 -> tile(x, y, Color(0xFFC78C46), 0.08f)
+                    4 -> tile(x, y, Color(0xFF476B92), 0.08f)
                 }
-                tile(x, y, color, if (kind == 0 || kind == 5) 0.22f else 0.08f)
             }
         }
+        for (pos in visible) for (entry in cache[pos]?.entrances.orEmpty()) {
+            tile(entry.x, entry.y, Color(0xFF1D654B))
+            tile(entry.x, entry.y, Color(0xFFFDE9A2), 0.2f)
+        }
         for (actor in visibleResidents) {
-            val image = actors[actor.optString("id")]?.image ?: continue
+            val image = actors[actor.optString("id")]?.image ?: defaultSprite ?: continue
             val px = actor.optInt("x")
             val py = actor.optInt("y")
             val pixels = (step * 2).toInt().coerceAtLeast(1)
             val x = ((px - left - 0.5f) * step).toInt()
-            val y = ((py - top - 1f) * step).toInt()
+            val y = (hud + (py - top - 1f) * step).toInt()
             clipRect {
                 scale(if (actors[actor.optString("id")]?.mirror == true) -1f else 1f, 1f,
                     Offset(x + pixels / 2f, y + pixels / 2f)) {
@@ -184,15 +231,33 @@ internal fun FrontierMap(base: String, token: String, state: JSONObject,
                 }
             }
         }
+        selected?.let { tile(it.x, it.y, Color(0xAAFFF16D), 0.05f) }
         if (sprite == null) tile(self.x, self.y, Color.White, 0.15f) else {
             val pixels = (step * 2).toInt().coerceAtLeast(1)
             val x = ((self.x - left - 0.5f) * step).toInt()
-            val y = ((self.y - top - 1f) * step).toInt()
+            val y = (hud + (self.y - top - 1f) * step).toInt().coerceAtLeast(hud.toInt())
             clipRect {
                 scale(if (frame?.mirror == true) -1f else 1f, 1f, Offset(x + pixels / 2f, y + pixels / 2f)) {
                     drawImage(sprite, dstOffset = IntOffset(x, y), dstSize = IntSize(pixels, pixels), filterQuality = FilterQuality.None)
                 }
             }
         }
+        drawRect(Color(0xFF153F43), size = Size(size.width, hud))
+        hudPaint.textSize = hud * 0.7f
+        val zone = when {
+            place.nullableString("tower_id") != null -> "传送塔"
+            place.optBoolean("protected") -> "传送塔保护区"
+            else -> "野外"
+        }
+        drawContext.canvas.nativeCanvas.drawText(
+            "$weather    ${self.x}, ${self.y}    $zone    ${state.getJSONObject("wallet").optLong("available_coins")} 鲸币",
+            step, hud * 0.78f, hudPaint)
+    }
+    selected?.let { (x, y) ->
+        if (x !in left until left + Columns || y !in top until top + Rows) return@let
+        val chunk = cache[GridPoint((x + Edge) / ChunkSide, (y + Edge) / ChunkSide)] ?: return@let
+        fun cell(layer: Int) = chunk.layers[layer].firstOrNull { it.optInt("x") == x && it.optInt("y") == y }
+        selection(FrontierTarget(x, y, chunk.tiles[(y - chunk.y) * chunk.width + x - chunk.x],
+            cell(1), cell(0), cell(2)))
     }
 }

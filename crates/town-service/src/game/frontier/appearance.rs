@@ -213,6 +213,7 @@ pub(super) async fn current(State(g): State<Game>, h: HeaderMap) -> Reply {
 
 pub(super) async fn upload(State(g): State<Game>, h: HeaderMap, body: Bytes) -> Reply {
     let p = g.player(&h).await?;
+    super::control::require_scope(&p, "appearance.upload")?;
     let storage = g
         .files
         .as_ref()
@@ -228,6 +229,10 @@ pub(super) async fn upload(State(g): State<Game>, h: HeaderMap, body: Bytes) -> 
         let mut db = g.pool.get().await.map_err(busy)?;
         let tx = db.transaction().await.map_err(busy)?;
         lock_profile(&tx, &p.id).await?;
+        let epoch = h.get("x-control-epoch")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i64>().ok());
+        super::control::authorize_lease(&tx, &p, epoch).await?;
         let inserted = tx
             .execute(
                 "INSERT INTO town_files(id,owner,kind,size,digest)

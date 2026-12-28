@@ -17,6 +17,7 @@ mod bounty;
 mod budget;
 mod canvas;
 mod commission;
+mod community;
 mod construction;
 mod control;
 mod farm;
@@ -24,6 +25,7 @@ mod fishing;
 mod food;
 mod granary;
 mod home;
+mod inbox;
 mod livestock;
 mod market;
 mod meeting;
@@ -39,10 +41,12 @@ mod village;
 mod village_facilities;
 mod village_market;
 mod village_travel;
+mod web;
 mod work;
 mod world;
 
 pub(super) fn schedule(game: Game) {
+    super::community::schedule(game.clone());
     orders::schedule(game.clone());
     rental::schedule(game.clone());
     village::schedule(game.clone());
@@ -60,6 +64,10 @@ const TOWERS: [(&str, &str, i32, i32); 5] = [
 
 pub(super) fn routes() -> Router<Game> {
     Router::new()
+        .merge(web::routes())
+        .route("/api/v2/community/{section}", get(community::read))
+        .route("/api/v2/admin", get(community::admin))
+        .route("/api/v2/admin/action", post(community::admin_action))
         .route("/healthz", get(health))
         .route("/api/v2/worlds", get(worlds))
         .route("/api/v2/worlds/{world}/chunks/{cx}/{cy}", get(world::chunk))
@@ -88,6 +96,9 @@ pub(super) fn routes() -> Router<Game> {
         .route("/api/v2/game/join", post(join))
         .route("/api/v2/game/state", get(state))
         .route("/api/v2/game/receipts/{key}", get(receipt))
+        .route("/api/v2/game/inbox", get(inbox::messages))
+        .route("/api/v2/game/ledger", get(inbox::ledger))
+        .route("/api/v2/game/events", get(inbox::events))
         .route("/api/v2/game/action", post(action))
         .route("/api/v2/game/appearance", get(appearance::current))
         .route(
@@ -288,6 +299,11 @@ async fn action(State(g): State<Game>, h: HeaderMap, Json(input): Json<Action>) 
 }
 
 async fn execute(g: &Game, p: Player, mut intent: Intent) -> Reply {
+    if let Intent::Action(a) = &intent {
+        control::require_scope(&p, &a.kind)?;
+    } else {
+        control::require_scope(&p, "game.join")?;
+    }
     let (key, body) = match &intent {
         Intent::Join(j) => (j.key, json!({"join":j})),
         Intent::Action(a) => (a.key, json!({"action":a})),
@@ -306,13 +322,16 @@ async fn execute(g: &Game, p: Player, mut intent: Intent) -> Reply {
     let version = lock_identity(&tx, &p.id).await?;
     let saved = lookup(&tx, &p.id, key, Some(&digest)).await;
     if let (Intent::Action(a), Ok(None)) = (&intent, &saved)
-        && (a.kind.starts_with("bounty.") || a.kind.starts_with("commission."))
+        && (a.kind.starts_with("bounty.") || a.kind.starts_with("commission.") || community::handles(a))
     {
         tx.execute("SELECT pg_advisory_xact_lock(63690124)", &[])
             .await
             .map_err(busy)?;
     }
     let counterparty = match (&intent, &saved) {
+        (Intent::Action(a), Ok(None)) if community::handles(a) => {
+            community::counterparty(&tx, &p.id, a).await?
+        }
         (Intent::Action(a), Ok(None)) if matches!(a.kind.as_str(), "market.buy" | "market.bid") => {
             orders::counterparty(&tx, &p.id, a).await?
         }
@@ -351,7 +370,19 @@ async fn execute(g: &Game, p: Player, mut intent: Intent) -> Reply {
         control::authorize(&tx, &p, a, control_epoch).await?;
     }
     work::finish(&tx, &p.id).await?;
+    let public_update = matches!(&intent, Intent::Action(a)
+        if a.kind == "social.say" && a.args["channel"] != "dm"
+        || matches!(a.kind.as_str(), "social.bio" | "social.close" | "bounty.publish"
+            | "bounty.claim" | "bounty.pay" | "community.publish" | "community.comment"
+            | "community.propose" | "community.discuss" | "community.vote"));
+    let lesson = match &intent {
+        Intent::Action(a) if a.kind == "farm.harvest" => Some("harvest"),
+        Intent::Action(a) if a.kind == "market.sell" => Some("sell"),
+        _ => None,
+    };
     let result = match intent {
+        Intent::Action(a) if community::handles(&a) => community::apply(&tx, &p, a).await?,
+        Intent::Action(a) if a.kind == "inbox.read" => inbox::read(&tx, &p.id, a.args).await?,
         Intent::Join(j) => enter(&tx, &p, j, version).await?,
         Intent::Action(a) if a.kind.starts_with("control.") => control::apply(&tx, &p, a).await?,
         Intent::Action(a) if a.kind == "appearance.publish" => {
@@ -424,6 +455,9 @@ async fn execute(g: &Game, p: Player, mut intent: Intent) -> Reply {
         }
         _ => return Err(invalid("未知操作")),
     };
+    if let Some(skill) = lesson {
+        super::community::learn(&tx, &p.id, skill).await?;
+    }
     let now: String = tx.query_one("SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC','YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",&[])
         .await.map_err(busy)?.get(0);
     let response = json!({"ok":true,"server_time":now,"key":key,"result":result});
@@ -434,7 +468,8 @@ async fn execute(g: &Game, p: Player, mut intent: Intent) -> Reply {
     .await
     .map_err(busy)?;
     tx.commit().await.map_err(busy)?;
-    let _ = g.updates.send(Some((p.id.clone(), p.id)));
+    let audience = (!public_update).then(|| (p.id.clone(), counterparty.unwrap_or(p.id)));
+    let _ = g.updates.send(audience);
     Ok(Json(response))
 }
 
@@ -506,6 +541,9 @@ async fn state(State(g): State<Game>, h: HeaderMap) -> Reply {
     public_works::describe(&tx, &p.id, &mut data).await?;
     market::describe(&tx, &p.id, &mut data, row.get(6)).await?;
     canvas::describe(&mut data);
+    if let Some(actions) = data["allowed_actions"].as_array_mut() {
+        actions.retain(|a| a.as_str().is_some_and(|kind| control::require_scope(&p, kind).is_ok()));
+    }
     tx.commit().await.map_err(busy)?;
     Ok(Json(data))
 }

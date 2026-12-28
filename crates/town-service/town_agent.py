@@ -2,15 +2,17 @@
 
 import argparse
 from collections import deque
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from http.client import HTTPException
 import json
 import os
+from pathlib import Path
+import sqlite3
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 
 class Failure(Exception):
@@ -143,6 +145,8 @@ class Client:
         req = Request(origin + path, None if body is None else json.dumps(body).encode(), headers)
         try:
             with self.http.open(req, timeout=8) as response:
+                if response.status == 204:
+                    return None
                 return json.load(response)
         except HTTPError as error:
             with error:
@@ -200,10 +204,27 @@ HOME_CASH_BUFFER = 250
 SITE_REJECTED = {"SITE_OCCUPIED", "PROTECTED", "PERMIT_REQUIRED", "VILLAGE_BOUNDARY"}
 REPLAN = {"BLOCKED", "NODE_CHANGED", "NOT_ADJACENT", "VERSION_CONFLICT", "OUT_OF_VIEW",
           "COOLDOWN", "WORK_BUSY", "BAG_FULL", "MARKET_CHANGED", "DAILY_CAP", "BATCH_EXPIRED",
-          "NOT_AT_TOWER", "ALREADY_HOUSED", "MATERIALS_REQUIRED", "NOT_FISHABLE"} | SITE_REJECTED
+          "NOT_AT_TOWER", "ALREADY_HOUSED", "MATERIALS_REQUIRED", "NOT_FISHABLE",
+          "VEHICLE_MISSING", "VEHICLE_BUSY", "VEHICLE_EQUIPPED", "VEHICLE_OVERLOADED",
+          "VEHICLE_ON_WATER"} | SITE_REJECTED
+FARM_REPLAN = {"NO_FIELD", "NO_CROP", "NOT_EMPTY", "NOT_READY", "WATER_MISMATCH", "WATER_CONFLICT",
+               "UNSUITABLE_LAND", "NO_DEEDS", "PRICE_CHANGED", "INSUFFICIENT_FUNDS",
+               "SINGLE_SPEND_LIMIT", "DAILY_SPEND_LIMIT", "AGENT_SINGLE_SPEND_LIMIT",
+               "AGENT_DAILY_SPEND_LIMIT", "AGENT_MIN_BALANCE"}
+KITCHEN_ITEMS = {"flour", "rice", "cotton_thread", "sugar", "tofu", "bread", "pumpkin_soup", "fisher_meal"}
+PROCESS_REPLAN = {"PROCESSING_BUSY", "PROCESSING_FULL", "PROCESSING_UNAVAILABLE",
+                  "PROCESSING_CLAIM_BLOCKED", "NOT_AT_VENUE", "MATERIALS_REQUIRED",
+                  "PRODUCTION_FULL", "PRODUCTION_UNAVAILABLE", "PRODUCTION_CLAIM_BLOCKED"}
+EQUIPMENT = {"rune_ferry", "levitating_cart", "moonloom"}
+LIVESTOCK_REPLAN = {"HOME_REQUIRED", "LIVESTOCK_OUT_OF_REACH", "LIVESTOCK_EXISTS",
+                    "LIVESTOCK_NOT_READY_FOR_FEED", "LIVESTOCK_CLAIM_BLOCKED", "MATERIALS_REQUIRED"}
 RENT_REPLAN = {"NO_OFFER", "OFFER_CHANGED", "RENTAL_FULL", "RENTAL_EXISTS", "INSUFFICIENT_FUNDS",
                "SINGLE_SPEND_LIMIT", "DAILY_SPEND_LIMIT", "AGENT_SINGLE_SPEND_LIMIT",
                "AGENT_DAILY_SPEND_LIMIT", "AGENT_MIN_BALANCE"}
+TRADE_REPLAN = (RENT_REPLAN | {"ORDER_UNAVAILABLE", "ORDER_CLOSED", "PRICE_CHANGED", "EXPIRED",
+                 "BID_TOO_LOW", "NO_SPACE", "LOT_UNAVAILABLE", "CAP_REACHED", "SLOT_UNAVAILABLE",
+                 "SLOT_OCCUPIED", "BATCH_MISSING", "INVALID_LOT", "VILLAGE_IN_ARREARS",
+                 "VILLAGE_MEMBERS_ONLY", "MARKET_FULL", "NOT_AT_VENUE", "VERSION_CONFLICT"})
 ORDER_REPLAN = {"COMMISSION_UNAVAILABLE", "COMMISSION_DEADLINE", "COMMISSION_CAP", "PROCESSING_BUSY",
                 "NOT_AT_VENUE"}
 VILLAGE_REPLAN = {"FOUNDER_DISTANCE", "PROPOSAL_EXISTS", "NO_PROPOSAL", "CONSENT_REQUIRED",
@@ -220,10 +241,60 @@ def seconds_until(end, now):
     return (datetime.fromisoformat(end) - datetime.fromisoformat(now)).total_seconds()
 
 
+class Journal:
+    """Only keep opaque receipts and returned lots, never credentials or message bodies."""
+    def __init__(self, filename, origin):
+        path = Path(filename).expanduser()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(path)
+        self.origin = origin
+        self.owner = None
+        self.db.execute("""CREATE TABLE IF NOT EXISTS decisions (
+            owner TEXT PRIMARY KEY, pending TEXT, returned TEXT NOT NULL DEFAULT '[]')""")
+
+    def resume(self, client, state):
+        owner = json.dumps([self.origin, state["resident_id"], state["location"]["world_id"]])
+        if owner == self.owner:
+            return None
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO decisions(owner) VALUES(?)", (owner,))
+        pending, returned = self.db.execute(
+            "SELECT pending,returned FROM decisions WHERE owner=?", (owner,)).fetchone()
+        lots = set(json.loads(returned))
+        if pending:
+            key, is_return = json.loads(pending)
+            try:
+                receipt = client.game("game/receipts/" + str(UUID(key)))
+            except Failure as error:
+                if error.code != "RECEIPT_UNKNOWN":
+                    raise
+            else:
+                if is_return:
+                    lots.add(receipt["result"]["batch_id"])
+        # Never resubmit an old decision across process/lease boundaries.
+        self.owner = owner
+        self.finish(lots)
+        return lots
+
+    def begin(self, body, target):
+        is_return = body["type"] == "market.claim" and target in ("expired", "cancelled")
+        with self.db:
+            self.db.execute("UPDATE decisions SET pending=? WHERE owner=?",
+                            (json.dumps([body["key"], is_return]), self.owner))
+
+    def finish(self, lots):
+        with self.db:
+            self.db.execute("UPDATE decisions SET pending=NULL,returned=? WHERE owner=?",
+                            (json.dumps(sorted(lots)), self.owner))
+
+
 class Agent:
     def __init__(self, client, control, *, homestead=False, rent_max=None, village_plan=None,
-                 adaptive=False, recruit=None, trust_founder=None, model_choice=None):
+                 adaptive=False, recruit=None, trust_founder=None, model_choice=None, autonomous=False,
+                 journal=None):
         self.client = client
+        self.journal = journal
+        self.scopes = set(control.get("scopes", ("work", "market", "housing", "organization", "creative")))
         self.epoch = control["control"]["epoch"]
         self.client_id = control["client_id"]
         self.renewed = time.monotonic()
@@ -234,7 +305,25 @@ class Agent:
         self.homestead = homestead
         self.rent_max = rent_max
         self.village_plan = village_plan
-        self.adaptive = adaptive
+        self.adaptive = adaptive or autonomous
+        self.autonomous = autonomous
+        self.farm_retry = {}
+        self.seed_catalog = None
+        self.last_prices = {}
+        self.group_sizes = {}
+        self.price_day = None
+        self.processing_retry = 0
+        self.market_remaining = 0
+        self.herd = None
+        self.herd_refresh = 0
+        self.herd_retry = 0
+        self.feed_needed = []
+        self.supply = {}
+        self.supply_after = 0
+        self.trade_after = 0
+        self.pickups = []
+        self.pickup_retry = {}
+        self.returned_lots = set()
         self.model_choice = model_choice
         self.recruit = recruit
         self.trust_founder = trust_founder
@@ -254,6 +343,8 @@ class Agent:
         self.rejected_sales = {}
         self.towers = None
         self.reason = ""
+        self.preference = "auto"
+        self.reported = None
         self.pending_action = None
 
     def action_body(self, state, kind, args):
@@ -322,7 +413,9 @@ class Agent:
         tile = self.tile_at(raw, pos)
         obj = objects.get(pos)
         blocked = obj and (obj["kind"] < 10 or obj["kind"] >= 25)
-        walkable = tile not in (3, 4) and not blocked and pos not in walls
+        water = tile in (3, 4)
+        afloat = (state.get("vehicle") or {}).get("item") == "rune_ferry"
+        walkable = not blocked and pos not in walls and (not water or afloat and not obj and pos not in reserved)
         return walkable, obj, walkable and tile in (0, 1, 2, 6) and pos not in reserved and not (obj and obj["working"])
 
     def route(self, state, start, desired=(), tower=None, destination=None, limit=8500, max_steps=None):
@@ -373,7 +466,9 @@ class Agent:
         return self.route(state, here, destination=fits, limit=36000)
 
     def check_control(self):
-        control = self.client.game("game/control")["control"]
+        view = self.client.game("game/control")
+        self.scopes = set(view.get("scopes", self.scopes))
+        control = view["control"]
         if (control["mode"] != "agent" or control["epoch"] != self.epoch
                 or control["client_id"] != self.client_id or not control.get("lease_active", True)):
             raise Failure(409, "CONTROL_LOST")
@@ -385,9 +480,27 @@ class Agent:
         state = self.client.game("game/state")
         if self.pending_action:
             return self.send_pending(state)
-        if time.monotonic() - self.renewed >= 25:
-            self.act(state, "control.renew")
+        suggestion = control.get("suggestion") or {}
+        goal = suggestion.get("goal", "auto")
+        decision = "accepted"
+        if goal not in ("auto", "rest") and (
+                not self.autonomous or "work" not in self.scopes
+                or goal == "home" and "housing" not in self.scopes
+                or goal == "earn" and "market" not in self.scopes):
+            decision = "declined"
+        elif state["work"] and goal != "auto":
+            decision = "deferred"
+        self.preference = goal if decision == "accepted" else "auto"
+        report = (suggestion.get("id"), decision, self.reason)
+        elapsed = time.monotonic() - self.renewed
+        if (elapsed >= 25 or suggestion and suggestion.get("decision") != decision
+                or elapsed >= 5 and self.reported != report):
+            fields = {"reason": self.reason[:160]} if self.reason else {}
+            if suggestion:
+                fields.update(suggestion_id=suggestion["id"], decision=decision)
+            self.act(state, "control.renew", **fields)
             self.renewed = time.monotonic()
+            self.reported = report
         if (view := (state["location"]["world_id"], state["view_epoch"])) != self.view:
             self.chunks.clear()
             self.rent_scan_after = 0
@@ -398,19 +511,54 @@ class Agent:
                 self.rejected_sites.clear()
                 self.towers = None
                 self.doors_until.clear()
+                self.farm_retry.clear()
+                self.last_prices.clear()
+                self.market_until = 0
+                self.market_remaining = 0
+                self.price_day = None
+                self.seed_catalog = None
+                self.herd = None
+                self.herd_refresh = self.herd_retry = 0
+                self.supply = {}
+                self.supply_after = 0
+                self.trade_after = 0
+                self.pickups.clear()
+                self.pickup_retry.clear()
+                self.returned_lots.clear()
             self.view = view
+        if self.journal:
+            restored = self.journal.resume(self.client, state)
+            if restored is not None:
+                self.returned_lots = restored
+                return 0.25
         self.failed = {pos: end for pos, end in self.failed.items() if end > time.monotonic()}
         if state["work"]:
             self.reason = "等待现场工作完成"
             self.chunks.clear()
-            return max(0.25, min(15, seconds_until(state["work"]["finish_at"], state["server_time"])))
+            work = state["work"]
+            if work.get("finish_at"):
+                remaining = seconds_until(work["finish_at"], state["server_time"])
+            elif work.get("finish_at_ms"):
+                remaining = work["finish_at_ms"] / 1000 - datetime.fromisoformat(state["server_time"]).timestamp()
+            else:
+                remaining = 10
+            return max(0.25, min(15, remaining))
         location = state["location"]
         here = point(location)
         kind, args, target, delay = self.decide(state, here)
+        if (kind == "move.teleport" and (state.get("vehicle") or {}).get("item") == "levitating_cart"
+                and len(state["inventory"]) > 100):
+            self.reason = "货车超出传送载量，寻找步行可达的收购点"
+            kind, args, target, delay = self.earn_by_gathering(state, here, reserve=HOME_COST)
+            if kind not in ("move.step", "market.sell"):
+                self.reason = "货车超载，等待可达收购点或卸货"
+                return 15
         if kind is None:
             self.chunks.clear()
             return delay
         self.pending_action = (self.action_body(state, kind, args), args, target, delay)
+        if self.journal:
+            self.journal.begin(self.pending_action[0], target)
         return self.send_pending(state)
 
     def send_pending(self, state):
@@ -424,14 +572,37 @@ class Agent:
             if transient(error):
                 raise
             self.pending_action = None
+            if self.journal:
+                self.journal.finish(self.returned_lots)
             rental_rejected = kind == "rental.sign" and error.code in RENT_REPLAN
             order_rejected = kind == "commission.accept" and error.code in ORDER_REPLAN
+            pickup_rejected = kind == "commission.claim" and error.code in ORDER_REPLAN | {"INVENTORY_FULL"}
             village_rejected = kind.startswith("village.") and error.code in VILLAGE_REPLAN
             sale_rejected = kind == "market.sell" and error.status == 409 and error.code in {
                 "BATCH_MISSING", "BATCH_CHANGED", "INVALID_LOT", "ITEM_NOT_BUYABLE",
             }
-            if not (error.code in REPLAN or sale_rejected or rental_rejected or order_rejected or village_rejected):
+            farm_rejected = kind.startswith("farm.") and error.code in FARM_REPLAN
+            processing_rejected = kind.startswith(("processing.", "production.")) and error.code in PROCESS_REPLAN
+            livestock_rejected = kind.startswith("livestock.") and error.code in LIVESTOCK_REPLAN
+            trade_rejected = kind.startswith("market.") and kind != "market.sell" and error.code in TRADE_REPLAN
+            if not (error.code in REPLAN or farm_rejected or processing_rejected or livestock_rejected
+                    or trade_rejected or sale_rejected or rental_rejected or order_rejected or village_rejected
+                    or pickup_rejected):
                 raise
+            if pickup_rejected or (processing_rejected and kind.endswith(".claim")):
+                self.pickup_retry[args.get("job_id") or args["id"]] = time.monotonic() + 30
+            if trade_rejected:
+                self.trade_after = time.monotonic() + (2 if error.code == "VERSION_CONFLICT" else 15)
+            if kind.startswith("livestock."):
+                self.herd_refresh = 0
+                self.herd_retry = time.monotonic() + (15 if livestock_rejected else 1)
+            if processing_rejected:
+                self.processing_retry = time.monotonic() + 15
+            if kind.startswith("farm."):
+                if error.code == "PRICE_CHANGED":
+                    self.seed_catalog = None
+                elif error.code != "VERSION_CONFLICT":
+                    self.farm_retry[target] = time.monotonic() + 60
             if sale_rejected or (kind == "market.sell" and error.code == "BATCH_EXPIRED"):
                 self.rejected_sales[self.sale_key(state, args["market_day"], args)] = time.monotonic() + 30
             if rental_rejected:
@@ -440,7 +611,7 @@ class Agent:
                     self.rent_scan_after = time.monotonic() + 60
             if order_rejected:
                 self.orders_until[target] = time.monotonic() + (10 if error.code == "PROCESSING_BUSY" else 60)
-            if error.code in {"BLOCKED", "NODE_CHANGED", "NOT_ADJACENT", "NOT_FISHABLE"} and target:
+            if error.code in {"BLOCKED", "NODE_CHANGED", "NOT_ADJACENT", "NOT_FISHABLE"} and isinstance(target, tuple):
                 self.failed[target] = time.monotonic() + 30
             if kind == "home.build" and error.code in SITE_REJECTED:
                 self.rejected_sites[target] = time.monotonic() + (300 if error.code == "PERMIT_REQUIRED" else 60)
@@ -453,6 +624,19 @@ class Agent:
             self.reason = f"重新观察：{error.code}"
             return 10 if village_rejected else 2
         self.pending_action = None
+        if self.journal:
+            self.returned_lots.intersection_update(b["id"] for b in state["inventory"])
+        if kind == "market.claim" and target in ("expired", "cancelled"):
+            self.returned_lots.add(result["result"]["batch_id"])
+        if self.journal:
+            self.journal.finish(self.returned_lots)
+        if kind.startswith("farm."):
+            self.chunks.clear()
+        if kind.startswith("livestock."):
+            self.herd_refresh = 0
+        if kind in ("production.start", "production.claim"):
+            self.supply = {}
+            self.supply_after = 0
         if self.adaptive and kind == "rental.sign":
             self.seek_work_after_rent = True
         if self.recruit and kind == "village.propose":
@@ -464,6 +648,34 @@ class Agent:
         return delay
 
     def decide(self, state, here):
+        if self.preference == "rest":
+            self.reason = "采纳休息建议，保持续约并等待新的目标"
+            return None, {}, None, 10
+        required = set()
+        if self.village_plan or self.recruit or self.trust_founder:
+            required.update(("organization", "work"))
+        if self.homestead and not state["home"]:
+            required.update(("housing", "work"))
+        if self.rent_max is not None:
+            required.update(("housing", "market", "work"))
+        if missing := required - self.scopes:
+            self.reason = "专项计划暂停，缺少权限：" + ", ".join(sorted(missing))
+            return None, {}, None, 15
+        if self.autonomous and "work" in self.scopes and "vehicle.mount" in state.get("allowed_actions", ()):
+            vehicles = {b["item"] for b in state["inventory"]}
+            if "levitating_cart" in vehicles and len(state["inventory"]) >= 95:
+                self.reason = "背包接近装满，启用悬浮货车"
+                return "vehicle.mount", {"item": "levitating_cart"}, None, 0.3
+            if "rune_ferry" in vehicles and len(state["inventory"]) < 95:
+                self.reason = "启用符文渡舟，寻路时允许穿越天然水域"
+                return "vehicle.mount", {"item": "rune_ferry"}, None, 0.3
+        if "work" not in self.scopes:
+            if "market" in self.scopes and state["location"].get("tower_id"):
+                materials = [b for b in state["inventory"] if b["item"] in MATERIALS]
+                if offer := self.sale_quote(state, materials, reserve=HOME_COST):
+                    return self.sell(offer)
+            self.reason = "当前密钥未授权移动和工作，留在原地观察"
+            return None, {}, None, 15
         if self.village_plan:
             return self.found_village(state, here)
         if self.recruit or self.trust_founder:
@@ -471,9 +683,9 @@ class Agent:
                 return choice
         if self.adaptive:
             return self.choose_goal(state, here)
-        if self.rent_max is not None:
+        if self.rent_max is not None and {"housing", "market"} <= self.scopes:
             return self.rent_and_work(state, here)
-        if self.homestead and not state["home"]:
+        if self.homestead and "housing" in self.scopes and not state["home"]:
             return self.build_home(state, here)
         return self.earn_by_gathering(state, here)
 
@@ -584,15 +796,16 @@ class Agent:
 
     @staticmethod
     def sale_filter(materials, reserve):
+        reserve = reserve or {}
         available = {}
         for batch in materials:
             item = batch["item"]
             available[item] = available.get(item, 0) + batch["quantity"]
-        for item, quantity in (reserve or {}).items():
+        for item, quantity in reserve.items():
             available[item] = available.get(item, 0) - quantity
 
         def fits(item, quantity):
-            return quantity > 0 and (item not in MATERIALS or quantity <= available.get(item, 0))
+            return quantity > 0 and (item not in reserve or quantity <= available.get(item, 0))
 
         return fits
 
@@ -602,10 +815,22 @@ class Agent:
         return (location["world_id"], location["tower_id"], day, lot["batch_id"], lot["quantity"])
 
     def sale_quote(self, state, materials, *, reserve=None):
-        if not (state["location"].get("tower_id") and materials and time.monotonic() >= self.market_until):
+        if "market" not in self.scopes:
+            return None
+        if not (state["location"].get("tower_id") and (materials or self.autonomous)
+                and time.monotonic() >= self.market_until):
             return None
         market = self.client.game("game/market")
         items = (*MATERIALS, "fish") if self.adaptive else MATERIALS
+        if self.autonomous:
+            self.last_prices = {r["item"]: r["price"] for r in market["prices"]}
+            self.group_sizes = {r["item"]: r.get("group_size", 1) for r in market["prices"]}
+            self.price_day = market["market_day"]
+            self.market_remaining = market["remaining"]
+            items += tuple(b["item"] for b in materials if self.farm_product(b["item"]))
+            if self.market_remaining <= 0:
+                self.market_until = time.monotonic() + 60
+                return None
         choices = [p for p in market["previews"] if p["item"] in items and p["income"] > 0]
         now = time.monotonic()
         self.rejected_sales = {key: end for key, end in self.rejected_sales.items() if end > now}
@@ -621,13 +846,13 @@ class Agent:
                 return None
         if choices:
             return max(choices, key=lambda p: p["income"]), market["market_day"]
-        if any(b["quantity"] >= 4 for b in materials):
+        if (not self.autonomous and any(b["item"] in MATERIALS and b["quantity"] >= 4 for b in materials)):
             self.market_until = time.monotonic() + 60
         return None
 
     def sell(self, quote):
         sale, day = quote
-        self.reason = "按当前塔内报价出售可收购材料"
+        self.reason = "按当前塔内报价出售货物"
         return "market.sell", dict(batch_id=sale["batch_id"], quantity=sale["quantity"], market_day=day), None, 0.2
 
     def earn_by_gathering(self, state, here, *, read_market=True, reserve=None):
@@ -642,7 +867,7 @@ class Agent:
         # may cap it further; never infer a partial sale from the total alone.
         fits = self.sale_filter(materials, reserve)
         can_sell = has_fish or any(fits(b["item"], b["quantity"] // 4 * 4) for b in materials)
-        sale_ready = can_sell and time.monotonic() >= self.market_until
+        sale_ready = "market" in self.scopes and can_sell and time.monotonic() >= self.market_until
         step = None
         if not at_tower and sale_ready:
             # Amortize long walks while saving for a home. Bound both the
@@ -680,19 +905,551 @@ class Agent:
             return self.collect(state, here, MATERIALS)
         return choice
 
+    def farm_product(self, item):
+        return (item.startswith("crop:") or item in KITCHEN_ITEMS or item in ("egg", "milk")
+                or any(s["item"] == item for s in (self.herd or {}).get("catalog", [])))
+
+    def current_prices(self, state):
+        day = datetime.fromisoformat(state["server_time"]).astimezone(timezone(timedelta(hours=8))).date()
+        return self.last_prices if self.price_day == day.isoformat() else {}
+
+    def seed_choice(self, state, wet):
+        limit = min(state["wallet"]["available_coins"], self.budget.get("single_limit", 0),
+                    self.budget.get("remaining_today", 0), self.budget.get("available_to_commit", 0))
+        if limit <= 0:
+            return None
+        if not self.seed_catalog or self.seed_catalog[0] <= time.monotonic():
+            self.seed_catalog = time.monotonic() + 300, self.client.game("game/catalog")["crops"]
+        prices = self.current_prices(state)
+        available = [c for c in self.seed_catalog[1] if c["wet"] == wet and c["seed_coins"] <= limit]
+        for feed in self.feed_needed:
+            seed = next((c for c in available if f"crop:{c['id']}" == feed), None)
+            if seed:
+                return seed
+        def score(crop):
+            cost = crop["seed_coins"]
+            price = prices.get(f"crop:{crop['id']}")
+            # Only quotes previously observed at a tower may inform this choice.
+            if price is None:
+                return 0, -cost, -crop["grow_ms"], crop["shelf_ms"]
+            return 1, (price - cost) / max(1, crop["grow_ms"]), crop["shelf_ms"], -cost
+        return max((c for c in available if prices.get(f"crop:{c['id']}", c["seed_coins"] + 1) > c["seed_coins"]),
+                   key=score, default=None)
+
+    def tend_fields(self, state, here, now):
+        """Recover intent from the resident's own plots. Never abandon plants or modify waterways."""
+        fields = state["fields"]
+        self.farm_retry = {p: t for p, t in self.farm_retry.items() if t > now}
+        allowed = state["allowed_actions"]
+        free = state["inventory_capacity"] - len(state["inventory"])
+        def distance(pos):
+            return abs(here[0] - pos[0]) + abs(here[1] - pos[1])
+        def reachable(pos):
+            return pos not in self.farm_retry and distance(pos) <= 80
+        for field in sorted(fields, key=lambda f: (not bool(f["plant"]), distance(point(f)))):
+            pos = point(field)
+            if not reachable(pos):
+                continue
+            args = dict(x=pos[0], y=pos[1])
+            if field["plant"]:
+                if field["plant"]["status"] != "ready" or free <= 0 or "farm.harvest" not in allowed:
+                    continue
+                kind, label = "farm.harvest", "收获成熟作物"
+            else:
+                if "farm.sow" not in allowed or not (seed := self.seed_choice(state, field["wet"])):
+                    continue
+                args.update(crop=seed["id"], crop_version=seed["version"])
+                kind, label = "farm.sow", f"播种{seed['name']}，种子 {seed['seed_coins']} 鲸币"
+            self.reason = f"{label} · {pos}"
+            if distance(pos) <= 1:
+                return kind, args, pos, 0.3
+            step, _ = self.route(state, here, destination=lambda p: abs(p[0]-pos[0])+abs(p[1]-pos[1]) <= 1)
+            if step:
+                return self.move(here, step)
+            self.farm_retry[pos] = now + 60
+        # Start a compact garden by the owner's home, not on arbitrary rental land.
+        home = state["home"]
+        if (not home or "farm.till" not in allowed or not state["deeds"]["available"] or free <= 0
+                or any(self.farm_product(b["item"]) for b in state["inventory"])):
+            return None
+        door = home["door_x"], home["door_y"]
+        if distance(door) > 16:
+            return None
+        seeds = {wet: self.seed_choice(state, wet) for wet in (True, False)}
+        if not any(seeds.values()):
+            return None
+        if self.towers is None:
+            self.towers = self.client.game("game/travel")["towers"]
+        def grass(pos):
+            x, y = pos
+            if (pos in self.farm_retry or pos in self.failed or abs(x-door[0])+abs(y-door[1]) > 10
+                    or any((x-t["x"])**2 + (y-t["y"])**2 <= 120**2 for t in self.towers)):
+                return False
+            _, obj, clear = self.cell(state, pos)
+            if not clear or obj or self.tile_at(self.chunk_at(state, pos)[0], pos) != 0:
+                return False
+            wet = False
+            for dx, dy in DIRECTIONS:
+                neighbor = x+dx, y+dy
+                chunk = self.chunk_at(state, neighbor)
+                if not chunk:
+                    continue
+                raw = chunk[0]
+                wet |= self.tile_at(raw, neighbor) in (3, 4)
+                for plot in raw["farm_cells"]:
+                    if point(plot) == neighbor:
+                        # Don't connect a new source to a dry planted network.
+                        if not plot["wet"]:
+                            return False
+                        wet = True
+            return seeds[wet] is not None
+        step, dest = self.route(state, here, destination=grass, max_steps=25)
+        if dest:
+            self.reason = f"在自宅附近开田 · {dest}"
+            if step:
+                return self.move(here, step)
+            return "farm.till", dict(x=dest[0], y=dest[1]), dest, 1
+        return None
+
+    def farm_delivery(self, state, here):
+        if self.towers is None:
+            self.towers = self.client.game("game/travel")["towers"]
+        towers = sorted(self.towers, key=lambda t: abs(t["x"]-here[0]) + abs(t["y"]-here[1]))
+        if not towers:
+            return None
+        self.reason = "运送农产品到塔内官收点"
+        ready = state["cooldowns"]["tower_ready_at"]
+        if not ready or seconds_until(ready, state["server_time"]) <= 0:
+            return "move.teleport", dict(mode="tower", target_id=towers[0]["id"]), None, 0.7
+        step, _ = self.route(state, here, tower=towers[0], limit=36000)
+        return self.move(here, step) if step else None
+
+    def livestock(self, state, here, now):
+        """Plan from the authoritative rounds; access.at_site is only valid at the observed position."""
+        self.feed_needed = []
+        home = state["home"]
+        if not home or now < self.herd_retry:
+            return None
+        doorstep = home["door_x"], home["door_y"] + 1
+        if (self.herd is None or now >= self.herd_refresh
+                or here == doorstep and self.herd["revision"] != state["revision"]):
+            self.herd = self.client.game("game/livestock")
+            self.herd_refresh = now + 15
+        data = self.herd
+        access = data["access"]
+        if not access or point(access) != doorstep:
+            self.herd_refresh = 0
+            return None
+        stock = {}
+        for b in state["inventory"]:
+            stock[b["item"]] = stock.get(b["item"], 0) + b["quantity"]
+        growing = {f"crop:{f['plant']['crop']}" for f in state["fields"]
+                   if f["plant"] and f["plant"]["status"] in ("growing", "ready")}
+        facilities = {f["kind"]: f for f in data["facilities"]}
+        free = len(state["inventory"]) < state["inventory_capacity"]
+        prices = self.current_prices(state)
+        jobs = []
+        gather = None
+        for spec in sorted(data["catalog"], key=lambda s: (s["wood"] + s["stone"], s["kind"])):
+            kind, feed = spec["kind"], spec["feed"]
+            facility = facilities.get(kind)
+            status = facility["status"] if facility else "unbuilt"
+            if status == "ready":
+                if free:
+                    jobs.append((0, facility["expires_at"], "livestock.claim",
+                                 dict(kind=kind, round_id=facility["round_id"])))
+                continue
+            if status == "running":
+                continue
+            # A doubled crop can be worth more than the entire round.
+            output = prices.get(spec["item"], spec["price"]) * spec["quantity"]
+            if prices.get(feed, 0) >= output:
+                continue
+            if not stock.get(feed) and feed not in growing:
+                self.feed_needed.append(feed)
+                continue
+            if status == "unbuilt":
+                missing = tuple(k for k in MATERIALS if stock.get(k, 0) < spec[k])
+                if not missing:
+                    jobs.append((2, kind, "livestock.build", dict(kind=kind)))
+                elif free and not gather:
+                    gather = missing
+            elif stock.get(feed):
+                jobs.append((1, kind, "livestock.feed", dict(kind=kind)))
+        distance = abs(here[0]-doorstep[0]) + abs(here[1]-doorstep[1])
+        if jobs:
+            _, _, action, args = min(jobs, key=lambda j: j[:2])
+            self.reason = {"livestock.claim": "领取养殖产物", "livestock.build": "修建养殖设施",
+                           "livestock.feed": "投放饲料"}[action] + f" · {args['kind']}"
+            if here == doorstep:
+                if access["at_site"] and data["revision"] == state["revision"]:
+                    return action, args, None, 0.4
+                self.herd_refresh = 0
+                return None, {}, None, 1
+            if distance <= 80:
+                step, _ = self.route(state, here, destination=lambda p: p == doorstep)
+                if step:
+                    return self.move(here, step)
+            residence = state.get("residence")
+            ready = state["cooldowns"]["home_ready_at"]
+            if (residence and residence["owner"] == state["resident_id"]
+                    and here != (home["door_x"], home["door_y"])
+                    and (not ready or seconds_until(ready, state["server_time"]) <= 0)):
+                return "move.teleport", dict(mode="home"), None, 0.7
+        if (gather and distance <= 32 and not any(f["status"] == "ready" for f in facilities.values())
+                and not any(b["item"] in ("egg", "milk") for b in state["inventory"])):
+            choice = self.collect(state, here, gather, max_steps=32-distance)
+            if choice[0]:
+                self.reason = "为养殖设施准备木石"
+                return choice
+        return None
+
+    def equipment_supply(self, state, now):
+        """Choose one missing transport, rechecking bills after inventory-changing crafts."""
+        if not state["home"] or state["home"].get("construction"):
+            self.supply = {}
+            self.supply_after = 0
+            return
+        if now < self.supply_after:
+            return
+        self.supply_after = now + 180
+        self.supply = {}
+        owned = {b["item"] for b in state["inventory"]}
+        if state.get("vehicle"):
+            owned.add(state["vehicle"]["item"])
+        targets = ("rune_ferry", "levitating_cart")
+        if all(item in owned for item in targets):
+            return
+        data = self.client.game("game/production")
+        if data["jobs"]:
+            return
+        by_output = {plan["steps"][-1]["recipe"]: plan for plan in data["plans"]}
+        for target in targets:
+            if target in owned or target not in by_output:
+                continue
+            plan_id = quote(by_output[target]["id"], safe="")
+            preview = self.client.game(f"game/production/preview/{plan_id}/1")
+            raw = {r["item"]: r["quantity"] for r in preview["raw_materials"]}
+            if (preview["output_item"] == target and preview["output_quantity"] == 1 and raw
+                    and raw.keys() <= {"wood", "stone", "iron_ore", "iron_ingot", "plank"}):
+                self.supply = raw
+                return
+
+    def gather_equipment(self, state, here):
+        if not self.supply:
+            return None
+        missing = {k for k, count in self.supply.items()
+                   if sum(b["quantity"] for b in state["inventory"] if b["item"] == k) < count}
+        if not missing:
+            if not state["location"].get("tower_id"):
+                trip = self.farm_delivery(state, here)
+                if trip:
+                    self.reason = "制造原料已备齐，前往传送塔工作台"
+                    return trip
+            return None
+        if len(state["inventory"]) >= state["inventory_capacity"]:
+            return None
+        if not missing <= {"wood", "stone", "iron_ore"}:
+            self.supply_after = 0
+            return None
+        choice = self.collect(state, here, missing)
+        if choice[0]:
+            self.reason = "按载具制造清单采集：" + "、".join(sorted(missing))
+            return choice
+        return None
+
+    def manufacture(self, state, bench, plans):
+        """Use the server's expanded bill, including any intermediate goods already owned."""
+        venue = plans["venue_id"]
+        if not venue or venue != bench["venue_id"]:
+            return None
+        full = len(state["inventory"]) >= state["inventory_capacity"]
+        for job in plans["jobs"]:
+            if job["venue_id"] != venue:
+                continue
+            if job["status"] == "ready" and not full:
+                self.reason = f"领取制造成品 · {job['output_item']}"
+                return "production.claim", dict(venue_id=venue, job_id=job["id"]), None, 0.4
+            if job["status"] == "running":
+                self.reason = f"等待制造计划完成 · {job['output_item']}"
+                return None, {}, None, max(1, min(15, seconds_until(job["finishes_at"], state["server_time"])))
+        if plans["jobs"] or bench["jobs"] or not (prices := self.current_prices(state)):
+            return None
+        owned = {b["item"] for b in state["inventory"]}
+        if state.get("vehicle"):
+            owned.add(state["vehicle"]["item"])
+        candidates = []
+        for plan in plans["plans"]:
+            item = plan["steps"][-1]["recipe"]
+            if item in EQUIPMENT:
+                if (not state["home"] or state["home"].get("construction") or item in owned
+                        or not owned.intersection({"iron_ore", "iron_ingot", "floating_core"})):
+                    continue
+            elif item in KITCHEN_ITEMS:
+                if not any(k.startswith("crop:") for k in owned) or prices.get(item, 0) > self.market_remaining:
+                    continue
+            else:
+                continue
+            preview = self.client.game(f"game/production/preview/{quote(plan['id'], safe='')}/1")
+            if preview["output_item"] != item or preview["output_quantity"] != 1:
+                continue
+            # Only ordinary goods are permitted. Rare materials need a human decision.
+            permitted = set(MATERIALS) | {"fish", "iron_ore", "iron_ingot", "plank"} | KITCHEN_ITEMS
+            cost = 0
+            for raw in preview["raw_materials"]:
+                key, qty = raw["item"], raw["quantity"]
+                if key not in prices or not (key in permitted or key.startswith("crop:")):
+                    break
+                available = sum(b["quantity"] for b in state["inventory"] if b["item"] == key and (
+                    not b.get("expires_at") or
+                    seconds_until(b["expires_at"], state["server_time"]) * 1000 > preview["duration_ms"] + 5000))
+                if available < qty:
+                    break
+                cost += qty * prices[key] / self.group_sizes.get(key, 1)
+            else:
+                gain = prices.get(item, 0) - cost
+                if gain > 0:
+                    candidates.append((gain / max(1, preview["duration_ms"]), plan["id"], plan["title"]))
+        if candidates:
+            _, plan_id, title = max(candidates)
+            self.reason = f"按工作台预览制作 · {title}"
+            return "production.start", dict(venue_id=venue, plan_id=plan_id, runs=1), None, 0.5
+        return None
+
+    def kitchen(self, state, bench, now):
+        """Service only the current bench, using server jobs as the durable queue."""
+        venue = bench.get("venue_id")
+        if not venue or now < self.processing_retry:
+            return None
+        local = [j for j in bench["jobs"] if j["venue_id"] == venue
+                 and j["world_id"] == state["location"]["world_id"] and j["item"] in KITCHEN_ITEMS]
+        if len(state["inventory"]) < state["inventory_capacity"]:
+            for job in local:
+                if job["status"] == "ready":
+                    self.reason = "在原工作台领取已完成的食品或加工品"
+                    return "processing.claim", dict(venue_id=venue, job_id=job["id"]), None, 0.3
+        for job in local:
+            if job["status"] == "running":
+                self.reason = "等待当前工作台加工完成"
+                return None, {}, None, max(1, min(15, seconds_until(job["finishes_at"], state["server_time"])))
+        if any(j["status"] == "running" for j in bench["jobs"]):
+            return None
+        stock = {}
+        for batch in state["inventory"]:
+            item = batch["item"]
+            stock[item] = stock.get(item, 0) + batch["quantity"]
+        options = []
+        for recipe in bench["recipes"]:
+            item = recipe["item"]
+            price = self.last_prices.get(item, 0)
+            if item not in KITCHEN_ITEMS or price <= 0 or price > self.market_remaining:
+                continue
+            needs = {recipe["ingredient"]: recipe["quantity"]}
+            if second := recipe.get("second_ingredient"):
+                needs[second] = needs.get(second, 0) + 1
+            if any(stock.get(k, 0) < n or k not in self.last_prices for k, n in needs.items()):
+                continue
+            gain = price - sum(self.last_prices[k] * n for k, n in needs.items())
+            if gain > 0:
+                options.append((gain / max(1, recipe["minutes"]), gain, item))
+        if options:
+            _, gain, item = max(options)
+            self.reason = f"工作台制作 {item} · 按当前官价比直接出售多 {gain} 鲸币"
+            return "processing.start", dict(venue_id=venue, recipe=item), None, 0.5
+        return None
+
+    def venue_trade(self, state, venue, reserve, *, cash_floor=0):
+        """Decide from one local venue snapshot. Do not use unseen orders as price evidence."""
+        place = state["location"]
+        site = place.get("market_venue_id") or place.get("tower_id")
+        if (not site or venue["venue_id"] != site or venue["world_id"] != place["world_id"]
+                or venue["revision"] != state["revision"]):
+            self.reason = "交易位置或库存已变化，重新观察"
+            return None, {}, None, 1
+        allowed = state["allowed_actions"]
+        free = state["inventory_capacity"] - len(state["inventory"])
+        stamp = int(datetime.fromisoformat(venue["server_time"]).timestamp() * 1000)
+        pending = venue.get("commitments")
+        if venue["claims"]:
+            if free <= 0 or "market.claim" not in allowed:
+                return None
+            lots = [(order, lot) for order in venue["claims"] for lot in order["lots"]]
+            if lots:
+                order, lot = min(lots, key=lambda pair: pair[1]["expires_at"] or "9999")
+                self.reason = f"到场领取 {order['item']} × {lot['quantity']}"
+                return "market.claim", dict(venue_id=site, order_id=order["order_id"],
+                    batch_id=lot["batch_id"], quantity=lot["quantity"]), order["status"], 0.3
+        if not pending:
+            return None
+        until = pending["leading_until_ms"]
+        if until is not None:
+            if -30000 <= until - stamp <= 120000:
+                self.reason = "本场拍卖领先，等待结算后领取"
+                return None, {}, None, max(1, min(10, (until-stamp)/1000))
+            return None
+        prices = self.current_prices(state)
+        if not prices:
+            return None
+        stock = {}
+        for b in state["inventory"]:
+            stock[b["item"]] = stock.get(b["item"], 0) + b["quantity"]
+        limit = min(state["wallet"]["available_coins"] - cash_floor, self.budget.get("single_limit", 0),
+                    self.budget.get("remaining_today", 0), self.budget.get("available_to_commit", 0))
+        candidates = []
+        for order in venue["orders"]:
+            item, quantity = order["item"], order["quantity"]
+            if (order["seller_id"] == state["resident_id"] or order["leading"] or item not in prices
+                    or quantity > reserve.get(item, 0) - stock.get(item, 0)
+                    or order.get("lot_count", 21) > free or order["ends_at_ms"] <= stamp + 3000):
+                continue
+            auction = order["kind"] == "auction"
+            action = "market.bid" if auction else "market.buy"
+            amount = order["min_bid"] if auction else order["price"]
+            if (action not in allowed or not amount or amount > limit or
+                    amount * self.group_sizes.get(item, 1) > prices[item] * quantity):
+                continue
+            if auction and (order["ends_at_ms"] > stamp + 120000 or order.get("has_bid", True)
+                            or state["wallet"].get("frozen_coins", 0) > 0):
+                continue
+            candidates.append((amount / quantity, auction, amount, order))
+        if candidates:
+            _, auction, amount, order = min(candidates, key=lambda c: c[:3])
+            args = dict(venue_id=site, order_id=order["order_id"], order_version=order["order_version"])
+            self.reason = f"补充 {order['item']} × {order['quantity']} · 整单 {amount} 鲸币"
+            if auction:
+                return "market.bid", dict(args, amount=amount), None, 0.5
+            return "market.buy", dict(args, max_coins=amount), None, 0.3
+        return None
+
+    def venue_listing(self, state, venue, reserve):
+        pending = venue.get("commitments")
+        allowed = state["allowed_actions"]
+        if (not pending or pending["leading_until_ms"] is not None or pending["occupied_slots"]
+                or venue["claims"] or "market.list" not in allowed):
+            return None
+        prices = self.current_prices(state)
+        if not prices:
+            return None
+        site = venue["venue_id"]
+        stamp = int(datetime.fromisoformat(venue["server_time"]).timestamp() * 1000)
+        fits = self.sale_filter(state["inventory"], reserve)
+        village = venue.get("kind") == "village"
+        if village and (not venue["member"] or venue["paused"] or len(venue["orders"]) >= venue["stall_capacity"]):
+            return None
+        slot = next((s for s in venue["slots"] if seconds_until(s["expires_at"], venue["server_time"]) > 420), None)
+        rent = 0
+        if not village and not slot:
+            limit = min(state["wallet"]["available_coins"], self.budget.get("single_limit", 0),
+                        self.budget.get("remaining_today", 0), self.budget.get("available_to_commit", 0))
+            if (venue["slots"] or venue["active_slots"] >= venue["slot_limit"] or
+                    "market.rent" not in allowed or venue["rent_coins"] > limit):
+                return None
+            rent = venue["rent_coins"]
+        fee = venue["fee_bp"]
+        if fee >= 10000:
+            return None
+        self.returned_lots.intersection_update(b["id"] for b in state["inventory"])
+        for batch in state["inventory"]:
+            item, qty = batch["item"], batch["quantity"]
+            if (not self.farm_product(item) or item not in prices or batch["id"] in self.returned_lots
+                    or item in self.feed_needed or not fits(item, qty)):
+                continue
+            base = prices[item] * qty // self.group_sizes.get(item, 1)
+            asks = [o["price"] for o in venue["orders"] if o["item"] == item and o["quantity"] == qty
+                    and o["seller_id"] != state["resident_id"] and o["kind"] == "fixed"]
+            # Competing asks are not sales. Don't pay rent just to speculate on an empty market.
+            if not asks and (rent or not village and self.market_remaining >= base):
+                continue
+            minimum = ((base + rent + 1) * 10000 + 9999 - fee) // (10000 - fee)
+            price = min(asks) - 1 if asks else minimum
+            if not minimum <= price <= min(1_000_000_000, 2 * base):
+                continue
+            duration = 1800
+            for expiry in (batch["expires_at"], slot["expires_at"] if slot else None):
+                if expiry:
+                    duration = min(duration, int(seconds_until(expiry, venue["server_time"])) - 60)
+            if duration < 360:
+                continue
+            if rent:
+                self.reason = f"在当前塔租用柜台 · {rent} 鲸币"
+                return "market.rent", dict(venue_id=site, rent_coins=rent), None, 0.4
+            kind = "fixed" if asks else "auction"
+            args = dict(venue_id=site, lots=[dict(batch_id=batch["id"], quantity=qty)],
+                        price=price, kind=kind, fee_bp=fee, ends_at_ms=stamp + duration*1000)
+            if slot:
+                args["slot_id"] = slot["slot_id"]
+            self.reason = f"到场{'挂牌' if asks else '拍卖'} {item} × {qty} · {price} 鲸币"
+            return "market.list", args, None, 0.4
+        return None
+
+    def recover_pickup(self, state, here, site, now):
+        """Use private tasks for routing, never as authority to trade remotely."""
+        free = state["inventory_capacity"] - len(state["inventory"])
+        if free <= 0 or not self.pickups:
+            return None
+        self.pickup_retry = {k: v for k, v in self.pickup_retry.items() if v > now}
+        jobs = []
+        for job in self.pickups:
+            if job["kind"] in ("commission", "market_pickup") and "market" not in self.scopes:
+                continue
+            if job["id"] in self.pickup_retry or (job["details"].get("lots") or 1) > free:
+                continue
+            expiry = job["details"].get("expires_at")
+            remaining = seconds_until(expiry, state["server_time"]) if expiry else float("inf")
+            if remaining > 0:
+                jobs.append((job["venue_id"] != site, remaining, job))
+        for remote, _, job in sorted(jobs, key=lambda j: j[:2]):
+            venue = job["venue_id"]
+            if not remote:
+                if job["kind"] == "market_pickup":
+                    # The venue snapshot supplies a fresh batch id and remaining quantity.
+                    return None
+                self.reason = "到原工作台领取委托退料或已完成的产物"
+                if job["kind"] == "commission":
+                    return "commission.claim", dict(id=job["id"]), None, 0.3
+                return job["kind"]+".claim", dict(venue_id=venue, job_id=job["id"]), None, 0.3
+            if self.towers is None:
+                self.towers = self.client.game("game/travel")["towers"]
+            tower = next((t for t in self.towers if t["id"] == venue), None)
+            if tower:
+                ready = state["cooldowns"]["tower_ready_at"]
+                if state["location"].get("tower_id") or not ready or seconds_until(ready, state["server_time"]) <= 0:
+                    self.reason = "返回原交易塔领取待取物品"
+                    return "move.teleport", dict(mode="tower", target_id=venue), None, 0.7
+                if max(abs(tower["x"]-here[0]), abs(tower["y"]-here[1])) > 150:
+                    continue
+                step, _ = self.route(state, here, tower=tower, limit=36000)
+            else:
+                cells = self.visible_points(state, here, "market_cells", lambda cell: cell["venue_id"] == venue)
+                if not cells:
+                    self.pickup_retry[job["id"]] = now + 30
+                    continue
+                step, _ = self.route(state, here, destination=cells.__contains__, limit=36000)
+            if step:
+                self.reason = "沿可见路线返回原场所领货"
+                return self.move(here, step)
+            self.pickup_retry[job["id"]] = now + 30
+        return None
+
     def choose_goal(self, state, here):
         materials = [b for b in state["inventory"] if b["item"] in MATERIALS]
         fish = [b for b in state["inventory"] if b["item"] == "fish"]
-        needs_home = not (state["home"] or state["residence"])
+        needs_home = ("housing" in self.scopes and self.preference != "earn" and not state["home"]
+                      and (not state["residence"] or self.preference == "home"))
         stocked = all(sum(b["quantity"] for b in materials if b["item"] == item) >= cost
                       for item, cost in HOME_COST.items())
-        preparing = needs_home and (stocked or state["wallet"]["available_coins"] >= HOME_CASH_BUFFER)
+        preparing = needs_home and (stocked or self.preference == "home"
+                                    or state["wallet"]["available_coins"] >= HOME_CASH_BUFFER)
         now = time.monotonic()
         at_site = state["location"].get("market_venue_id") or state["location"].get("tower_id")
         if at_site or now >= self.commission_scan_after:
             tasks = self.client.game("game/tasks")
             if (waiting := self.wait_for_commission(tasks)):
                 return waiting
+            if self.autonomous:
+                self.pickups = [j for j in tasks["tasks"] if
+                                (j["kind"] in ("market_pickup", "processing", "production") and j["status"] == "ready")
+                                or (j["kind"] == "commission" and j["status"] in ("done", "refunded"))]
             self.commission_scan_after = now + 15
         if needs_home and stocked:
             building = self.build_home(state, here)
@@ -700,8 +1457,64 @@ class Agent:
                 return building
         # Protect each resource independently, including a partial kit when
         # a full bag or a missing node prevents the next gathering step.
-        offer = self.sale_quote(state, materials + fish, reserve=HOME_COST if preparing else None)
-        if at_site:
+        crops = [b for b in state["inventory"] if self.farm_product(b["item"])] if self.autonomous else []
+        inputs = [b for b in state["inventory"] if b["item"] in {"iron_ore", "iron_ingot", "plank"}] if self.autonomous else []
+        if self.autonomous and self.preference != "earn":
+            self.equipment_supply(state, now)
+        reserve = HOME_COST if preparing else ({} if self.preference == "earn" else self.supply)
+        offer = self.sale_quote(state, materials + fish + crops + inputs, reserve=reserve)
+        venue = None
+        if self.autonomous and at_site and "market.claim" in state["allowed_actions"]:
+            if now < self.trade_after:
+                self.reason = "场内订单发生变化，稍后重新核对"
+                return None, {}, None, min(5, self.trade_after - now)
+            venue = self.client.game(f"game/market/venues/{quote(at_site, safe='')}?limit=50")
+            if trade := self.venue_trade(state, venue, reserve, cash_floor=HOME_CASH_BUFFER if preparing else 0):
+                return trade
+        if self.autonomous and (pickup := self.recover_pickup(state, here, at_site, now)):
+            return pickup
+        if self.preference == "earn" and offer:
+            return self.sell(offer)
+        if self.preference == "home" and needs_home and not stocked:
+            return self.build_home(state, here)
+        if self.preference == "farm" and not at_site:
+            if farm := self.tend_fields(state, here, now):
+                return farm
+        if self.autonomous and not preparing and self.preference != "earn":
+            if state["location"].get("tower_id") and now >= self.processing_retry:
+                bench = self.client.game("game/processing")
+                plans = self.client.game("game/production")
+                if not (crops or inputs or materials or fish) or now < self.market_until:
+                    # Never start from a stale quote. Claims remain available without a sale.
+                    self.market_remaining = 0
+                if production := self.manufacture(state, bench, plans):
+                    return production
+                if not any(j["status"] == "running" for j in plans["jobs"]) and (kitchen := self.kitchen(state, bench, now)):
+                    return kitchen
+            if venue and (listing := self.venue_listing(state, venue, reserve)):
+                return listing
+            if offer and crops:
+                return self.sell(offer)
+            if husbandry := self.livestock(state, here, now):
+                return husbandry
+            if self.preference != "farm" and not at_site and (farm := self.tend_fields(state, here, now)):
+                return farm
+            if "market" in self.scopes and crops and not state["location"].get("tower_id") and now >= self.market_until:
+                if trip := self.farm_delivery(state, here):
+                    return trip
+            home = state["home"]
+            if (home and not crops and not offer and now >= self.market_until and state.get("residence")
+                    and state["residence"]["owner"] == state["resident_id"]
+                    and any(f["plant"] and f["plant"]["status"] == "ready"
+                            and abs(f["x"]-home["door_x"]) + abs(f["y"]-home["door_y"]) <= 16
+                            for f in state["fields"])
+                    and len(state["inventory"]) < state["inventory_capacity"]
+                    and abs(here[0]-home["door_x"]) + abs(here[1]-home["door_y"]) > 16):
+                ready = state["cooldowns"]["home_ready_at"]
+                if not ready or seconds_until(ready, state["server_time"]) <= 0:
+                    self.reason = "使用独立回家传送收获成熟作物"
+                    return "move.teleport", dict(mode="home"), None, 0.7
+        if at_site and "market" in self.scopes:
             self.seek_work_after_rent = False
             commissions = self.client.game("game/commissions")
             order = self.commission_option(state, commissions, now)
@@ -736,10 +1549,12 @@ class Agent:
         if needs_home and stocked:
             self.reason = "首宅材料已备齐，等待可达宅地"
             return None, {}, None, 15
+        if self.autonomous and self.preference != "earn" and not crops and not fish and (choice := self.gather_equipment(state, here)):
+            return choice
         if not fish and (fishing := self.rain_fishing(state, here)):
             return fishing
         return self.earn_by_gathering(state, here, read_market=False,
-                                      reserve=HOME_COST if preparing else None)
+                                      reserve=reserve)
 
     def rain_fishing(self, state, here):
         weather = state["weather"]
@@ -1006,6 +1821,7 @@ def main():
     parser = argparse.ArgumentParser(description="AI 小镇无头经营 Agent")
     parser.add_argument("--game", required=True)
     parser.add_argument("--account", required=True)
+    parser.add_argument("--memory", help="本地决策日志路径，自主模式默认 ~/.blue-orca/town.sqlite3")
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--compose", choices=("f1", "f2", "b1", "f3", "f4", "roof"),
                         help="让模型在从未保存过的指定画布上创作一次后退出")
@@ -1016,7 +1832,7 @@ def main():
     policy.add_argument("--village-recruit", nargs=2, metavar=("村名", "出资居民"), help="就地招募第三位创办人")
     policy.add_argument("--trust-village-founder", metavar="居民", help="只自动接受该居民发起的本地零出资建村邀请")
     policy.add_argument("--autonomous", action="store_true",
-                        help="从当前状态自主选择采集、官收、钓鱼、代工、租住或筹备首宅")
+                        help="自主选择采集、官收、钓鱼、代工、租住、建家和种植经营")
     policy.add_argument("--adaptive", action="store_true", help="根据现场条件在采集、官收、代工和建家间选择")
     parser.add_argument("--decision-origin", help="可选的模型服务源地址，使用 /v1/chat/completions")
     parser.add_argument("--decision-model", help="模型名称")
@@ -1043,8 +1859,14 @@ def main():
             parser.error("请填写有效的村名和出资居民")
         args.village_recruit = (name.strip(), sponsor.strip())
     key = os.environ.get("TOWN_AGENT_KEY")
+    if not key and (credentials := os.environ.get("CREDENTIALS_DIRECTORY")):
+        try:
+            key = (Path(credentials) / "agent-key").read_text(encoding="utf-8").strip()
+        except OSError:
+            parser.error("无法读取常驻服务的 agent-key 凭据")
     if not key:
         parser.error("请从环境变量 TOWN_AGENT_KEY 提供 Agent 密钥")
+    client = None
     try:
         client = Client(args.game, args.account)
         client.login(key)
@@ -1056,8 +1878,10 @@ def main():
             if c["mode"] == "agent" and c["client_id"] == view["client_id"] and c.get("lease_active", True):
                 break
             time.sleep(3)
+        memory = args.memory or ("~/.blue-orca/town.sqlite3" if args.autonomous else None)
         agent = Agent(client, view, homestead=args.homestead, rent_max=args.rent_max,
-                      village_plan=village_plan, adaptive=(args.adaptive or args.autonomous),
+                      journal=Journal(memory, client.origin) if memory else None,
+                      village_plan=village_plan, adaptive=args.adaptive, autonomous=args.autonomous,
                       recruit=args.village_recruit,
                       trust_founder=args.trust_village_founder, model_choice=model_choice)
         if args.compose or draft:
@@ -1088,9 +1912,15 @@ def main():
             return 1
         print(f"Agent 已停止：{error}", flush=True)
         return 1
-    except (OSError, HTTPException, ValueError, KeyError) as error:
+    except (OSError, HTTPException, ValueError, KeyError, sqlite3.Error) as error:
         print(f"Agent 已停止：{type(error).__name__}", flush=True)
         return 1
+    finally:
+        if client and client.token:
+            try:
+                client.request(client.account, "/api/v1/auth/logout", {}, client.token)
+            except (OSError, HTTPException, Failure, ValueError):
+                print("退出时未确认注销，旧会话到期或被撤销后才能重新登录。", flush=True)
 
 
 class Reconnect:

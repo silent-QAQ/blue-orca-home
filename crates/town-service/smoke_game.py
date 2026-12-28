@@ -295,15 +295,25 @@ def frontier_control():
     denied = action("alice", "social.bio", {"text":"human write during lease"}, 409)
     assert denied["error"]["code"] == "CONTROL_LOST"
     action("agent:alice", "social.bio", {"text":"agent write","control_epoch":epoch})
-    renewed = action("agent:alice", "control.renew", {"control_epoch":epoch})
+    old = action("alice", "control.suggest", {"goal":"farm","control_epoch":epoch})["result"]["suggestion"]
+    current = action("alice", "control.suggest", {"goal":"earn","control_epoch":epoch})["result"]["suggestion"]
+    stale = action("agent:alice", "control.renew", {"control_epoch":epoch, "reason":"旧计划",
+                   "suggestion_id":old["id"], "decision":"accepted"})
+    assert not stale["result"]["suggestion_updated"]
+    assert api(base+"control")["control"]["suggestion"] == current
+    renewed = action("agent:alice", "control.renew", {"control_epoch":epoch, "reason":"返塔卖鱼",
+                     "suggestion_id":current["id"], "decision":"accepted"})
     assert renewed["result"]["control_epoch"] == epoch
+    assert api(base+"control")["control"]["reason"] == "返塔卖鱼"
     sql("UPDATE resident_control SET lease_until=clock_timestamp()-interval '1 second' WHERE resident='alice'")
     denied = action("agent:alice", "social.bio", {"text":"expired write","control_epoch":epoch}, 409)
     assert denied["error"]["code"] == "CONTROL_LOST"
     denied = action("alice", "social.bio", {"text":"implicit resume"}, 409)
     assert denied["error"]["code"] == "CONTROL_LOST"
+    expired = api(base+"control")["control"]
+    assert expired["mode"] == "paused" and expired["suggestion"] is None and expired["epoch"] == epoch + 1
     taken = action("alice", "control.take", {})
-    assert taken["result"]["control_epoch"] == epoch + 1
+    assert taken["result"]["control_epoch"] == expired["epoch"] + 1
     denied = action("agent:alice", "social.bio", {"text":"stale write","control_epoch":epoch}, 409)
     assert denied["error"]["code"] == "CONTROL_LOST"
     assert api(base+"control")["control"]["mode"] == "manual"
@@ -821,6 +831,7 @@ def frontier_manufacturing():
     assert owner_task["kind"] == "commission"
     assert owner_task["next_action"]["type"] == "commission.claim"
     act("bob", "commission.claim", dict(id=order))
+    assert not any(task["id"] == order for task in api(base+"tasks","bob")["tasks"])
     assert sql(
         "SELECT sum(quantity) FROM inventory_batches "
         "WHERE owner='bob' AND item='rune_ferry'"
@@ -1312,10 +1323,14 @@ def frontier_auction():
     first=bid("bob",order,1,80)
     accepted=send("bob",first)
     assert accepted["result"]["frozen_delta"]==80 and send("bob",first)==accepted
+    assert venue("bob")["commitments"] == dict(occupied_slots=[], leading_until_ms=end)
+    assert not venue("eve")["orders"][0]["has_bid"]
     wallet("bob",120,80)
     fail("eve",bid("eve",order,1,100),"VERSION_CONFLICT")
     fail("eve",bid("eve",order,2,80),"BID_TOO_LOW")
     send("eve",bid("eve",order,2,100))
+    outbid = venue("bob")
+    assert outbid["orders"][0]["has_bid"] and outbid["commitments"]["leading_until_ms"] is None
     wallet("bob",200,0)
     wallet("eve",100,100)
     increase=send("eve",bid("eve",order,3,110))
@@ -1428,6 +1443,8 @@ def frontier_orders():
     page=at("alice",suffix="?limit=1")
     page2=at("alice",suffix="?limit=1&after="+page["next_after"])
     assert {page["orders"][0]["order_id"],page2["orders"][0]["order_id"]}=={first,second}
+    assert {p["orders"][0]["order_id"]: p["orders"][0]["lot_count"] for p in (page,page2)} == {first:2,second:1}
+    assert page["commitments"] == page2["commitments"] == dict(occupied_slots=sorted(slots),leading_until_ms=None)
     assert page2["next_after"] is None
 
     buy_args=order_args(first)|dict(max_coins=100)
@@ -1467,6 +1484,11 @@ def frontier_orders():
     assert send(user,pending)==sold
     assert sql("SELECT string_agg(id||':'||balance,',' ORDER BY id) FROM players")==f"alice:291,bob:{100 if user=='bob' else 200},eve:{100 if user=='eve' else 200}"
     assert at(loser)["claims"]==[] and len(at(user)["claims"])==1
+    def pickup(owner):
+        return next((t for t in api(base+"tasks",owner)["tasks"]
+                     if t["kind"]=="market_pickup" and t["id"]==first), None)
+    assert pickup(loser) is None and pickup("alice") is None
+    assert pickup(user)["details"]["quantity"]==6
     fail(loser,claim_req(loser,first),"ORDER_UNAVAILABLE")
     claim=claim_req(user,first)
     fail(user,claim,"NO_SPACE")
@@ -1479,9 +1501,11 @@ def frontier_orders():
     half=claim_req(user,first,quantity=2)
     received=send(user,half)
     assert received["result"]["remaining"]==2 and send(user,half)==received
+    assert pickup(user)["details"]["quantity"]==4
     send(user,claim_req(user,first,quantity=2))
     send(user,claim_req(user,first,"timber-b",2))
     assert at(user)["claims"]==[]
+    assert pickup(user) is None
     fail(user,claim_req(user,first),"LOT_UNAVAILABLE")
     assert sql(f"SELECT sum(quantity) FROM inventory_batches WHERE owner='{user}' AND item='wood'")=="6"
     assert sql("SELECT count(*) FROM players p WHERE balance<>(SELECT sum(delta) FROM ledger WHERE player=p.id)")=="0"

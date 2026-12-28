@@ -224,6 +224,27 @@ async fn gather(tx: &Transaction<'_>, p: &Actor<'_>, action: Action) -> Result<V
 // Caller owns the player row. Every successful move cancels unfinished work;
 // a disconnected player therefore keeps exactly one claim, never a repeat loop.
 pub(super) async fn finish(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    // A restart must not turn a job that outlasted its lease into a reward.
+    // Leave already-due work to normal settlement below.
+    if let Some(row) = tx.query_opt(
+        "WITH expired AS MATERIALIZED (
+             SELECT resident,lease_until FROM resident_control
+             WHERE resident=$1 AND mode='agent' AND lease_until<=clock_timestamp() FOR UPDATE
+         )
+         UPDATE resident_control c SET mode='paused',epoch=epoch+1,client_id=NULL,
+             lease_until=NULL,updated_at=clock_timestamp()
+         FROM expired e WHERE c.resident=e.resident
+         RETURNING EXISTS(SELECT FROM gather_nodes WHERE worker=$1 AND finish_at<=e.lease_until)
+            OR EXISTS(SELECT FROM frontier_fishing_jobs WHERE worker=$1 AND finish_at<=e.lease_until)
+            OR EXISTS(SELECT FROM farm_cells WHERE owner=$1 AND job IS NOT NULL AND finish_at<=e.lease_until)",
+        &[&id],
+    ).await.map_err(busy)? {
+        if !row.get::<_,bool>(0) {
+            cancel(tx, id).await?;
+        }
+        tx.execute("UPDATE players SET revision=revision+1 WHERE id=$1", &[&id])
+            .await.map_err(busy)?;
+    }
     construction::finish(tx, id).await?;
     super::public_works::finish(tx, id).await?;
     farm::finish(tx, id).await?;
@@ -324,6 +345,7 @@ async fn tick(game: &Game) -> Result<()> {
     let due = db
         .query(
             "SELECT worker FROM (SELECT worker,finish_at FROM gather_nodes WHERE finish_at<=now()
+              UNION ALL SELECT resident,lease_until FROM resident_control WHERE mode='agent' AND lease_until<=now()
               UNION ALL SELECT owner,finishes_at FROM frontier_processing_jobs WHERE NOT settled AND finishes_at<=now()
               UNION ALL SELECT worker,finishes_at FROM frontier_commissions WHERE status='running' AND finishes_at<=now()
               UNION ALL SELECT owner,finishes_at FROM frontier_production_jobs WHERE NOT settled AND finishes_at<=now()

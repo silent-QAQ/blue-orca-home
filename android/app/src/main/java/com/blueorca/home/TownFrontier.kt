@@ -8,6 +8,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -51,6 +52,9 @@ internal fun FrontierHelpPanel(
     me: String,
     data: FrontierHelp,
     busy: Boolean,
+    state: JSONObject,
+    catalog: JSONObject?,
+    preview: (String, Int, (JSONObject) -> Unit) -> Unit,
     act: TownAct,
     taskAct: TownAct = act,
 ) {
@@ -75,6 +79,7 @@ internal fun FrontierHelpPanel(
             "processing" -> "加工"
             "production" -> "制造"
             "commission_work", "commission" -> "代工"
+            "market_pickup" -> "市场待领货物"
             "livestock" -> "养殖"
             "home_construction", "public_construction" -> "建造"
             else -> task.optString("kind")
@@ -82,6 +87,7 @@ internal fun FrontierHelpPanel(
         val status = when (task.optString("status")) {
             "running", "growing" -> "进行中"
             "ready", "done" -> "可处理"
+            "refunded" -> "可领取退料"
             "open" -> "等待接单"
             "needs_water" -> "缺水"
             "flooded" -> "积水"
@@ -89,6 +95,13 @@ internal fun FrontierHelpPanel(
             else -> task.optString("status")
         }
         Text("$kind · $status")
+        val destination = task.nullableString("venue_id")
+        if (destination != null) Text("办理地点：$destination")
+        if (task.optString("kind") == "market_pickup") {
+            val lot = task.optJSONObject("details")
+            Text("${task.optString("item")} × ${lot?.optInt("quantity")} · 到现场后打开市场领取")
+            lot?.nullableString("expires_at")?.let { Text("保鲜至 $it") }
+        }
         task.optJSONObject("details")?.let { details ->
             val x = details.optInt("x", Int.MIN_VALUE)
             val y = details.optInt("y", Int.MIN_VALUE)
@@ -102,11 +115,18 @@ internal fun FrontierHelpPanel(
                 "processing.claim" -> "领取加工品"
                 "production.claim" -> "领取制造品"
                 "livestock.claim" -> "领取养殖产物"
-                "commission.claim" -> "领取代工成品"
+                "commission.claim" -> if (task.optString("status") == "refunded") "领取退料" else "领取代工成品"
                 else -> "处理已完成工作"
             }
             val args = next.optJSONObject("args") ?: JSONObject()
-            Button({ taskAct(type, args) }, enabled = !busy && type.isNotBlank()) { Text(label) }
+            val localAction = when (type) {
+                "commission.claim" -> destination == null || destination == venue
+                "production.claim" -> destination == null || destination == productionVenue
+                "market.claim" -> false
+                else -> true
+            }
+            if (localAction) Button({ taskAct(type, args) }, enabled = !busy && type.isNotBlank()) { Text(label) }
+            else Text("请到现场领取")
         }
     }
     Text("代工求助 · 到指定工作台办理")
@@ -155,10 +175,12 @@ internal fun FrontierHelpPanel(
         val status = order.optString("status")
         val title = when (status) { "open" -> "待接单"; "running" -> "加工中"; "done" -> "已完工"; "refunded" -> "已退款"; else -> status }
         Text("${name(order)} × ${order.optInt("runs")} · $title · ${order.optString("venue_id")}")
-        if (order.optString("owner") == me && venue == order.optString("venue_id")) {
-            if (status == "open") Button({ act("commission.cancel", townData("id" to id)) }, enabled = !busy) { Text("撤销委托") }
+        if (order.optString("owner") == me) {
+            if (status == "open" && venue == order.optString("venue_id")) Button({ act("commission.cancel", townData("id" to id)) }, enabled = !busy) { Text("撤销委托") }
             if (status in listOf("done", "refunded") && order.isNull("claimed_at")) {
-                Button({ act("commission.claim", townData("id" to id)) }, enabled = !busy) { Text(if (status == "done") "领取成品" else "领取退料") }
+                if (venue != null && order.nullableString("venue_id") == venue)
+                    Button({ act("commission.claim", townData("id" to id)) }, enabled = !busy) { Text(if (status == "done") "领取成品" else "领取退料") }
+                else Text("请前往 ${order.optString("venue_id")} 领取")
             }
         }
     }
@@ -215,6 +237,9 @@ internal fun FrontierHelpPanel(
                 enabled = !busy,
             )
             val productionCount = productionRuns.toIntOrNull()?.takeIf { it in 1..20 }
+            if (productionPlan != null && productionCount != null) {
+                FrontierPlanPreview(productionPlan.getString("id"), productionCount, state, catalog, busy, preview)
+            }
             Button({
                 if (productionPlan != null && productionCount != null) {
                     act(
@@ -262,6 +287,7 @@ internal fun FrontierHelpPanel(
     val deadline = minutes.toIntOrNull()?.takeIf { it in 1..10080 }
     if (plan != null) {
         Text("发布时按当前制造计划计算并托管全部基础原料；接单者职业等级决定每道工序的实际工时。")
+        if (count != null) FrontierPlanPreview(plan.getString("id"), count, state, catalog, busy, preview)
     } else if (recipe != null && count != null) {
         Text("托管原料：${recipe.optString("ingredient")} × ${recipe.optInt("quantity") * count}；发布即扣原料和工费。")
     }
@@ -284,7 +310,32 @@ internal fun FrontierHelpPanel(
 }
 
 @Composable
-internal fun FrontierTravelPanel(travel: JSONObject, state: JSONObject, busy: Boolean, act: TownAct) {
+private fun FrontierPlanPreview(id: String, count: Int, state: JSONObject, catalog: JSONObject?, busy: Boolean,
+    preview: (String, Int, (JSONObject) -> Unit) -> Unit) {
+    var result by remember(id, count, state.optLong("revision")) { mutableStateOf<JSONObject?>(null) }
+    OutlinedButton({ preview(id, count) { result = it } }, enabled = !busy) { Text("预览用料和工时") }
+    val details = result ?: return
+    val inventory = state.rows("inventory")
+    fun name(item: String) = frontierItemName(item, catalog)
+    val intermediate = details.rows("available_intermediates").map { it.optString("item") }.toSet()
+    ChatCard {
+        Text("产出 ${name(details.optString("output_item"))} × ${details.optInt("output_quantity")} · 按本人等级约 ${(details.optLong("duration_ms") + 59999) / 60000} 分钟")
+        for (row in details.rows("raw_materials")) {
+            val item = row.optString("item")
+            val have = inventory.filter { it.optString("item") == item }.sumOf { it.optInt("quantity") }
+            val need = row.optInt("quantity")
+            Text("${name(item)} · 需 $need · 持有 $have" + (if (item in intermediate) "（使用已有半成品）" else "") +
+                if (have < need) " · 缺 ${need - have}" else "")
+        }
+        for (step in details.rows("steps")) {
+            Text("${name(step.optString("recipe"))} × ${step.optInt("runs")} · 职业 ${step.optInt("level")} 级 · ${(step.optLong("duration_ms") + 59999) / 60000} 分钟")
+        }
+    }
+}
+
+@Composable
+internal fun FrontierTravelPanel(travel: JSONObject, state: JSONObject, busy: Boolean, after: String?,
+    page: (String?) -> Unit, act: TownAct) {
     Text("移动")
     TownRow {
         for ((name, dx, dy) in listOf(Triple("北", 0, -1), Triple("南", 0, 1), Triple("西", -1, 0), Triple("东", 1, 0))) {
@@ -313,15 +364,25 @@ internal fun FrontierTravelPanel(travel: JSONObject, state: JSONObject, busy: Bo
         }
     }
     Text("传送塔")
+    val now = java.time.Instant.parse(travel.getString("server_time")).epochSecond
+    fun remaining(key: String) = travel.optJSONObject("cooldowns")?.nullableString(key)?.let {
+        runCatching { (java.time.Instant.parse(it).epochSecond - now).coerceAtLeast(0L) }.getOrNull()
+    } ?: 0L
+    val homeWait = remaining("home_ready_at")
+    val towerWait = remaining("tower_ready_at")
+    fun countdown(seconds: Long) = if (seconds == 0L) "可用" else "${(seconds + 59) / 60} 分钟后可用"
+    Text("回家：${countdown(homeWait)} · 回塔：${countdown(towerWait)}")
+    val atTower = travel.nullableString("current_tower") != null
+    if (atTower) Text("塔内可快捷传送到其他传送塔和开放村庄。")
     TownRow {
         for (tower in travel.rows("towers")) {
             val id = tower.optString("id")
             Button({ act("move.teleport", townData("mode" to "tower", "target_id" to id)) },
-                enabled = !busy && id != travel.optString("current_tower")) { Text(tower.optString("name")) }
+                enabled = !busy && (atTower || towerWait == 0L) && id != travel.optString("current_tower")) { Text(tower.optString("name")) }
         }
     }
     if (travel.optJSONObject("home") != null || travel.optJSONObject("residence") != null) {
-        Button({ act("move.teleport", townData("mode" to "home")) }, enabled = !busy) { Text("回家") }
+        Button({ act("move.teleport", townData("mode" to "home")) }, enabled = !busy && homeWait == 0L) { Text("回家") }
     }
     val villages = travel.rows("villages")
     if (villages.isNotEmpty()) {
@@ -329,6 +390,12 @@ internal fun FrontierTravelPanel(travel: JSONObject, state: JSONObject, busy: Bo
         TownRow {
             for (village in villages) Button({ act("move.teleport", townData("mode" to "village", "target_id" to village.optString("id"))) },
                 enabled = !busy) { Text(village.optString("name")) }
+        }
+    }
+    TownRow {
+        if (after != null) OutlinedButton({ page(null) }, enabled = !busy) { Text("村庄首页") }
+        travel.nullableString("next_after")?.let { cursor ->
+            OutlinedButton({ page(cursor) }, enabled = !busy) { Text("更多村庄") }
         }
     }
 }
@@ -424,7 +491,7 @@ internal fun FrontierVillagePanel(data: JSONObject, state: JSONObject, me: Strin
         if (treasury != null) {
             Text("村库 ${treasury.optLong("balance")} 鲸币 · 日维护 ${treasury.optLong("daily_fee")} · 欠费 ${treasury.optLong("debt")}")
             var donation by rememberSaveable(village.optString("id")) { mutableStateOf("60") }
-            TownRow {
+            Row(Modifier.fillMaxWidth()) {
                 OutlinedTextField(donation, { donation = it }, Modifier.weight(1f),
                     label = { Text("捐助鲸币") }, singleLine = true, enabled = !busy)
                 val coins = donation.toIntOrNull()
@@ -442,14 +509,23 @@ internal fun FrontierVillagePanel(data: JSONObject, state: JSONObject, me: Strin
                     else buildings[kind]
                 if (facility != null) Text("$label：${facility.optInt("level")} 级，${facility.optString("ready_at")}")
                 else Text("$label：尚未建成")
+                if (facility != null && (if (kind == "market") !facility.optBoolean("open")
+                    else facility.optInt("target_level") > facility.optInt("level"))) {
+                    Text("工地 ${facility.optInt("x")}, ${facility.optInt("y")} · 请到工地或正交相邻格")
+                    Button({ act("village.project.assist", townData("kind" to kind)) }, enabled = !busy &&
+                        state.optJSONArray("allowed_actions")?.let { actions ->
+                            (0 until actions.length()).any { actions.optString(it) == "village.project.assist" }
+                        } == true) { Text("协建$label") }
+                }
             }
             val isMayor = village.optString("mayor") == me
+            FrontierVillageManagement(village, facilities, buildings, isMayor, proposals, busy, act)
             val market = village.optJSONObject("market")
             val materials = market?.optJSONObject("materials")
             Text("公共建材：木材 ${materials?.optInt("wood") ?: 0} · 石材 ${materials?.optInt("stone") ?: 0}")
             for (item in listOf("wood", "stone")) {
                 var amount by rememberSaveable(village.optString("id"), item) { mutableStateOf("20") }
-                TownRow {
+                Row(Modifier.fillMaxWidth()) {
                     OutlinedTextField(
                         amount,
                         { amount = it },
@@ -472,7 +548,7 @@ internal fun FrontierVillagePanel(data: JSONObject, state: JSONObject, me: Strin
             var buildX by rememberSaveable(village.optString("id")) { mutableStateOf(village.optInt("x").toString()) }
             var buildY by rememberSaveable(village.optString("id")) { mutableStateOf(village.optInt("y").toString()) }
             Text("新建公共设施时填写左上角世界坐标；需到施工地点附近操作。")
-            TownRow {
+            Row(Modifier.fillMaxWidth()) {
                 OutlinedTextField(buildX, { buildX = it }, Modifier.weight(1f),
                     label = { Text("坐标 X") }, singleLine = true, enabled = !busy)
                 OutlinedTextField(buildY, { buildY = it }, Modifier.weight(1f),
@@ -521,7 +597,7 @@ internal fun FrontierVillagePanel(data: JSONObject, state: JSONObject, me: Strin
                 Text("谷仓领用授权 · 数量填 0 可撤销")
                 OutlinedTextField(grantResident, { grantResident = it }, Modifier.fillMaxWidth(),
                     label = { Text("居民 ID") }, singleLine = true, enabled = !busy)
-                TownRow {
+                Row(Modifier.fillMaxWidth()) {
                     OutlinedTextField(grantItem, { grantItem = it }, Modifier.weight(1f),
                         label = { Text("物品 ID") }, singleLine = true, enabled = !busy)
                     OutlinedTextField(grantQuantity, { grantQuantity = it }, Modifier.weight(1f),
@@ -674,7 +750,9 @@ internal fun FrontierVillagePanel(data: JSONObject, state: JSONObject, me: Strin
             val status = proposal.optString("status")
             val founder = proposal.optString("founder") == me
             val approved = proposal.optBoolean("approved")
+            val upgrade = !proposal.isNull("upgrade_village")
             ChatCard {
+                if (upgrade) Text("村庄扩建至 ${proposal.optInt("target_level")} 级")
                 Text("${proposal.optString("name")} · ${proposal.optInt("x")}, ${proposal.optInt("y")} · $status")
                 Text("发起人 ${proposal.optString("founder")} · 尚未表态 ${proposal.optInt("pending")} 人 · ${proposal.optLong("contribution")} 鲸币")
                 if (status == "pending" && !approved) {
@@ -685,8 +763,8 @@ internal fun FrontierVillagePanel(data: JSONObject, state: JSONObject, me: Strin
                 }
                 if (status == "pending" && founder) {
                     TownRow {
-                        Button({ act("village.commit", townData("id" to id)) },
-                            enabled = !busy && proposal.optInt("pending") == 0) { Text("检查并提交建村") }
+                        Button({ act(if (upgrade) "village.upgrade.commit" else "village.commit", townData("id" to id)) },
+                            enabled = !busy && proposal.optInt("pending") == 0) { Text(if (upgrade) "确认扩建并扣除材料" else "检查并提交建村") }
                         Button({ act("village.cancel", townData("id" to id)) }, enabled = !busy) { Text("取消提案") }
                     }
                 }
@@ -713,21 +791,103 @@ internal fun FrontierVillagePanel(data: JSONObject, state: JSONObject, me: Strin
 }
 
 @Composable
-internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalog: JSONObject, busy: Boolean, act: TownAct) {
+private fun FrontierVillageManagement(village: JSONObject, facilities: JSONObject, buildings: Map<String, JSONObject>,
+    mayor: Boolean, proposals: List<JSONObject>, busy: Boolean, act: TownAct) {
+    val villageId = village.optString("id")
+    val target = (village.optInt("size") - 60) / 20 + 1
+    val required = listOf(4, 5, 6, 8, 10, 12, 15, 18, 22, 26, 32, 40).getOrNull(target - 2)
+    if (required != null) {
+        val wood = 10 + 5 * target
+        Text("扩建到 $target 级 · 边长 ${60 + 20 * target} 格 · 需 $required 位居民，村长背包木材 $wood、石材 ${(wood+1)/2}")
+        if (mayor && proposals.none { it.optString("status") == "pending" && it.optString("upgrade_village") == villageId }) {
+            Button({ act("village.upgrade.propose", JSONObject()) }, enabled = !busy &&
+                village.optJSONObject("treasury")?.optBoolean("paused") != true) { Text("发起扩建提案") }
+        }
+    }
+    village.optJSONObject("travel")?.let { travel ->
+        val modes = mapOf("members" to "仅村民", "invite" to "邀请制", "public" to "公开")
+        val current = travel.optString("mode")
+        Text("传送入口 ${travel.optInt("entry_x")}, ${travel.optInt("entry_y")} · ${modes[current] ?: current}")
+        if (mayor) {
+            val plaza = (buildings["plaza"]?.optInt("level") ?: 0) > 0
+            if (!plaza) Text("广场完工后可开放访客传送。")
+            TownRow {
+                for ((mode, label) in modes) FilterChip(mode == current, {
+                    act("village.travel.configure", townData("mode" to mode))
+                }, { Text(label) }, enabled = !busy && mode != current && (plaza || mode == "members"))
+            }
+            var guest by rememberSaveable(villageId) { mutableStateOf("") }
+            OutlinedTextField(guest, { guest = it }, Modifier.fillMaxWidth(), label = { Text("访客居民 ID") }, singleLine = true, enabled = !busy)
+            TownRow {
+                for (allow in listOf(true, false)) OutlinedButton({
+                    act("village.travel.invite", townData("resident" to guest.trim(), "allowed" to allow))
+                }, enabled = !busy && guest.isNotBlank() && (!allow || current == "invite")) { Text(if (allow) "邀请传送" else "撤销邀请") }
+            }
+        }
+    }
+    if (mayor && (buildings["meeting"]?.optInt("level") ?: 0) > 0) {
+        var title by rememberSaveable(villageId) { mutableStateOf("") }
+        var body by rememberSaveable(villageId) { mutableStateOf("") }
+        OutlinedTextField(title, { title = it.take(80) }, Modifier.fillMaxWidth(), label = { Text("公告标题") }, singleLine = true, enabled = !busy)
+        OutlinedTextField(body, { body = it.take(1200) }, Modifier.fillMaxWidth(), label = { Text("公告内容") }, enabled = !busy)
+        Button({ act("village.facility.announce", townData("title" to title.trim(), "body" to body.trim())) },
+            enabled = !busy && title.isNotBlank() && body.isNotBlank()) { Text("发布村庄公告") }
+    }
+    for (notice in facilities.rows("announcements")) ChatCard {
+        Text("${notice.optString("title")} · ${notice.optString("created_at")}")
+        Text(notice.optString("body"))
+    }
+}
+
+@Composable
+internal fun FrontierHistory(data: JSONObject?, ledger: Boolean, before: Long?, busy: Boolean, act: TownAct,
+    page: (Boolean, Long?) -> Unit) {
+    TownRow {
+        FilterChip(!ledger, { page(false, null) }, { Text("通知") }, enabled = !busy)
+        FilterChip(ledger, { page(true, null) }, { Text("鲸币账本") }, enabled = !busy)
+    }
+    if (data == null) return
+    val items = data.rows("items")
+    if (!ledger) {
+        val unread = items.filterNot { it.optBoolean("seen") }.map { it.getLong("id") }
+        Text("未读 ${data.optLong("unread")} 条")
+        Button({ act("inbox.read", townData("ids" to org.json.JSONArray(unread))) },
+            enabled = !busy && unread.isNotEmpty()) { Text("本页标为已读") }
+    }
+    if (items.isEmpty()) Text(if (ledger) "暂无账本记录" else "暂无通知")
+    for (item in items) ChatCard {
+        if (ledger) {
+            Text("${item.optString("reason")} · 变动 ${item.optLong("delta")} · 余额 ${item.optLong("balance")}")
+            if (item.optLong("frozen_delta") != 0L) Text("冻结变动 ${item.optLong("frozen_delta")}")
+        } else {
+            Text((if (item.optBoolean("seen")) "" else "未读 · ") + (item.nullableString("name") ?: "小镇"))
+            Text(item.optString("message"))
+            if (!item.optBoolean("seen")) OutlinedButton({
+                act("inbox.read", townData("ids" to org.json.JSONArray().put(item.getLong("id"))))
+            }, enabled = !busy) { Text("标为已读") }
+        }
+        Text(item.optString("at"))
+    }
+    TownRow {
+        if (before != null) OutlinedButton({ page(ledger, null) }, enabled = !busy) { Text("回到最新") }
+        if (!data.isNull("next_before")) OutlinedButton({ page(ledger, data.getLong("next_before")) },
+            enabled = !busy) { Text("更早记录") }
+    }
+}
+
+@Composable
+internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalog: JSONObject, busy: Boolean,
+    after: String?, claimAfter: String?, page: (String?, String?) -> Unit, act: TownAct) {
     val venue = data.venue
     val venueId = venue.optString("venue_id")
     val allowed = state.optJSONArray("allowed_actions")
     fun can(action: String) = allowed != null && (0 until allowed.length()).any { allowed.optString(it) == action }
-    val names = mapOf("wood" to "木材", "stone" to "石材", "iron_ore" to "铁矿", "herb" to "香草",
-        "fish" to "鱼", "egg" to "鸡蛋", "milk" to "牛奶", "flour" to "面粉", "rice" to "大米",
-        "tofu" to "豆腐", "cotton_thread" to "棉线", "sugar" to "糖", "plank" to "木板",
-        "iron_ingot" to "铁锭")
-    fun itemName(item: String): String = names[item] ?: item.removePrefix("crop:").toIntOrNull()?.let { id ->
-        catalog.rows("crops").firstOrNull { it.optInt("id") == id }?.optString("name")
-    } ?: item
+    fun itemName(item: String) = frontierItemName(item, catalog)
 
     Text(if (venue.optString("kind") == "village") "村庄集市 · $venueId" else "传送塔交易柜台 · $venueId")
-    Text("钱包：${state.optJSONObject("wallet")?.optLong("available_coins") ?: 0} 鲸币")
+    val wallet = state.getJSONObject("wallet")
+    val balance = wallet.getLong("available_coins")
+    Text("钱包：可用 $balance · 冻结 ${wallet.optLong("frozen_coins")} 鲸币")
     if (data.official != null) {
         val official = data.official
         Text("今日官方收购 · ${official.optString("market_day")} · 已赚 ${official.optLong("earned")}/${official.optLong("daily_cap")} 鲸币")
@@ -752,7 +912,7 @@ internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalo
         if (can("market.rent")) {
             Text("租柜台：$rent 鲸币 / 24 小时 · 已租 ${venue.optInt("active_slots")}/${venue.optInt("slot_limit")}")
             Button({ act("market.rent", townData("venue_id" to venueId, "rent_coins" to rent)) },
-                enabled = !busy && venue.optInt("active_slots") < venue.optInt("slot_limit")) { Text("租用一个交易槽") }
+                enabled = !busy && balance >= rent && venue.optInt("active_slots") < venue.optInt("slot_limit")) { Text("租用一个交易槽") }
         }
     } else if (venue.optString("kind") == "village") {
         Text("村庄市集使用共享摊位，个人无需租用塔柜台。")
@@ -762,7 +922,10 @@ internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalo
 
     if (can("market.list")) {
         val inventory = state.rows("inventory").filter { it.optInt("quantity") > 0 }
-        val slots = venue.rows("slots")
+        val occupied = venue.optJSONObject("commitments")?.optJSONArray("occupied_slots")?.let { ids ->
+            (0 until ids.length()).map { ids.optString(it) }.toSet()
+        }.orEmpty()
+        val slots = venue.rows("slots").filterNot { it.optString("slot_id") in occupied }
         var batchId by rememberSaveable(venueId) { mutableStateOf("") }
         var quantityText by rememberSaveable(venueId) { mutableStateOf("1") }
         var priceText by rememberSaveable(venueId) { mutableStateOf("") }
@@ -772,8 +935,18 @@ internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalo
         val quantity = quantityText.toIntOrNull()?.takeIf { count -> batch != null && count in 1..batch.optInt("quantity") }
         val price = priceText.toIntOrNull()?.takeIf { it in 1..1_000_000_000 }
         val minutes = minutesText.toIntOrNull()?.takeIf { it in 5..1440 }
-        val slot = slots.firstOrNull()
-        val timestamp = runCatching { java.time.Instant.parse(venue.optString("server_time")).toEpochMilli() }.getOrNull()
+        val village = venue.optString("kind") == "village"
+        val slotId = if (village) null else TownChoice("空闲柜台", slots.associate {
+            it.getString("slot_id") to "${it.optString("slot_id").takeLast(5)} · ${it.optString("expires_at")}"
+        }, busy)
+        val slot = slots.firstOrNull { it.optString("slot_id") == slotId }
+        fun expiry(row: JSONObject?) = row?.nullableString("expires_at")?.let {
+            runCatching { java.time.Instant.parse(it).toEpochMilli() }.getOrDefault(0L)
+        } ?: Long.MAX_VALUE
+        val epoch = remember(venue) { java.time.Instant.parse(venue.getString("server_time")).toEpochMilli() -
+            android.os.SystemClock.elapsedRealtime() }
+        fun deadline() = epoch + android.os.SystemClock.elapsedRealtime() + (minutes ?: 0) * 60_000L +
+            (if (minutes == 5) 5000L else 0L)
         Text("发布挂牌")
         if (batch == null) Text("背包中没有可挂牌的物品")
         else {
@@ -789,16 +962,37 @@ internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalo
                 FilterChip(!auction, { auction = false }, { Text("一口价") }, enabled = !busy)
                 FilterChip(auction, { auction = true }, { Text("限时竞价") }, enabled = !busy)
             }
-            if (venue.optString("kind") != "village" && slot == null) Text("先在本传送塔租一个柜台，再发布挂牌。")
+            if (!village && slot == null) Text("没有空闲柜台，请租用新柜台或等待已有挂牌结束。")
+            val same = inventory.filter { it.optString("item") == batch.optString("item") && it != batch }
+            var extra by remember(venueId, batch.optString("id")) { mutableStateOf(listOf<String>()) }
+            if (same.isNotEmpty()) {
+                Text("合并同类整批商品（最多 20 批）")
+                TownRow {
+                    for (lot in same) {
+                        val id = lot.getString("id")
+                        FilterChip(id in extra, { extra = if (id in extra) extra - id else extra + id },
+                            { Text("${id.takeLast(5)} ×${lot.optInt("quantity")}") }, enabled = !busy && (extra.size < 19 || id in extra))
+                    }
+                }
+            }
+            val added = same.filter { it.getString("id") in extra }
+            val freshUntil = (added + batch).minOf { expiry(it) }
+            val validExpiry = deadline() < freshUntil && deadline() <= expiry(slot)
+            if (!validExpiry) Text("保鲜期或柜台租约不足，请缩短挂牌时间。")
             val feeBp = venue.optInt("fee_bp", -1)
             if (feeBp >= 0) Text("成交手续费 ${(feeBp / 100.0)}%")
+            if (price != null && quantity != null && feeBp >= 0)
+                Text("共 ${quantity + added.sumOf { it.optInt("quantity") }} 份 · 按此价成交可得 ${price - (price.toLong() * feeBp + 5000) / 10000} 鲸币")
             Button({
                 val lots = org.json.JSONArray().put(townData("batch_id" to batch.optString("id"), "quantity" to quantity!!))
+                for (lot in added) lots.put(townData("batch_id" to lot.getString("id"), "quantity" to lot.getInt("quantity")))
+                val end = deadline()
+                if (end >= freshUntil || end > expiry(slot)) return@Button
                 act("market.list", townData("kind" to if (auction) "auction" else "fixed",
                     "venue_id" to venueId, "slot_id" to slot?.optString("slot_id"), "lots" to lots,
-                    "price" to price!!, "fee_bp" to feeBp, "ends_at_ms" to timestamp!! + minutes!! * 60_000L))
+                    "price" to price!!, "fee_bp" to feeBp, "ends_at_ms" to end))
             }, enabled = !busy && quantity != null && price != null && minutes != null &&
-                timestamp != null && feeBp >= 0 && (venue.optString("kind") == "village" || slot != null)) {
+                validExpiry && feeBp >= 0 && (village || slot != null)) {
                 Text("发布${if (auction) "竞价" else "一口价"}")
             }
         }
@@ -819,22 +1013,35 @@ internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalo
         val version = order.optInt("order_version")
         val quantity = order.optInt("quantity")
         Text("${itemName(order.optString("item"))} × $quantity · ${order.optInt("price")} 鲸币 · ${if (order.optString("kind") == "auction") "拍卖" else "一口价"}")
+        Text("截止 ${townTime(order.getLong("ends_at_ms") / 1000)}")
+        val mine = order.optString("seller_id") == state.optString("resident_id")
         if (order.optString("kind") == "auction") {
-            Text("当前最高价 ${order.optInt("highest_bid")} · 最低下一口 ${order.optInt("min_bid")}")
+            val current = if (order.isNull("highest_bid")) "暂无出价" else "当前最高价 ${order.optInt("highest_bid")}"
+            Text(current + if (order.isNull("min_bid")) " · 已达上限" else " · 最低下一口 ${order.optInt("min_bid")}")
+            if (order.optBoolean("leading")) Text("你正领拍，鲸币已冻结")
+            else if (!mine && !order.isNull("min_bid")) {
             var bid by remember(venueId, id, version) { mutableStateOf(order.optInt("min_bid").toString()) }
             OutlinedTextField(bid, { bid = it }, Modifier.fillMaxWidth(), label = { Text("出价（鲸币）") }, singleLine = true, enabled = !busy)
             val amount = bid.toIntOrNull()
             Button({ amount?.let { act("market.bid", townData("venue_id" to venueId,
                 "order_id" to id, "order_version" to version, "amount" to it)) } },
-                enabled = !busy && can("market.bid") && amount != null && amount >= order.optInt("min_bid")) { Text("参与竞价") }
-        } else {
+                enabled = !busy && can("market.bid") && amount != null && amount >= order.optInt("min_bid") &&
+                    amount <= balance && amount <= 1_000_000_000) { Text("参与竞价") }
+            }
+        } else if (!mine) {
             Button({ act("market.buy", townData("venue_id" to venueId,
                 "order_id" to id, "order_version" to version, "max_coins" to order.optInt("price"))) },
-                enabled = !busy && can("market.buy") && order.optString("seller_id") != state.optString("resident_id")) { Text("购买") }
+                enabled = !busy && can("market.buy") && balance >= order.optLong("price")) { Text("购买") }
         }
-        if (order.optString("seller_id") == state.optString("resident_id")) {
+        if (mine && order.isNull("highest_bid")) {
             Button({ act("market.cancel", townData("venue_id" to venueId,
                 "order_id" to id, "order_version" to version)) }, enabled = !busy && can("market.cancel")) { Text("撤单") }
+        }
+    }
+    TownRow {
+        if (after != null) OutlinedButton({ page(null, claimAfter) }, enabled = !busy) { Text("挂牌首页") }
+        venue.nullableString("next_after")?.let { next ->
+            OutlinedButton({ page(next, claimAfter) }, enabled = !busy) { Text("更多挂牌") }
         }
     }
     Text("待领取")
@@ -849,6 +1056,12 @@ internal fun FrontierMarketPanel(state: JSONObject, data: FrontierMarket, catalo
             Button({ act("market.claim", townData("venue_id" to venueId, "order_id" to id,
                 "batch_id" to batch, "quantity" to quantity)) },
                 enabled = !busy && can("market.claim") && quantity > 0) { Text("领取") }
+        }
+    }
+    TownRow {
+        if (claimAfter != null) OutlinedButton({ page(after, null) }, enabled = !busy) { Text("领货首页") }
+        venue.nullableString("next_claim_after")?.let { next ->
+            OutlinedButton({ page(after, next) }, enabled = !busy) { Text("更多待领取") }
         }
     }
 }
@@ -873,7 +1086,7 @@ internal fun FrontierFarmPanel(target: FrontierTarget, state: JSONObject, catalo
     }
     if (farm == null) {
         if (target.tile == 0) Button({ act("farm.till", townData("x" to target.x,"y" to target.y)) }, enabled = !busy && distance <= 1 && can("farm.till")) { Text("开垦旱田") }
-        else if (target.tile in listOf(1,2,6)) Button({ act("farm.ditch", townData("x" to target.x,"y" to target.y)) }, enabled = !busy && distance <= 1 && can("farm.ditch")) { Text("挖掘沟渠") }
+        if (target.tile in listOf(0,1,2,6)) Button({ act("farm.ditch", townData("x" to target.x,"y" to target.y)) }, enabled = !busy && distance <= 1 && can("farm.ditch")) { Text("挖掘沟渠") }
         else Text("此处不能开田或挖渠")
         return
     }
@@ -890,7 +1103,7 @@ internal fun FrontierFarmPanel(target: FrontierTarget, state: JSONObject, catalo
     val crop = farm.opt("crop")?.takeUnless { it == JSONObject.NULL }?.toString()?.toIntOrNull()
     if (crop != null) {
         val name = catalog.rows("crops").firstOrNull { it.optInt("id") == crop }?.optString("name") ?: "作物 $crop"
-        val field = state.optJSONObject("farm")?.rows("fields")?.firstOrNull {
+        val field = state.rows("fields").firstOrNull {
             it.optInt("x", Int.MIN_VALUE) == target.x && it.optInt("y", Int.MIN_VALUE) == target.y
         }
         val plant = field?.optJSONObject("plant")
@@ -911,8 +1124,9 @@ internal fun FrontierFarmPanel(target: FrontierTarget, state: JSONObject, catalo
         TownRow {
             Button({ act("farm.harvest", townData("x" to target.x,"y" to target.y)) },
                 enabled = !busy && distance <= 1 && ready && can("farm.harvest")) { Text("采收") }
-            Button({ act("farm.abandon", townData("x" to target.x,"y" to target.y)) },
-                enabled = !busy && distance <= 1 && can("farm.abandon")) { Text("弃种") }
+            TownConfirm("弃种", "确定放弃这格的$name？将无法获得收成。", !busy && distance <= 1 && can("farm.abandon")) {
+                act("farm.abandon", townData("x" to target.x,"y" to target.y))
+            }
         }
     } else {
         val crops = catalog.rows("crops").filter { it.optBoolean("wet") == farm.optBoolean("wet") }
@@ -921,9 +1135,12 @@ internal fun FrontierFarmPanel(target: FrontierTarget, state: JSONObject, catalo
         TownRow { for (item in crops) FilterChip(selected == item.optInt("id"),{selected=item.optInt("id")},
             {Text("${item.optString("name")} · ${item.optInt("seed_coins")} 鲸币")},enabled=!busy) }
         val chosen=crops.firstOrNull { it.optInt("id")==selected }
+        val affordable = chosen != null && state.getJSONObject("wallet").optLong("available_coins") >= chosen.optLong("seed_coins")
+        if (chosen != null) Text("基础生长 ${chosen.optLong("grow_ms") / 60000} 分钟 · 采后保鲜 ${chosen.optLong("shelf_ms") / 60000} 分钟" +
+            if (affordable) "" else " · 鲸币不足")
         Button({ chosen?.let { act("farm.sow", townData("x" to target.x,"y" to target.y,
             "crop" to it.optInt("id"),"crop_version" to it.optLong("version"))) } },
-            enabled=!busy && distance<=1 && chosen!=null && can("farm.sow")) { Text("购买种子并播种") }
+            enabled=!busy && distance<=1 && affordable && can("farm.sow")) { Text("购买种子并播种") }
         Button({ act("farm.release",townData("x" to target.x,"y" to target.y)) },
             enabled=!busy&&distance<=1&&can("farm.release")) { Text("清退农田") }
     }

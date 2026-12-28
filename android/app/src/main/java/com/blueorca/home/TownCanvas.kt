@@ -156,6 +156,12 @@ internal fun TownCanvas(base: String, sprites: TownSprites, snapshot: TownSnapsh
     if (world.room == null && error.isNotEmpty()) Text(error)
 }
 
+internal fun townDecorationBitmap(kind: Int): Bitmap {
+    val bitmap = Bitmap.createBitmap(16, 16, Bitmap.Config.ARGB_8888)
+    TownPainter(Canvas(bitmap), Paint(), TownSprites(null, null, emptyMap())).decoration(kind, 0, 0)
+    return bitmap
+}
+
 private class TownPainter(
     val canvas: Canvas,
     val paint: Paint,
@@ -166,7 +172,7 @@ private class TownPainter(
         canvas.drawRect(x.toFloat(), y.toFloat(), (x + w).toFloat(), (y + h).toFloat(), paint)
     }
 
-    private fun decoration(k: Int, x: Int, y: Int) {
+    fun decoration(k: Int, x: Int, y: Int) {
         when (k) {
             in 0..9 -> {
                 rect(inks[3], x + 6, y + 10, 4, 6)

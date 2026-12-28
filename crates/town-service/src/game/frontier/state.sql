@@ -18,7 +18,8 @@ SELECT jsonb_build_object(
         (SELECT id,x-$2 AS x,y-$2 AS y,event,at_ms FROM farm_events
          WHERE owner=p.id ORDER BY id DESC LIMIT 20) e),'[]'::jsonb),
     'home',(SELECT jsonb_build_object('cx',cx-$2,'cy',cy-$2,'level',level,
-        'size',4+2*level,'interior_size',8+4*level,'door_x',door_x-$2,'door_y',door_y-$2)
+        'size',4+2*level,'interior_size',8+4*level,'door_x',door_x-$2,'door_y',door_y-$2,
+        'legacy_f3',level=6 AND EXISTS(SELECT FROM home_canvas_revisions WHERE owner=p.id AND layer='f3'))
         FROM frontier_homes WHERE owner=p.id),'village',frontier_village_info(p.id,$2),
     'residence',(SELECT jsonb_build_object('owner',owner,'door_x',door_x-$2,'door_y',door_y-$2)
         FROM frontier_homes WHERE owner=frontier_residence(p.id,rental_ms())),

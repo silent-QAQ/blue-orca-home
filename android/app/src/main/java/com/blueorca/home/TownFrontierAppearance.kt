@@ -4,6 +4,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -38,21 +39,45 @@ internal fun FrontierAppearancePanel(data: JSONObject, busy: Boolean,
         return townData("entry" to "idle", "images" to images, "states" to states, "transitions" to JSONArray()).toString(2)
     }
     var drawing by remember(version) { mutableStateOf(false) }
+    var replaceAt by remember(version) { mutableStateOf<Int?>(null) }
+    val canUpload = assets.size < 10 || replaceAt != null
     fun uploadFrame(bytes: ByteArray, complete: () -> Unit = {}) {
         error = ""
+        val index = replaceAt
+        val old = runCatching { JSONObject(draft) }.getOrNull()
+        if (draft.isNotBlank() && old == null) {
+            error = "请先修正状态机清单。"
+            advanced = true
+            return
+        }
+        val images = old?.optJSONArray("images")
+        if (index != null && (index !in assets.indices || images?.optJSONObject(index)?.optString("asset_id") != assets[index])) {
+            error = "手动编辑后的清单顺序已改变，请先发布清单再替换。"
+            return
+        }
+        if (index == null && (assets.size >= 10 || (images?.length() ?: 0) >= 10)) {
+            error = "已达 10 张上限，请先选择需要替换的贴图。"
+            return
+        }
         upload(bytes) { id ->
-            assets.add(id)
-            val old = runCatching { JSONObject(draft) }.getOrNull()
-            if (old == null) draft = template() else {
-                val images = old.optJSONArray("images") ?: JSONArray().also { old.put("images", it) }
-                images.put(townData("id" to "sprite_${id.take(8)}", "asset_id" to id))
+            if (index != null && old != null && images != null) {
+                assets[index] = id
+                images.getJSONObject(index).put("asset_id", id)
                 draft = old.toString(2)
+                replaceAt = null
+            } else {
+                assets.add(id)
+                if (old == null) draft = template() else {
+                    val updated = images ?: JSONArray().also { old.put("images", it) }
+                    updated.put(townData("id" to "sprite_${id.take(8)}", "asset_id" to id))
+                    draft = old.toString(2)
+                }
             }
             complete()
         }
     }
     val pick = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null && !busy && assets.size < 10) {
+        if (uri != null && !busy && canUpload) {
             val png = runCatching { context.contentResolver.openInputStream(uri)?.use(::readTownSprite)
                 ?.takeIf { decodeSprite(it) != null } ?: error("请选择有效的 32×32 PNG") }
             png.onSuccess { bytes -> uploadFrame(bytes)
@@ -63,9 +88,14 @@ internal fun FrontierAppearancePanel(data: JSONObject, busy: Boolean,
     if (!data.optBoolean("uploads")) Text("此服务器暂未开启自定义贴图上传。")
     else {
         Text("32×32 PNG · 最多 10 张 · 已选 ${assets.size} 张")
+        if (assets.isNotEmpty()) TownRow {
+            FilterChip(replaceAt == null, { replaceAt = null }, { Text("新增贴图") }, enabled = !busy && assets.size < 10)
+            for (index in assets.indices) FilterChip(replaceAt == index, { replaceAt = index },
+                { Text("替换第 ${index + 1} 张") }, enabled = !busy)
+        }
         TownRow {
-            Button({ pick.launch("image/png") }, enabled = !busy && assets.size < 10) { Text("导入贴图") }
-            Button({ drawing = !drawing }, enabled = !busy && assets.size < 10) {
+            Button({ pick.launch("image/png") }, enabled = !busy && canUpload) { Text("导入贴图") }
+            Button({ drawing = !drawing }, enabled = !busy && (drawing || canUpload)) {
                 Text(if (drawing) "收起画板" else "绘制贴图")
             }
             TextButton({ advanced = !advanced }) { Text(if (advanced) "收起状态机" else "编辑状态机") }

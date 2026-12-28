@@ -19,7 +19,7 @@ pub(super) async fn read(State(game): State<Game>, headers: HeaderMap) -> Reply 
         .query_opt(
             r#"
             WITH resident AS (
-                SELECT p.id,p.revision,w.seed FROM players p
+                SELECT p.id,p.revision,w.seed,p.world_id FROM players p
                 JOIN worlds w ON w.id=p.world_id
                 WHERE p.id=$1 AND p.inside IS NULL
             ), tasks AS (
@@ -77,7 +77,7 @@ pub(super) async fn read(State(game): State<Game>, headers: HeaderMap) -> Reply 
                            'type','processing.claim','args',jsonb_build_object(
                                'venue_id',j.venue_id,'job_id',j.id)) END
                 FROM frontier_processing_jobs j
-                WHERE j.owner=$1 AND j.claimed_at IS NULL
+                WHERE j.owner=$1 AND j.world_id=(SELECT world_id FROM resident) AND j.claimed_at IS NULL
                   AND (j.expires_at IS NULL OR j.expires_at>statement_timestamp())
                 UNION ALL
                 SELECT 'production',j.id,
@@ -89,7 +89,7 @@ pub(super) async fn read(State(game): State<Game>, headers: HeaderMap) -> Reply 
                            'type','production.claim','args',jsonb_build_object(
                                'venue_id',j.venue_id,'job_id',j.id)) END
                 FROM frontier_production_jobs j
-                WHERE j.owner=$1 AND j.claimed_at IS NULL
+                WHERE j.owner=$1 AND j.world_id=(SELECT world_id FROM resident) AND j.claimed_at IS NULL
                   AND (j.expires_at IS NULL OR j.expires_at>statement_timestamp())
                 UNION ALL
                 SELECT CASE WHEN c.worker=$1 THEN 'commission_work' ELSE 'commission' END,
@@ -99,12 +99,38 @@ pub(super) async fn read(State(game): State<Game>, headers: HeaderMap) -> Reply 
                             WHEN c.status='done' THEN c.deadline END,
                        c.venue_id,c.recipe,
                        jsonb_build_object('role',CASE WHEN c.worker=$1 THEN 'worker' ELSE 'owner' END,
-                                          'runs',c.runs,'fee',c.fee,'deadline',c.deadline),
-                       CASE WHEN c.status='done' AND c.owner=$1 THEN jsonb_build_object(
+                                          'runs',c.runs,'fee',c.fee,'deadline',c.deadline,
+                                          'lots',CASE WHEN c.status='done' THEN (c.runs+9)/10
+                                                      WHEN c.status='refunded' THEN refund.lots END,
+                                          'expires_at',CASE WHEN c.status='done'
+                                              THEN c.finishes_at+make_interval(hours=>c.shelf_hours)
+                                              WHEN c.status='refunded' THEN refund.expiry END),
+                       CASE WHEN c.status IN ('done','refunded') AND c.owner=$1 THEN jsonb_build_object(
                            'type','commission.claim','args',jsonb_build_object('id',c.id)) END
                 FROM frontier_commissions c
-                WHERE (c.owner=$1 AND c.status IN ('open','running','done'))
-                   OR (c.worker=$1 AND c.status='running')
+                LEFT JOIN LATERAL (
+                    SELECT count(*) AS lots,min(m.expires_at) AS expiry
+                    FROM frontier_commission_materials m
+                    WHERE c.status='refunded' AND m.commission=c.id
+                      AND (m.expires_at IS NULL OR m.expires_at>statement_timestamp())
+                ) refund ON true
+                WHERE c.world_id=(SELECT world_id FROM resident) AND (
+                    (c.owner=$1 AND c.claimed_at IS NULL AND (
+                        c.status IN ('open','running')
+                        OR (c.status='done' AND (c.shelf_hours IS NULL OR
+                            c.finishes_at+make_interval(hours=>c.shelf_hours)>statement_timestamp()))
+                        OR (c.status='refunded' AND refund.lots>0)))
+                    OR (c.worker=$1 AND c.status='running'))
+                UNION ALL
+                -- Only personal entitlements. Read the actual lots again at the venue.
+                SELECT 'market_pickup',o.id,'ready',NULL,o.venue_id,o.item,
+                       jsonb_build_object('expires_at',min(l.expires_at),'outcome',o.status,
+                                          'quantity',sum(l.quantity-l.claimed-l.spoiled)),NULL::jsonb
+                FROM frontier_market_orders o JOIN frontier_market_lots l ON l.order_id=o.id
+                WHERE o.world_id=(SELECT world_id FROM resident) AND o.status<>'active'
+                  AND coalesce(o.buyer,o.seller)=$1 AND l.quantity>l.claimed+l.spoiled
+                  AND (l.expires_at IS NULL OR l.expires_at>statement_timestamp())
+                GROUP BY o.id,o.venue_id,o.item,o.status
                 UNION ALL
                 SELECT 'livestock',l.round_id,
                        CASE WHEN l.expires_at<=statement_timestamp() THEN 'expired'
@@ -228,6 +254,14 @@ pub(super) async fn live(ws: WebSocketUpgrade, State(game): State<Game>) -> Resp
         .on_upgrade(move |socket| stream(socket, game))
 }
 
+async fn event_head(game: &Game, owner: &str) -> Option<i64> {
+    let db = game.pool.get().await.ok()?;
+    db.query_one(
+        "SELECT coalesce((SELECT cursor_id FROM frontier_event_heads WHERE owner=$1),0)",
+        &[&owner],
+    ).await.ok().map(|row| row.get(0))
+}
+
 async fn stream(mut socket: axum::extract::ws::WebSocket, game: Game) {
     let Ok(Some(Ok(Message::Text(token)))) =
         tokio::time::timeout(Duration::from_secs(6), socket.recv()).await
@@ -238,6 +272,7 @@ async fn stream(mut socket: axum::extract::ws::WebSocket, game: Game) {
         return;
     };
     let mut updates = game.updates.subscribe();
+    let mut head = event_head(&game, &player.id).await;
     let mut verify = tokio::time::interval(Duration::from_secs(20));
     verify.tick().await;
     if socket.send(Message::Text("ready".into())).await.is_err() {
@@ -253,7 +288,14 @@ async fn stream(mut socket: axum::extract::ws::WebSocket, game: Game) {
                 if game.identify(&token).await.is_err() {
                     break;
                 }
-                Message::Ping(Default::default())
+                // Scheduled settlements and other server processes bypass the local broadcaster.
+                let current = event_head(&game, &player.id).await;
+                if current.is_some() && current != head {
+                    head = current;
+                    Message::Text("refresh".into())
+                } else {
+                    Message::Ping(Default::default())
+                }
             }
             update = updates.recv() => match update {
                 Ok(Some((source, recipient))) if source != player.id && recipient != player.id => {

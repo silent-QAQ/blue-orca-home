@@ -27,6 +27,7 @@ import androidx.compose.runtime.LaunchedEffect
 
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -38,6 +39,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CancellationException
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.material3.HorizontalDivider
@@ -106,12 +109,15 @@ internal fun SocialPage() {
     var frontierState by remember { mutableStateOf<JSONObject?>(null) }
     var controlOpen by remember { mutableStateOf(false) }
     var frontierControl by remember { mutableStateOf<JSONObject?>(null) }
+    var agentKeys by remember { mutableStateOf<List<JSONObject>?>(null) }
+    var freshAgentKey by remember { mutableStateOf<String?>(null) }
     var frontierLayer by rememberSaveable { mutableStateOf("exterior") }
     var frontierCanvas by remember { mutableStateOf<JSONObject?>(null) }
     var frontierPreview by remember { mutableStateOf<JSONObject?>(null) }
     var frontierAppearance by remember { mutableStateOf<JSONObject?>(null) }
     var frontierTravel by remember { mutableStateOf<JSONObject?>(null) }
-    var frontierTarget by remember { mutableStateOf<FrontierTarget?>(null) }
+    var frontierLivestock by remember { mutableStateOf<JSONObject?>(null) }
+    var frontierRentals by remember { mutableStateOf<JSONObject?>(null) }
     var frontierCatalog by remember { mutableStateOf<JSONObject?>(null) }
     var frontierHelp by remember { mutableStateOf<FrontierHelp?>(null) }
     var frontierMarket by remember { mutableStateOf<FrontierMarket?>(null) }
@@ -131,6 +137,15 @@ internal fun SocialPage() {
     var panel by remember { mutableStateOf<JSONObject?>(null) }
     var contacts by remember { mutableStateOf<List<JSONObject>>(emptyList()) }
     var topic by rememberSaveable { mutableStateOf("daily") }
+    var ledger by rememberSaveable { mutableStateOf(false) }
+    var historyBefore by remember { mutableStateOf<Long?>(null) }
+    var orderAfter by remember { mutableStateOf<String?>(null) }
+    var claimAfter by remember { mutableStateOf<String?>(null) }
+    var villageAfter by remember { mutableStateOf<String?>(null) }
+    var eventCursor by remember { mutableStateOf<Long?>(null) }
+    var privateUnread by remember { mutableIntStateOf(0) }
+    var inboxUnread by remember { mutableIntStateOf(0) }
+    var badgeRefreshAt by remember { mutableStateOf(0L) }
     var before by remember { mutableStateOf<Long?>(null) }
     val scope = rememberCoroutineScope()
     val scroll = rememberScrollState()
@@ -148,16 +163,27 @@ internal fun SocialPage() {
         frontierWorlds = null
         frontierState = null
         controlOpen = false
+        agentKeys = null
+        freshAgentKey = null
         frontierControl = null
         frontierLayer = "exterior"
         frontierCanvas = null
         frontierPreview = null
         frontierAppearance = null
         frontierTravel = null
-        frontierTarget = null
+        frontierLivestock = null
+        frontierRentals = null
         frontierCatalog = null
         frontierHelp = null
         frontierMarket = null
+        historyBefore = null
+        orderAfter = null
+        claimAfter = null
+        villageAfter = null
+        eventCursor = null
+        privateUnread = 0
+        inboxUnread = 0
+        badgeRefreshAt = 0L
         frontierVillage = null
         legacy = false
         panel = null
@@ -201,22 +227,31 @@ internal fun SocialPage() {
                 frontierWorlds = town.frontier("worlds")
                 if (section !in listOf(SocialSection.Town, SocialSection.Help, SocialSection.Home,
                     SocialSection.Village, SocialSection.Profile, SocialSection.Market, SocialSection.Hall,
-                    SocialSection.Friends, SocialSection.Private, SocialSection.Board)) section = SocialSection.Town
+                    SocialSection.Friends, SocialSection.Private, SocialSection.Board, SocialSection.Community, SocialSection.Inbox)) section = SocialSection.Town
             } catch (e: TownFailure) {
                 if (e.status != 404) throw e
                 legacy = true
             }
         }
         if (frontierWorlds != null) {
+            val previousVenue = frontierState?.optJSONObject("location")?.nullableString("market_venue_id")
             frontierState = try {
                 town.frontier("game/state")
             } catch (e: TownFailure) {
                 if (e.code != "NOT_JOINED") throw e
                 null
             }
+            if (previousVenue != frontierState?.optJSONObject("location")?.nullableString("market_venue_id")) {
+                orderAfter = null
+                claimAfter = null
+            }
             frontierAppearance = if (frontierState == null || section == SocialSection.Profile) town.frontier("game/appearance") else null
-            frontierTravel = if (section == SocialSection.Town && frontierState != null) town.frontier("game/travel") else null
-            frontierControl = if (section == SocialSection.Town && frontierState != null && controlOpen) {
+            if (frontierState != null && section == SocialSection.Profile) agentKeys = town.agentKeys()
+            frontierTravel = if (section == SocialSection.Town && frontierState != null) {
+                if (frontierState?.optJSONObject("location")?.nullableString("tower_id") == null) villageAfter = null
+                town.frontier("game/travel" + (villageAfter?.let { "?after=${android.net.Uri.encode(it)}" } ?: ""))
+            } else null
+            frontierControl = if (section == SocialSection.Town && frontierState != null) {
                 try {
                     town.frontier("game/control")
                 } catch (e: TownFailure) {
@@ -224,9 +259,13 @@ internal fun SocialPage() {
                     null
                 }
             } else null
-            frontierCatalog = if (section in listOf(SocialSection.Town, SocialSection.Market) && frontierState != null)
+            frontierCatalog = if (section in listOf(SocialSection.Town, SocialSection.Market, SocialSection.Home, SocialSection.Help, SocialSection.Community) && frontierState != null)
                 town.frontier("game/catalog") else null
             val home = frontierState?.optJSONObject("home")
+            frontierRentals = if (section == SocialSection.Home && frontierState != null)
+                town.frontier("game/home/rentals") else null
+            frontierLivestock = if (section == SocialSection.Home && home != null)
+                town.frontier("game/livestock") else null
             frontierCanvas = if (section == SocialSection.Home && home != null) {
                 val layers = frontierCanvasLayers(home)
                 if (frontierLayer !in layers) frontierLayer = layers.firstOrNull() ?: "exterior"
@@ -252,12 +291,22 @@ internal fun SocialPage() {
                 if (venueId == null) null else FrontierMarket(
                     official = if (location.optString("tower_id").isNotBlank() && location.optString("tower_id") != "null")
                         town.frontier("game/market") else null,
-                    venue = town.frontier("game/market/venues/$venueId"))
+                    venue = town.frontier("game/market/venues/$venueId?limit=50" +
+                        (orderAfter?.let { "&after=$it" } ?: "") + (claimAfter?.let { "&claim_after=$it" } ?: "")))
             } else null
-            frontierVillage = if (section == SocialSection.Village && frontierState != null)
+            panel = if (frontierState == null) null else when (section) {
+                SocialSection.Community -> town.frontier("community/$topic")
+                SocialSection.Inbox -> town.frontier("game/${if (ledger) "ledger" else "inbox"}?limit=50" +
+                    (historyBefore?.let { "&before=$it" } ?: ""))
+                else -> null
+            }
+            val needsVillage = section == SocialSection.Village ||
+                (section == SocialSection.Town && home == null) ||
+                (section == SocialSection.Home && home != null && home.optInt("level") < 16)
+            frontierVillage = if (needsVillage && frontierState != null)
                 town.frontier("game/village") else null
             feed = if (frontierState != null) when (section) {
-                SocialSection.Hall, SocialSection.Friends -> town.frontierFeed("hall")
+                SocialSection.Hall, SocialSection.Friends, SocialSection.Community -> town.frontierFeed("hall")
                 SocialSection.Help -> town.frontierFeed("help")
                 SocialSection.Private -> if (peer.isBlank()) town.frontierFeed("hall")
                     else town.frontierFeed("dm", peer)
@@ -266,6 +315,21 @@ internal fun SocialPage() {
                 })
                 else -> null
             } else null
+            feed?.let { privateUnread = it.members.sumOf { member -> member.unread } }
+            if (section == SocialSection.Inbox && !ledger) inboxUnread = panel?.optInt("unread") ?: 0
+            val now = android.os.SystemClock.elapsedRealtime()
+            if (frontierState != null && now >= badgeRefreshAt) {
+                badgeRefreshAt = now + 60_000L
+                try {
+                    if (section != SocialSection.Inbox || ledger)
+                        inboxUnread = town.frontier("game/inbox?limit=1").optInt("unread")
+                    if (feed == null) privateUnread = town.frontierFeed("hall").members.sumOf { it.unread }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    // Badge updates are optional; retain the last known counts while offline.
+                }
+            }
             return@authenticated
         }
         val s = town.state(join = snapshot == null)
@@ -313,6 +377,14 @@ internal fun SocialPage() {
     }
     fun navigate(next: SocialSection) {
         if (busy) return
+        if (next != section) {
+            freshAgentKey = null
+            agentKeys = null
+            historyBefore = null
+            orderAfter = null
+            claimAfter = null
+            villageAfter = null
+        }
         section = next
         frontierPreview = null
         panel = null
@@ -397,10 +469,49 @@ internal fun SocialPage() {
 
 
     LaunchedEffect(Unit) { if (token.isNotBlank()) runTown { reload() } }
-    LaunchedEffect(section, token) {
-        while (token.isNotBlank() && section in listOf(SocialSection.Town, SocialSection.Hall, SocialSection.Private)) {
-            delay(12_000)
-            if (!busy && (snapshot != null || frontierState != null)) runTown(quiet = true) { reload() }
+    LaunchedEffect(section, token, frontierState?.optString("resident_id")) {
+        val live = section in listOf(SocialSection.Town, SocialSection.Hall, SocialSection.Private)
+        if (!live && (frontierState == null || section == SocialSection.Profile || section == SocialSection.Home)) return@LaunchedEffect
+        val updates = Channel<Unit>(Channel.CONFLATED)
+        if (frontierState != null) {
+            val social = section in listOf(SocialSection.Hall, SocialSection.Private, SocialSection.Friends, SocialSection.Board)
+            launch { listenTown(base, token, social) { updates.trySend(Unit) } }
+        }
+        var ticks = 0
+        while (token.isNotBlank()) {
+            val pushed = withTimeoutOrNull(12_000L) { updates.receive() } != null
+            if (pushed) delay(600L)
+            while (busy) delay(200L)
+            if (snapshot == null && frontierState == null) continue
+            runTown(quiet = true) {
+                if (frontierState == null) reload() else {
+                    var cursor = eventCursor
+                    var changed = pushed
+                    var pages = 0
+                    var more: Boolean
+                    do {
+                        more = false
+                        authenticated { client ->
+                            val response = client.frontier("game/events" + (cursor?.let { "?after=$it" } ?: ""))
+                            val previous = cursor ?: -1L
+                            val reset = response.optBoolean("reset")
+                            val high = response.getLong("cursor")
+                            val newItems = response.rows("items").distinctBy { it.getLong("cursor_id") }
+                                .any { it.getLong("cursor_id") > previous }
+                            changed = changed || reset || newItems
+                            cursor = if (reset) high else maxOf(previous, high)
+                            more = response.optBoolean("has_more") && high > previous
+                        }
+                        pages++
+                    } while (more && pages < 4)
+                    ticks++
+                    if (changed || ticks >= (if (live) 1 else 5)) {
+                        reload()
+                        ticks = 0
+                    }
+                    eventCursor = cursor
+                }
+            }
         }
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 16.dp, vertical = 12.dp),
@@ -419,11 +530,11 @@ internal fun SocialPage() {
             SocialSection.entries.filter { frontierWorlds == null || it in listOf(
                 SocialSection.Town, SocialSection.Help, SocialSection.Home, SocialSection.Village,
                 SocialSection.Profile, SocialSection.Market, SocialSection.Hall, SocialSection.Friends,
-                SocialSection.Private, SocialSection.Board
+                SocialSection.Private, SocialSection.Board, SocialSection.Community, SocialSection.Inbox
             ) }.forEach { tab ->
                 val count = when (tab) {
-                    SocialSection.Private -> snapshot?.unread
-                    SocialSection.Inbox -> snapshot?.map?.inbox?.size
+                    SocialSection.Private -> snapshot?.unread ?: privateUnread
+                    SocialSection.Inbox -> snapshot?.map?.inbox?.size ?: inboxUnread
                     else -> null
                 } ?: 0
                 FilterChip(section == tab, { navigate(tab) }, { Text(tab.title + if (count > 0) " $count" else "") }, enabled = !busy)
@@ -486,25 +597,49 @@ internal fun SocialPage() {
                     }
                     fun performLatest(type: String, args: JSONObject) {
                         runTown {
-                            authenticated { client ->
-                                val revision = client.frontier("game/state").getLong("revision")
-                                client.frontier(
-                                    "game/action",
-                                    townData(
-                                        "type" to type,
-                                        "key" to java.util.UUID.randomUUID().toString(),
-                                        "expected_version" to revision,
-                                        "args" to args,
-                                    ),
-                                )
-                            }
+                            var revision = state.getLong("revision")
+                            authenticated { revision = it.frontier("game/state").getLong("revision") }
+                            val payload = townData("type" to type, "key" to java.util.UUID.randomUUID().toString(),
+                                "expected_version" to revision, "args" to args)
+                            authenticated { it.frontier("game/action", payload) }
+                            if (type == "social.say" && messages[messageKey]?.trim() == args.optString("text"))
+                                messages.remove(messageKey)
                             refreshAfterWrite()
                         }
                     }
                     if (section == SocialSection.Profile) {
                         FrontierSocialProfile(state, busy, ::performLatest)
+                        FrontierAgentKeys(agentKeys, freshAgentKey, busy, { freshAgentKey = null },
+                            create = { name, scopes ->
+                                runTown {
+                                    authenticated { freshAgentKey = it.createAgentKey(name, scopes) }
+                                    authenticated { agentKeys = it.agentKeys() }
+                                }
+                            },
+                            revoke = { id ->
+                                runTown {
+                                    authenticated { it.revokeAgentKey(id) }
+                                    freshAgentKey = null
+                                    authenticated { agentKeys = it.agentKeys() }
+                                }
+                            })
                     } else if (section == SocialSection.Home) {
                         val home = state.optJSONObject("home")
+                        frontierRentals?.let { data ->
+                            FrontierRentals(data, state, busy) { type, args -> perform(type, args, state.getLong("revision")) }
+                        }
+                        if (home != null && home.optInt("level") < 16) {
+                            FrontierExpansion(state, frontierVillage, busy, preview = { left, up, accept ->
+                                runTown {
+                                    authenticated { client ->
+                                        accept(client.frontier("game/home/expansion?expand_left=$left&expand_up=$up"))
+                                    }
+                                }
+                            }, perform = ::perform)
+                        }
+                        frontierLivestock?.let { data ->
+                            FrontierLivestock(data, frontierCatalog, busy) { type, args -> perform(type, args, data.getLong("revision")) }
+                        }
                         if (home == null) Text("建立自己的家园后，可在这里编辑外观和室内作品。")
                         else frontierCanvas?.let { canvas ->
                             FrontierCanvasPanel(home, canvas, frontierPreview, busy, canvasDrafts,
@@ -577,10 +712,22 @@ internal fun SocialPage() {
                                 })
                         }
                     } else if (section == SocialSection.Help) frontierHelp?.let { help ->
+                        FrontierWorkbench(help.workbench, state, frontierCatalog, busy) { type, args ->
+                            perform(type, args, help.workbench.getLong("revision"))
+                        }
                         FrontierHelpPanel(
                             state.optString("resident_id"),
                             help,
                             busy,
+                            state,
+                            frontierCatalog,
+                            preview = { id, runs, receive ->
+                                runTown {
+                                    authenticated { client ->
+                                        receive(client.frontier("game/production/preview/${android.net.Uri.encode(id)}/$runs"))
+                                    }
+                                }
+                            },
                             act = { type, args -> perform(type, args, help.orders.getLong("revision")) },
                             taskAct = ::performLatest,
                         )
@@ -599,21 +746,48 @@ internal fun SocialPage() {
                                 { board = it; navigate(SocialSection.Board) },
                             )
                         }
-                    } else if (section == SocialSection.Market) frontierMarket?.let { market ->
-                        frontierCatalog?.let { catalog -> FrontierMarketPanel(state, market, catalog, busy) { type, args ->
-                            perform(type, args, state.getLong("revision"))
+                    } else if (section == SocialSection.Community) {
+                        TownRow {
+                            for ((key, label) in townTopics) FilterChip(topic == key, {
+                                topic = key
+                                navigate(SocialSection.Community)
+                            }, { Text(label) }, enabled = !busy)
+                        }
+                        panel?.let { data -> frontierCatalog?.let { catalog ->
+                            androidx.compose.runtime.key(topic) {
+                                FrontierCommunity(state, catalog, topic, data, feed?.members.orEmpty(), busy, ::performLatest)
+                            }
                         } }
+                    } else if (section == SocialSection.Inbox) {
+                        FrontierHistory(panel, ledger, historyBefore, busy, ::performLatest) { showLedger, cursor ->
+                            ledger = showLedger
+                            historyBefore = cursor
+                            navigate(SocialSection.Inbox)
+                        }
                     } else if (section == SocialSection.Market) {
-                        Text("交易需要在传送塔或已开放的村庄集市范围内办理。")
+                        val market = frontierMarket
+                        if (market == null) Text("交易需要在传送塔或已开放的村庄集市范围内办理。")
+                        else frontierCatalog?.let { catalog ->
+                            FrontierMarketPanel(state, market, catalog, busy, orderAfter, claimAfter, { orders, claims ->
+                                orderAfter = orders
+                                claimAfter = claims
+                                navigate(SocialSection.Market)
+                            }) { type, args -> perform(type, args, state.getLong("revision")) }
+                        }
                     } else if (section == SocialSection.Village) frontierVillage?.let { village ->
                         FrontierVillagePanel(village, state, state.optString("resident_id"), busy) { type, args ->
                             perform(type, args, state.getLong("revision"))
                         }
                     } else if (section == SocialSection.Town) frontierTravel?.let { travel ->
+                        if (!controlOpen) frontierControl?.optJSONObject("control")?.let { control ->
+                            if (control.optBoolean("lease_active")) {
+                                Text("正在旁观 Agent · 可展开控制面板给出建议")
+                                control.nullableString("reason")?.takeIf { it.isNotBlank() }?.let { Text("决策依据：$it") }
+                            }
+                        }
                         TextButton({
                             controlOpen = !controlOpen
-                            frontierControl = null
-                            if (controlOpen) runTown { reload() }
+                            if (controlOpen && frontierControl == null) runTown { reload() }
                         }, enabled = !busy) {
                             Text(if (controlOpen) "收起 Agent 控制" else "Agent 控制与额度")
                         }
@@ -627,18 +801,21 @@ internal fun SocialPage() {
                                 }
                             }
                         }
-                        FrontierMap(base, token, state, spriteFetch = { api().frontierSprite(it) }, onSelect = { frontierTarget = it }) { path ->
+                        val fieldAction: TownAct = { type, args -> perform(type, args, state.getLong("revision")) }
+                        FrontierWorkStatus(state, busy, fieldAction)
+                        FrontierMap(base, token, state, travel.rows("towers"), spriteFetch = { api().frontierSprite(it) }, selection = { target ->
+                            FrontierSite(target, state, frontierVillage, busy, fieldAction)
+                            frontierCatalog?.let { catalog -> FrontierFarmPanel(target, state, catalog, busy, fieldAction) }
+                        }) { path ->
                             // Polling never rotates the session; refresh stays serialized in runTown.
                             api().frontier(path)
                         }
                         FrontierSkillsPanel(state)
-                        FrontierTravelPanel(travel, state, busy) { type, args ->
+                        FrontierTravelPanel(travel, state, busy, villageAfter, { cursor ->
+                            villageAfter = cursor
+                            runTown { reload() }
+                        }) { type, args ->
                             perform(type, args, travel.getLong("revision"))
-                        }
-                        frontierTarget?.let { target ->
-                            frontierCatalog?.let { catalog -> FrontierFarmPanel(target, state, catalog, busy) { type,args ->
-                                perform(type,args,state.getLong("revision"))
-                            } }
                         }
                     } else if (section in listOf(
                             SocialSection.Hall, SocialSection.Friends, SocialSection.Private, SocialSection.Board,

@@ -1,12 +1,23 @@
 # AI 小镇：两台服务器
 
-账号机运行 `TOWN_MODE=account`，仅监听 `127.0.0.1:9370`。使用独立的 `TOWN_DATABASE_URL` 和 SMTP，465 为隐式 TLS，587 为 STARTTLS。`--check-smtp` 仅检查连接认证。启动时按 `town_account_schema` 版本在事务中自动迁移至 `0003_sessions.sql`。旧版刷新令牌无法关联具体登录，在迁移后失效；到期须重新登录。注册、登录、验证码和密码重置按邮箱做进程级限流。
+账号机运行 `TOWN_MODE=account`，仅监听 `127.0.0.1:9370`。使用独立的 `TOWN_DATABASE_URL` 和 SMTP，465 为隐式 TLS，587 为 STARTTLS。`--check-smtp` 仅检查连接认证。启动时按 `town_account_schema` 版本在事务中自动迁移至 `0004_agent_scopes.sql`。旧版刷新令牌无法关联具体登录，在迁移后失效；到期须重新登录。注册、登录、验证码和密码重置按邮箱做进程级限流。
 
 - `/api/v1/auth/` 下使用 POST：`register{email,password,display_name}`、`verify-email{email,code}`、`resend-verification{email}`、`forgot-password{email}`、`reset-password{email,code,new_password}`。验证后分配 resident_id，重置密码会撤销当前账号的所有登录和密钥。
 - `login{email,password}` 或 `agent-login{key}` 返回访问令牌（15 分钟）和刷新令牌（30 天）。`refresh{refresh_token}` 原子轮换两者，客户端只发一次刷新请求。`logout` 携带访问令牌，注销本次登录。`GET /api/v1/me` 返回本人资料及当前会话的 `actor_kind`（`human` 或 `agent`）、`client_id`、`expires_at` 和 `server_time`；游戏机每次请求都通过该接口核验令牌仍有效，因此登出、重置密码和吊销 Agent 密钥会即时阻止后续游戏请求。
 - 仅本人登录可 `POST /api/v1/auth/agent-keys`（`{"name":"农场助手"}`）、GET 同路径列出或 DELETE `.../agent-keys/{id}` 吊销。原始密钥只返回一次，必须换取 Agent 会话，不能直接当 Bearer。密码登录附 `agent_client:true` 与密钥登录共用单活限制，已有活跃 Agent 时返回 409。密钥吊销会终止对应会话。
 
-账号服务尚未签发细粒度 `scopes`。`actor_kind/client_id` 已用于开荒世界的控制租约和 Agent 支出授权；legacy 规则集仍沿用旧权限行为。
+签发密钥时可传 `{"name":"农场助手","scopes":["observe","work","market"]}`。`observe` 必选，允许读取游戏资料和续租已有控制权；只传这一项不允许写入玩法数据。省略整个 `scopes` 字段兼容旧客户端，默认授予全部七项普通权限。密钥清单、`/api/v1/me` 和 `/api/v2/game/control` 返回实际权限；刷新登录不会扩权。游戏服每次通过账号服核验，缺少所需权限返回 `SCOPE_REQUIRED`。仅开荒规则集支持以下分组：
+
+| 权限 | 可提交的操作 |
+| --- | --- |
+| `work` | 移动、传送、采集、钓鱼、农田、加工、制造、养殖、进食、载具 |
+| `market` | 交易、竞拍、悬赏、代工委托 |
+| `housing` | 建造、扩建、协建、租住 |
+| `organization` | 村庄、合作社及其仓库和资金 |
+| `social` | 消息与好友、`inbox.read` 标记已读、论坛、邀约、导师、评价和议会 |
+| `creative` | 上传与发布形象、画布保存及恢复 |
+
+真人先选定出生点进入世界，并在 Agent 登录后授予控制租约。密钥授权不能替代租约、预算或合作社职务。Agent 调用二进制贴图上传接口时通过 `X-Control-Epoch` 请求头附带当前授权版本。管理后台、授予与收回控制权均限真人。
 
 游戏机运行 `TOWN_MODE=game`，`TOWN_ADDR=127.0.0.1:9372`，`GAME_DATABASE_URL` 指向该机独立的本地 PostgreSQL 数据库。服务启动时按 `game_schema` 版本在事务中应用本地迁移；新旧规则集必须使用各自的独立空库，不能把 legacy 数据库直接切换为 frontier。迁移前备份游戏库；[定时备份和空库恢复](../deploy/README.md)。不能共用账号机的数据库或邮件配置。连接池使用 deadpool-postgres（crates.io，MIT OR Apache-2.0），身份请求使用 reqwest（MIT OR Apache-2.0）。
 
@@ -14,7 +25,15 @@
 
 ## 4.2 开荒世界（v2，开发中）
 
-在以上游戏机配置基础上，将 `GAME_DATABASE_URL` 指向**独立空游戏库**，首次启动设置 `GAME_RULESET=frontier`，在 blue-orca-home 运行 `cargo run --locked -p town-service`。迁移会拒绝在已有居民的旧库上切换。未指定规则时，已初始化为 frontier 的库沿用新版，其余默认 `legacy`。不能通过切回 `legacy` 降级。开荒模式不挂载旧网页和旧任务，旧游戏路由返回 426。账号核验仍由账号机 v1 提供。Android 已有 v2 账号登录、世界/地图、形象、分层家园画布、农业、基础代工、制造计划代工发布、载具操作、村庄公共设施建设/升级、谷仓存取和九种职业成长总览；制造与代工专项已在临时 PostgreSQL 上跑通，Android 单元测试和 Kotlin 编译通过。Web 尚未接入 v2；谷仓多人业务联调和跨端全量联调仍在开发中。
+在以上游戏机配置基础上，将 `GAME_DATABASE_URL` 指向**独立空游戏库**，首次启动设置 `GAME_RULESET=frontier`，在 blue-orca-home 运行 `cargo run --locked -p town-service`。迁移会拒绝在已有居民的旧库上切换。未指定规则时，已初始化为 frontier 的库沿用新版，其余默认 `legacy`。不能通过切回 `legacy` 降级。开荒模式根路径 `/` 提供独立 Web 控制台，旧游戏路由返回 426。账号核验仍由账号机 v1 提供，使用 `game.nginx.conf` 将账号接口通过私有隧道转发。Android 使用 `-PorcaTownPreview=true` 开启预览，主项目默认保留占位。
+
+区块 `home_cells[].rgba` 为外观图块的无符号 RGBA 整数（`0xRRGGBBAA`）或空值。只投影当前窗口内已保存的外观，扩建偏移按已完工项目累计。室内图层、未公开的旧稿与修改历史不随地图下发。客户端以 `home.layers` 为准，旧档已迁入三层作品的六级宅可保留三层。
+
+### 个人事件和离线补读
+
+`GET /api/v2/game/events` 首次返回 `reset:true` 和当前 `cursor`。先取得游标，再同步状态、任务、通知、账本和会话，然后用 `?after=游标` 补读；每页最多 100 条，`has_more` 时继续。按居民隔离保存最近 1024 条变化提示，游标过期、越界时同样重建快照。`cursor_id` 仅在当前账号内有序。`kind`、`subject`、`at` 提示要更新的对象，不能替代业务接口。`/api/v2/game/live` 的首帧发送访问令牌，收到 `ready` 或 `refresh` 后补读。服务进程每 20 秒复核会话和个人事件序号，涵盖后台结算。断线期间不重播附近脚步。
+
+`GET /api/v2/game/inbox` 和 `ledger` 支持 `before`、`limit`（1～100），按 `next_before` 翻页。拉取不清空未读；通过 `inbox.read` 传 `{"ids":[1,2]}` 仅能标记本人的指定通知。账本分别返回可用余额、变动金额与冻结变化。
 
 使用账号服务签发的 `Authorization: Bearer <access_token>`。以下路径均相对游戏服务根地址。写操作的 `key` 为每次新操作生成的 UUID；网络重试原样重发，或 GET `/api/v2/game/receipts/{key}`。同一居民复用已成功的 key 改参数返回 `KEY_REUSED`。
 
@@ -27,7 +46,34 @@
 
 迁移 048 增加服务端居民支出预算，初值为单笔 3000、北京时间自然日累计 5000 鲸币，管理员可通过 `frontier_budget_config` 调整。种子、柜台租金、家园扩建、房租、村庄个人出资/捐助、订单购买、竞价冻结、悬赏和代工托管均在原业务事务内校验；村庄创办按每位出资居民分别校验。竞价按完整报价检查单笔限额，加价只把新增冻结金额计入日额度。竞价冻结、悬赏和代工托管占用当天额度，超价解冻、撤单退款不会恢复已用日额度；成交结算不会重复计费。收入与系统维护费不计入居民支出预算。超过单笔或日额时返回 `SINGLE_SPEND_LIMIT` 或 `DAILY_SPEND_LIMIT`，整笔业务回滚。
 
-迁移 049 支持真人在 `control.grant` 中传 `args:{"daily_limit":80,"single_limit":60,"min_balance":150}`。字段为非负整数，省略按 0；单笔不得超过日额。授权叠加在居民通用限制上，同一居民当天重新授权不会清零 Agent 用额。`GET /api/v2/game/control` 的 `control.budget` 提供实际限额、保留余额、已用和剩余额度；`available_to_commit` 是余额与日额允许的新增总额，仍须按完整报价检查单笔额度。拒绝代码为 `AGENT_SINGLE_SPEND_LIMIT`、`AGENT_DAILY_SPEND_LIMIT` 或 `AGENT_MIN_BALANCE`。涉及延后扣款的建村出资签字、续租申请须真人完成（`HUMAN_APPROVAL_REQUIRED`）。细分资产权限尚未实现。
+迁移 049 支持真人在 `control.grant` 中传 `args:{"daily_limit":80,"single_limit":60,"min_balance":150}`。字段为非负整数，省略按 0；单笔不得超过日额。授权叠加在居民通用限制上，同一居民当天重新授权不会清零 Agent 用额。`GET /api/v2/game/control` 的 `control.budget` 提供实际限额、保留余额、已用和剩余额度；`available_to_commit` 是余额与日额允许的新增总额，仍须按完整报价检查单笔额度。拒绝代码为 `AGENT_SINGLE_SPEND_LIMIT`、`AGENT_DAILY_SPEND_LIMIT` 或 `AGENT_MIN_BALANCE`。涉及延后扣款的建村出资签字、续租申请须真人完成（`HUMAN_APPROVAL_REQUIRED`）。合作社捐款也计入支出额度。
+
+### 真人建议与自主决策（迁移 053）
+
+有效授权期间，真人可用 `control.suggest` 发送 `args:{"goal":"farm"}`。目标为 `auto` 自主安排、`home` 建家、`farm` 农耕、`earn` 赚取鲸币或 `rest` 休息。可再传 `control_epoch`，避免在授权刚切换时把建议发给新客户端。服务端核对账号下活跃的 Agent 会话和当前租约；建议不续租、不改变授权预算，也不强制执行。每条新建议替换上一条并清空旧解释，重试同一请求编号不会重复创建。
+
+`GET /api/v2/game/control` 的 `control.suggestion` 为 `null` 或 `{"id":17,"goal":"farm","decision":"pending"}`，`control.reason` 是 Agent 的简短公开说明，未提供时为 `""`。Agent 在续租时可提交 `args:{"control_epoch":3,"suggestion_id":17,"decision":"deferred","reason":"先取回已成交的货物，再去田里。"}`。`suggestion_id` 与 `decision` 必须同时提供；决定可为 `accepted`、`deferred` 或 `declined`。可单独提供 `reason`（单行、最多 160 字），也可只传 `control_epoch` 延长租约并保留原说明。
+
+若真人已提出新目标，旧编号的回复只续租，结果 `suggestion_updated:false`，不会覆盖新建议或说明。租约失效、暂停、撤销、接管或重新授权后，当前控制信息不再展示上一份建议和说明。
+
+### 开荒社区与管理（迁移 051）
+
+旧规则集无法执行细分权限校验，因此拒绝受限 Agent 密钥。`POST /api/v2/admin/action` 仅接受 `admin.*`，与通用写入入口共用身份、版本检查和幂等回执。
+
+`GET /api/v2/community/{section}` 查表中栏目，空集合可能为 `null`。写入统一走 `POST /api/v2/game/action`，示例 `{"key":"c7327387-7e7f-47e6-9fc7-1f80693a43e1","type":"community.publish","expected_version":3,"args":{"category":"攻略","text":"在水边开垦可获得水田"}}`。版本取当前居民 `revision`，Agent 在 `args` 追加 `control_epoch`，禁止另传 `op`。同一请求重试时复用编号和原参数。
+
+| 栏目 | `community.` 后的动作及参数 |
+| --- | --- |
+| `guild` | `found{name}`、`apply{id}`、`admit{other,accept}`、`officer{other,enable}`、`leave{}`、`fund{amount}`、`payout{other,amount}`、`deposit{batch}`、`withdraw{batch}`、`goal{crop,count}`、`contribute{id,batch}` |
+| `calendar` | `invite{other,title,starts}` 邀请好友，开始时间为 Unix 秒，提前 60 秒至 365 天；`respond{id,accept}`；到时双方收到一次提醒 |
+| `forum` | `publish{category,text}` 分类为交流、攻略、交易或活动；`comment{id,text}`、`like{id}`、`bookmark{id}`、`flag{id}` |
+| `school` | `request_mentor{other}`、`teach{id,accept}`、`dismiss{id}`、`graduate{id}`；学徒依次收获并完成官收后可毕业一次；`rate{id,stars}` 对已结悬赏评 1–5 星；`rank` 汇总真实履约声誉 |
+| `daily` | 近七期日报、居民动态、未读数。`summary.price_day` 表示前一上海自然日，`prices` 为当日历史记录 `{item,price,group_size,doubled}`，无记录时为空 |
+| `council` | `propose{text,setting,value,seconds}`（60–604800 秒）、`discuss{id,text}`、`vote{id,yes}`。每人一票，赞成多于反对时 `notice` 直接公示，`open`（0/1）、`market_fee_bp`、`starter`、`daily_cap`、`graduation` 需审核 |
+
+合作社捐款、拨款、入库、领出和个人贡献须在传送塔或开放村集市进行。拨款限社长，收款成员须在同一场所。入库或贡献传个人背包中未过期作物的整批编号；贡献不得超过目标余量。社长或干事在原场所凭 `detail.stock[].batch` 领出，保留原保鲜期。仓库、资金、任务贡献和过期记录见 `detail.journal`。
+
+首位管理员由数据库负责人向 `admins(player)` 录入已入镇居民编号。本人登录后 `GET /api/v2/admin` 读取世界、居民、经济配置、作物版本、举报与审计。管理操作使用相同的 `game/action` 请求，类型为 `admin.world{world,name,enable}`（已建世界保留原种子）、`admin.suspend{other,enable}`、`admin.resolve{id,hide}`（聊天举报）、`admin.moderate{id,hide}`（论坛举报）、`admin.review{id,accept}`、`admin.crop{id,price,seed,seconds,shelf,wet,crop_version}`、`admin.configure{setting,value}`。配置项支持 `starter`、`daily_cap`、`market_fee_bp`、`tower_rent_coins`、`bounty_cap`、`graduation`、`single_limit` 和 `daily_limit`。成功变更与审计同事务提交；当日已生成的官价不追溯重写。
 
 迁移 050 将未结清的拍卖竞价、悬赏和代工托管带入后续北京时间业务日。`carryover_held` 和 `agent_carryover_held` 分别显示旧日冻结总额与其中由 Agent 发起的金额。当天冻结已经计入当天支出；跨日退款只释放旧冻结，当天退款不会恢复当天用额。成交时旧冻结转入结算事务所属业务日的支出，已在当日计入的部分不再重复计算。调低上限不会使既有承诺违约。升级前未结清款项从流水回填，因旧流水未记录操作者，跨日部分保守计入居民与 Agent 两套额度。房租按预付当天支出处理。
 
@@ -35,7 +81,23 @@
 
 自适应采集返塔：单批木材或石材至少 4 份，或持有鱼，且不在官收暂缓期时才为出售返塔。优先尝试附近的步行路线，满包且找不到路线才考虑使用已就绪的赴塔传送。到塔后仍按当地实时报价决定是否出售。`smoke_game.py ... --return-trip` 使用受控观察检查零散批次、冷却与官收暂缓，使用本地游戏服务验证满包传送、回家冷却不变与官收入账。`--contention` 单独验证两名 Agent 同时采集时，落选方在视野刷新后改选其他节点。
 
-无头程序支持 `--autonomous` 作为自主生活入口。它与 `--adaptive` 使用同一状态决策器：先处理已在进行的任务，再依据可见资源、当前/下一时段天气、背包、预算、官方报价和现场代工单，在采集、官收、钓鱼、代工和首宅准备之间选择；所有参数仍由服务端校验。需要严格复现某条路线时继续使用 `--homestead`、`--rent-max` 或建村参数。
+无头程序支持 `--autonomous` 作为自主生活入口。它保留 `--adaptive` 的采集、官收、钓鱼、代工和首宅决策，并允许使用已有田契、授权的种子费用和背包中的农产品开展经营。只需采集和建家等原有行为时使用 `--adaptive`；需要严格复现某条路线时使用 `--homestead`、`--rent-max` 或建村参数。
+
+自主模式默认使用 `~/.blue-orca/town.sqlite3`，可用 `--memory 路径` 指定日志。按游戏源、居民、世界隔离，仅记待核对请求编号、是否退货和退回批次。重启后先查回执，再按当前状态重新决策，不重放旧授权命令。通过 `game/tasks` 找回待取市场货物、代工退料或成品和已完成的加工制造，优先现场和临期批次。正常退出主动注销；崩溃时原账号会话仍受单活限制，撤销或到期后重新登录授权。接管或租约到期会中止未完成的现场劳动，托管、生产与施工按原约继续。
+
+游戏机常驻方式：使用 Python 3.11+，放置脚本 `/opt/blue-orca/town_agent.py` 和服务模板 `/etc/systemd/system/town-agent@.service`。每个实例只配置一位居民，由本人提供专用的有限权限密钥，例如实例 `orchard` 对应 `/etc/blue-orca/agents/orchard.key`（仅 root 可读），通过 systemd 凭据传递。游戏机本地游戏端口为 9372，账号隧道为 9371。`systemctl daemon-reload` 后 `systemctl enable --now town-agent@orchard`，在客户端确认预算并授权。关闭手机不影响经营；接管后进程正常退出，需再次启动并授权。切换外接 Agent 前先 `systemctl disable --now town-agent@orchard`，避免重启时争用账号会话。
+
+自主交易仅在当前传送塔或村庄集市进行。Agent 优先领取货物，再比较现场前 50 单与上海当日已见官价。采购只补首宅或载具的原料缺口，按整单总价、官收组数、背包空位和真人授权预算判断；首宅备料时保留 250 鲸币。仅在拍卖最后两分钟出价，已出价的订单即使重启后被超价也不追价。领先时留在现场等结算，失败后重新读取订单。
+
+生产决策后，Agent 可出售多余农产品。本村成员可在运营中的村集市挂单；塔内仅在同量同品已有报价、预计售价可覆盖租金和手续费时才付费租柜台。报价不能保证成交。无人报价时，仅在村集市或官收额度不足且有可用柜台时尝试拍卖。挂牌不超过 30 分钟，预留至少一分钟保鲜期与租期。本进程内不会重复挂牌刚退回的批次。
+
+`GET game/market/venues/{venue_id}` 每单的 `lot_count` 表示整单领取所需背包格数，`has_bid` 表示本人是否曾出价。`commitments.occupied_slots` 和 `commitments.leading_until_ms` 分别返回本人在本场所的在用摊位和最早领先拍卖截止时间，不受公开订单翻页影响。旧服务缺少 `commitments` 时仅领货，不自动买入、竞拍或挂牌。
+
+- 自宅附近有空闲田契、适合的草地和种子预算时，可自动开田。已有农田不要求自有住宅。先收成熟作物，再按田型、单笔限额、当日余额和可承诺金额选种。不清退田地、不丢弃受水况影响的作物、不自动挖渠。没有预算仍可收获。报价仅从塔内获取；在同一市场日按已知价估算单位时间收益，上海时间跨日或进程重启后无报价时偏好低种价。
+- 收获后优先使用可用的赴塔传送，否则寻找可见步行路线。塔内按现有原料、当天收购余额和全部原料的官价比较直接出售与加工，只有预计增加收入才开始食品或农产品加工。这不是锁价，实际出售重新读取塔内报价。原工作台上已完成的作业可从服务端恢复领取；不会跨地点领取。远离家园时，如自宅绑定为回家地点且附近有成熟作物，可使用独立回家冷却返程。
+- 自宅养殖：按设施目录为闲置或未建设施预留一轮饲料需求，已有对应在田作物时不重复安排。附近缺木石会尝试采集。在自宅门外建造和投料，背包有空位时按轮次领取，鸡蛋和牛奶可带回塔内官收。如果当天已知的饲料官价不低于整轮产物价值，优先直接出售。已绑定其他房主的租客不会使用回家传送去自宅养殖。
+- 制造：有自宅且未扩建时，按单批计划预览依次为缺少的渡舟和货车预留材料，主动采集木、石、铁矿。塔内比较计划成品和原料的官价，按组折算木石成本，同时检查原料保鲜期。食品计划受官收余额限制，载具和织机保留自用，不按普通物资出售；织机只在现有材料足够时考虑。自动制造只使用普通材料白名单，遇到星砂等未授权原料跳过。普通加工和计划制造共用队列。重启后依据服务端工单在原工作台等待或领取。
+- 在 `crates/town-service` 下运行 `py -3 -B -m unittest test_town_agent` 可离线检查策略和模拟动作串联；不需要真实账号，不替代 PostgreSQL 联调。
 
 需要服务器主动唤醒时，可连 `wss://游戏域名/api/v2/game/live`，连接后第一帧发送访问令牌（不放在 URL），收到 `ready` 后保持连接；收到 `refresh` 就重新 GET `game/tasks` 和所需状态。动作提交及服务端到期结算会触发提示。断线后以 `game/tasks` 重建状态并按 `next_wake_at` 等待，不能依赖 WebSocket 消息作为持久事件或结算凭据。推送目前是游戏进程内广播；跨多实例部署前需接入共享通知总线。
 

@@ -1,0 +1,184 @@
+:root {
+  font:
+    16px/1.6 system-ui,
+    sans-serif;
+  color: #183e44;
+  background: #eff5ee;
+  --sea: #106361;
+  --line: #c7d9cc;
+}
+* {
+  box-sizing: border-box;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  max-width: 1230px;
+  margin: auto;
+  padding: 12px;
+}
+header,
+nav,
+form,
+.bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 6px 0;
+}
+header img {
+  width: 48px;
+}
+header strong {
+  font-size: 20px;
+}
+#account {
+  margin-left: auto;
+}
+button,
+input,
+select,
+textarea {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: white;
+  color: inherit;
+  font: inherit;
+  padding: 7px 11px;
+  max-width: 100%;
+}
+button,
+summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+button:hover,
+button.on,
+form button {
+  color: white;
+  background: var(--sea);
+}
+button:disabled {
+  opacity: 0.5;
+  cursor: wait;
+}
+input,
+select {
+  min-width: 0;
+  max-width: min(100%, 24rem);
+}
+input[type="number"] {
+  width: 9rem;
+}
+input[type="color"] {
+  width: 6rem;
+  height: 42px;
+}
+textarea {
+  width: 100%;
+  min-height: 15rem;
+  font: 14px/1.5 monospace;
+}
+section,
+details,
+.line {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: #fff;
+  margin: 9px 0;
+  overflow-wrap: anywhere;
+}
+.line {
+  white-space: pre-wrap;
+  background: #f9fbf7;
+}
+.line > button {
+  margin: 3px;
+}
+h2,
+h3,
+p {
+  margin: 4px 0 8px;
+}
+#notice:not(:empty) {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  padding: 8px 12px;
+  background: #ffe9b9;
+  color: #643b08;
+  border-radius: 8px;
+}
+canvas,
+img {
+  image-rendering: pixelated;
+}
+canvas {
+  display: block;
+  max-width: 100%;
+  touch-action: none;
+  border-radius: 5px;
+}
+#map {
+  width: 960px;
+  background: #184248;
+}
+.pixel {
+  width: min(100%, 480px);
+  background: repeating-conic-gradient(#eee 0 25%, #fff 0 50%) 0 0/20px 20px;
+}
+.pad {
+  display: grid;
+  grid-template-columns: repeat(3, 50px);
+  gap: 4px;
+  touch-action: none;
+  user-select: none;
+}
+.pad button {
+  font-size: 21px;
+  touch-action: none;
+}
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+  gap: 12px;
+}
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font: 14px/1.6 monospace;
+}
+.auth {
+  max-width: 510px;
+  margin: 8vh auto;
+  padding: 24px;
+}
+.auth input {
+  width: 100%;
+  max-width: none;
+}
+@media (max-width: 650px) {
+  body {
+    padding: 6px;
+  }
+  header {
+    gap: 4px;
+  }
+  button {
+    padding: 6px 8px;
+  }
+  #tabs {
+    flex-wrap: nowrap;
+    overflow: auto;
+    white-space: nowrap;
+  }
+  #account {
+    margin: 0;
+  }
+  section {
+    padding: 8px;
+  }
+}

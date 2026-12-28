@@ -102,9 +102,11 @@ pub(super) async fn browse(
         "SELECT jsonb_build_object('order_id',o.id,'order_version',o.version,'seller_id',o.seller,
             'kind',o.kind,'item',o.item,'price',o.price,'fee_coins',o.fee_coins,
             'highest_bid',o.highest_bid,'leading',coalesce(o.leader=$5,false),
+            'has_bid',EXISTS(SELECT FROM frontier_market_bids b WHERE b.order_id=o.id AND b.bidder=$5),
             'min_bid',CASE WHEN o.kind='auction' AND coalesce(o.highest_bid,0)<1000000000
                 THEN coalesce(o.highest_bid+1,o.price) END,
             'ends_at_ms',floor(extract(epoch FROM o.ends_at)*1000)::bigint,
+            'lot_count',(SELECT count(*) FROM frontier_market_lots l WHERE l.order_id=o.id),
             'quantity',(SELECT sum(quantity) FROM frontier_market_lots l WHERE l.order_id=o.id),
             'earliest_expiry',(SELECT min(expires_at) FROM frontier_market_lots l WHERE l.order_id=o.id))
          FROM frontier_market_orders o WHERE o.world_id=$1 AND o.venue_id=$2
@@ -142,6 +144,22 @@ pub(super) async fn browse(
         };
         result[items] = json!(values);
     }
+    // Private commitments must not disappear when the public page changes.
+    result["commitments"] = tx
+        .query_one(
+            "SELECT jsonb_build_object(
+               'occupied_slots',coalesce(jsonb_agg(slot_id ORDER BY slot_id)
+                   FILTER (WHERE seller=$3),'[]'::jsonb),
+               'leading_until_ms',floor(extract(epoch FROM (min(ends_at)
+                   FILTER (WHERE leader=$3)))*1000)::bigint)
+             FROM frontier_market_orders
+             WHERE world_id=$1 AND venue_id=$2 AND status='active'
+               AND (seller=$3 OR leader=$3)",
+            &[&world, &venue, &owner],
+        )
+        .await
+        .map_err(busy)?
+        .get(0);
     result["fee_bp"] = json!(
         tx.query_one("SELECT market_fee_bp FROM economy", &[])
             .await

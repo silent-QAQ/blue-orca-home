@@ -152,7 +152,7 @@ pub(super) enum Task {
     },
 }
 
-fn failure(e: tokio_postgres::Error) -> super::Failure {
+pub(super) fn failure(e: tokio_postgres::Error) -> super::Failure {
     match e.code().map(|c| c.code()) {
         Some("P0001" | "23505" | "23503") => {
             conflict("操作条件不满足，请检查权限、余额、时间和当前状态")
@@ -248,10 +248,13 @@ pub(super) async fn read(
     h: HeaderMap,
     Path(section): Path<String>,
 ) -> Reply {
-    let id = g.player(&h).await?.id;
+    let player = g.player(&h).await?;
     let db = g.pool.get().await.map_err(busy)?;
     let row = db
-        .query_opt(include_str!("community.sql"), &[&id, &section])
+        .query_opt(
+            include_str!("community.sql"),
+            &[&player.id, &section, &(player.actor_kind == "human")],
+        )
         .await
         .map_err(failure)?
         .ok_or_else(|| conflict(super::MISSING))?;

@@ -1,0 +1,27 @@
+[Unit]
+Description=AI Town resident agent %i
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+StateDirectory=town-agent-%i
+StateDirectoryMode=0700
+UMask=0077
+LoadCredential=agent-key:/etc/blue-orca/agents/%i.key
+Environment=PYTHONDONTWRITEBYTECODE=1
+ExecStart=/usr/bin/python3 /opt/blue-orca/town_agent.py --autonomous --game http://127.0.0.1:9372 --account http://127.0.0.1:9371 --memory ${STATE_DIRECTORY}/decisions.sqlite3
+KillSignal=SIGINT
+TimeoutStopSec=20
+Restart=on-failure
+RestartSec=120
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+
+[Install]
+WantedBy=multi-user.target

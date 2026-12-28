@@ -44,6 +44,7 @@ fn busy<T>(_: T) -> Failure {
 }
 #[derive(Clone)]
 struct Game {
+    frontier_mode: bool,
     files: Option<Arc<files::Storage>>,
     pool: Pool,
     http: reqwest::Client,
@@ -53,6 +54,8 @@ struct Game {
 }
 #[derive(Deserialize)]
 struct Identity {
+    #[serde(default = "crate::all_scopes")]
+    scopes: Vec<String>,
     resident_id: Option<String>,
     verified: bool,
     display_name: String,
@@ -64,6 +67,7 @@ struct Identity {
     server_time: u64,
 }
 struct Player {
+    scopes: Vec<String>,
     id: String,
     name: String,
     actor_kind: String,
@@ -89,6 +93,15 @@ impl Game {
             return Err(busy(()));
         }
         let info: Identity = res.json().await.map_err(busy)?;
+        // Legacy handlers have no action-level scopes. Never accept a restricted
+        // credential there as if it were a full-access credential.
+        if info.actor_kind == "agent"
+            && (!info.scopes.iter().any(|s| s == "observe")
+                || (!self.frontier_mode
+                    && crate::all_scopes().iter().any(|s| !info.scopes.contains(s))))
+        {
+            return Err(denied());
+        }
         if !matches!(info.actor_kind.as_str(), "human" | "agent")
             || info.client_id.is_empty()
             || info.expires_at <= info.server_time
@@ -100,6 +113,7 @@ impl Game {
             .filter(|id| !id.is_empty() && info.verified)
             .ok_or_else(denied)?;
         Ok(Player {
+            scopes: info.scopes,
             id,
             name: info.display_name,
             actor_kind: info.actor_kind,
@@ -609,8 +623,27 @@ pub async fn game_router() -> std::result::Result<Router, Box<dyn std::error::Er
         tx.batch_execute(include_str!("../migrations/game_050.sql"))
             .await?;
     }
+    if frontier_mode {
+        for (version, migration) in [
+            (51_i32, include_str!("../migrations/game_051.sql")),
+            (52_i32, include_str!("../migrations/game_052.sql")),
+            (53_i32, include_str!("../migrations/game_053.sql")),
+        ] {
+            if tx
+                .query_opt(
+                    "SELECT version FROM game_schema WHERE version=$1",
+                    &[&version],
+                )
+                .await?
+                .is_none()
+            {
+                tx.batch_execute(migration).await?;
+            }
+        }
+    }
     tx.commit().await?;
     let game = Game {
+        frontier_mode,
         files: files::Storage::from_env()?,
         pool,
         http: reqwest::Client::builder()
@@ -1128,6 +1161,19 @@ async fn action(State(g): State<Game>, h: HeaderMap, Json(cmd): Json<Command>) -
             notify = true;
         }
         Action::Community { task } => {
+            if p.actor_kind != "human"
+                && matches!(
+                    &task,
+                    community::Task::Configure { .. }
+                        | community::Task::Suspend { .. }
+                        | community::Task::World { .. }
+                        | community::Task::Review { .. }
+                        | community::Task::Moderate { .. }
+                        | community::Task::Resolve { .. }
+                )
+            {
+                return Err(denied());
+            }
             result = community::write(&tx, &p.id, &key, task, time).await?;
             notify = true;
         }

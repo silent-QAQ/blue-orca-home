@@ -26,10 +26,11 @@ fn size(layer: &str, level: i32) -> i32 {
 }
 pub(super) fn describe(state: &mut Value) {
     if let Some(level) = state["home"]["level"].as_i64() {
+        let inherited = state["home"]["legacy_f3"] == true;
         state["home"]["layers"] = json!(
             LAYERS
                 .iter()
-                .filter(|(_, min)| i64::from(*min) <= level)
+                .filter(|(name, min)| i64::from(*min) <= level || inherited && *name == "f3")
                 .map(|(name, _)| name)
                 .collect::<Vec<_>>()
         );
@@ -94,14 +95,15 @@ async fn layout(tx: &Transaction<'_>, owner: &str, layer: &str) -> Result<Layout
         .1;
     let row = tx.query_opt("SELECT level,
       coalesce((SELECT sum(expand_left)::int FROM home_projects WHERE owner=$1 AND completed_ms IS NOT NULL),0),
-      coalesce((SELECT sum(expand_up)::int FROM home_projects WHERE owner=$1 AND completed_ms IS NOT NULL),0)
+      coalesce((SELECT sum(expand_up)::int FROM home_projects WHERE owner=$1 AND completed_ms IS NOT NULL),0),
+      level=6 AND EXISTS(SELECT FROM home_canvas_revisions WHERE owner=$1 AND layer='f3')
       FROM frontier_homes WHERE owner=$1", &[&owner]).await.map_err(busy)?.ok_or_else(||conflict("NO_HOME","尚未建房"))?;
     let result = Layout {
         level: row.get(0),
         x: row.get(1),
         y: row.get(2),
     };
-    if result.level < min {
+    if result.level < min && !(layer == "f3" && row.get::<_, bool>(3)) {
         return Err(conflict("LAYER_LOCKED", "住宅等级不足"));
     }
     Ok(result)

@@ -59,7 +59,6 @@ internal fun FrontierSocialPanel(
             query,
             { query = it },
             Modifier.fillMaxWidth(),
-            enabled = !busy,
             label = { Text("搜索居民姓名或 ID") },
             singleLine = true,
         )
@@ -106,6 +105,9 @@ internal fun FrontierSocialPanel(
                         act("social.relation", townData("other" to member.id, "op" to "request"))
                     }, enabled = !busy) { Text("添加好友") }
                 }
+                if (member.status != "blocked") TownConfirm("屏蔽", "屏蔽 ${member.name} 并解除现有好友关系？", !busy) {
+                    act("social.relation", townData("other" to member.id, "op" to "block"))
+                }
             }
         }
         return
@@ -147,7 +149,6 @@ internal fun FrontierSocialPanel(
         text,
         change,
         Modifier.fillMaxWidth(),
-        enabled = !busy,
         label = { Text(if (help) "发布求助或悬赏（最多 1200 字）" else "写一条消息（最多 1200 字）") },
         minLines = 2,
         maxLines = 5,

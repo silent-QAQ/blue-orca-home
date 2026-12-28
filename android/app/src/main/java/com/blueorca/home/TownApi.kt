@@ -94,6 +94,16 @@ internal class TownApi(private val base: String, private val token: String, acco
 
     suspend fun logout() = request("auth/logout", "POST", token, JSONObject()) { Unit }
 
+    suspend fun agentKeys() = request("auth/agent-keys", "GET", token, null) { it.rows("items") }
+
+    suspend fun createAgentKey(name: String, scopes: List<String>) = request(
+        "auth/agent-keys", "POST", token, townData("name" to name, "scopes" to org.json.JSONArray(scopes))
+    ) { it.getString("key") }
+
+    suspend fun revokeAgentKey(id: String) = request(
+        "auth/agent-keys/${android.net.Uri.encode(id)}", "DELETE", token, null
+    ) { Unit }
+
     suspend fun state(join: Boolean = false): TownSnapshot = request(
         if (join) "game/join" else "game/state", if (join) "POST" else "GET",
         token, if (join) JSONObject() else null,

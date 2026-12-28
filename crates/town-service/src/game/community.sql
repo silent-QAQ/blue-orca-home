@@ -1,5 +1,7 @@
-WITH self AS (SELECT p.id,p.world_id,p.visits,m.guild,m.role,EXISTS(SELECT FROM admins WHERE player=p.id) AS admin
- FROM players p LEFT JOIN membership m ON m.player=p.id WHERE p.id=$1)
+WITH self AS (SELECT p.id,p.world_id,p.visits,m.guild,m.role,$3::boolean AND EXISTS(SELECT FROM admins WHERE player=p.id) AS admin
+ FROM players p LEFT JOIN membership m ON m.player=p.id WHERE p.id=$1 AND NOT p.suspended),
+blocked AS (SELECT CASE WHEN player=$1 THEN other ELSE player END AS id
+ FROM relations WHERE $1 IN (player,other) AND status='blocked')
 SELECT CASE $2::text
 WHEN 'guild' THEN jsonb_build_object(
  'groups',(SELECT jsonb_agg(t) FROM (SELECT id,name FROM guilds WHERE world_id=s.world_id ORDER BY id DESC LIMIT 100)t),
@@ -19,9 +21,10 @@ WHEN 'forum' THEN jsonb_build_object('items',(SELECT jsonb_agg(t) FROM (
  EXISTS(SELECT FROM marks WHERE post=f.id AND player=s.id AND kind='like') AS liked,
  EXISTS(SELECT FROM marks WHERE post=f.id AND player=s.id AND kind='bookmark') AS saved,
  (SELECT jsonb_agg(c) FROM (SELECT r.id,r.body,b.display_name AS name FROM forum r JOIN players b ON b.id=r.author
- WHERE r.parent=f.id AND NOT r.hidden ORDER BY r.id DESC LIMIT 30)c) AS comments
- FROM forum f JOIN players p ON p.id=f.author WHERE p.world_id=s.world_id AND NOT f.hidden AND f.parent IS NULL ORDER BY saved DESC,f.id DESC LIMIT 100)t))
+ WHERE r.parent=f.id AND NOT r.hidden AND r.author NOT IN (SELECT id FROM blocked) ORDER BY r.id DESC LIMIT 30)c) AS comments
+ FROM forum f JOIN players p ON p.id=f.author WHERE p.world_id=s.world_id AND NOT f.hidden AND f.author NOT IN (SELECT id FROM blocked) AND f.parent IS NULL ORDER BY saved DESC,f.id DESC LIMIT 100)t))
 WHEN 'school' THEN jsonb_build_object(
+ 'graduation',(SELECT graduation FROM economy),
  'lessons',(SELECT jsonb_agg(l) FROM (SELECT x.*,p.display_name AS name FROM lessons x JOIN players p ON p.id=CASE WHEN student=s.id THEN mentor ELSE student END WHERE s.id IN (mentor,student) AND state<>'ended')l),
  'rate',(SELECT jsonb_agg(t) FROM (SELECT id,body FROM posts WHERE settled AND sender=s.id AND NOT EXISTS(SELECT FROM ratings WHERE post=posts.id) ORDER BY id DESC LIMIT 50)t),
  'rank',(SELECT jsonb_agg(t) FROM (SELECT p.id,p.display_name AS name,sum(points) AS score FROM merit JOIN players p ON p.id=player WHERE world_id=s.world_id GROUP BY p.id ORDER BY score DESC,p.id LIMIT 50)t))

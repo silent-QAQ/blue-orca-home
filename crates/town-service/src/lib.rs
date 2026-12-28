@@ -105,6 +105,7 @@ impl AppState {
                 include_str!("../migrations/0001_init.sql"),
                 include_str!("../migrations/0002_auth.sql"),
                 include_str!("../migrations/0003_sessions.sql"),
+                include_str!("../migrations/0004_agent_scopes.sql"),
             ];
             let versions = client
                 .query(
@@ -263,6 +264,7 @@ struct Session {
 
 #[derive(Clone)]
 struct AgentKey {
+    scopes: Vec<String>,
     id: String,
     account_id: String,
     name: String,
@@ -348,10 +350,28 @@ struct RefreshRequest {
 #[derive(Deserialize)]
 struct AgentKeyRequest {
     name: String,
+    #[serde(default = "all_scopes")]
+    scopes: Vec<String>,
+}
+
+fn all_scopes() -> Vec<String> {
+    [
+        "observe",
+        "work",
+        "market",
+        "housing",
+        "organization",
+        "social",
+        "creative",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect()
 }
 
 #[derive(Serialize)]
 struct AgentKeyResponse {
+    scopes: Vec<String>,
     id: String,
     name: String,
     created_at: u64,
@@ -366,6 +386,7 @@ struct AgentKeyListResponse {
 
 #[derive(Serialize)]
 struct MeResponse {
+    scopes: Vec<String>,
     account_id: String,
     resident_id: Option<String>,
     email: String,
@@ -877,8 +898,8 @@ async fn me(
         let token = bearer_token(&headers)?;
         let row = db
             .query_opt(
-                "SELECT t.client_kind,t.id,extract(epoch FROM t.expires_at)::bigint
-                 FROM auth_tokens t
+                "SELECT t.client_kind,t.id,extract(epoch FROM t.expires_at)::bigint,k.scopes
+                 FROM auth_tokens t LEFT JOIN agent_api_keys k ON k.id=t.agent_key
                  WHERE t.account_id=$1 AND t.token_hash=decode($2,'hex')
                    AND t.revoked_at IS NULL AND t.expires_at>now()",
                 &[&account_id, &hash_token(token)],
@@ -899,6 +920,9 @@ async fn me(
             .map(|agent| agent.get(0));
         let mut response = me_from_database(db, &account_id).await?.0;
         response.actor_kind = Some(row.get(0));
+        response.scopes = row
+            .get::<_, Option<Vec<String>>>(3)
+            .unwrap_or_else(all_scopes);
         response.client_id = Some(row.get(1));
         if row.get::<_, &str>(0) == "human" {
             response.active_agent_client_id = active_agent;
@@ -937,6 +961,7 @@ async fn me(
         display_name: account.display_name.clone(),
         verified: account.verified,
         actor_kind: Some(session.client_kind.clone()),
+        scopes: all_scopes(),
         client_id: Some(session.session_id.clone()),
         active_agent_client_id,
         expires_at: Some(session.expires_at),
@@ -1233,7 +1258,13 @@ async fn key_owner(
         .map_err(|_| database_error())?
         .is_some()
     } else {
-        state.store.read().await.sessions.contains_key(&hash)
+        state
+            .store
+            .read()
+            .await
+            .sessions
+            .get(&hash)
+            .is_some_and(|s| s.client_kind == "human")
     };
     if !allowed {
         return Err(error(
@@ -1252,6 +1283,17 @@ async fn create_agent_key(
 ) -> Result<Json<AgentKeyResponse>, (StatusCode, Json<ErrorBody>)> {
     let account_id = key_owner(&state, &headers).await?;
     let name = input.name.trim();
+    let valid = all_scopes();
+    let mut scopes = input.scopes;
+    if !scopes.iter().any(|s| s == "observe") || scopes.iter().any(|s| !valid.contains(s)) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "invalid_scopes",
+            "权限必须包含 observe，且不能包含未知权限",
+        ));
+    }
+    scopes.sort();
+    scopes.dedup();
     if name.is_empty() || name.chars().count() > 80 {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -1263,9 +1305,9 @@ async fn create_agent_key(
     let key = format!("town_key_{}", verification_code()?);
     if let Some(db) = &state.database {
         db.execute(
-            "INSERT INTO agent_api_keys(id,account_id,name,key_hash)
-             VALUES($1,$2,$3,decode($4,'hex'))",
-            &[&id, &account_id, &name, &hash_token(&key)],
+            "INSERT INTO agent_api_keys(id,account_id,name,key_hash,scopes)
+             VALUES($1,$2,$3,decode($4,'hex'),$5)",
+            &[&id, &account_id, &name, &hash_token(&key), &scopes],
         )
         .await
         .map_err(|_| database_error())?;
@@ -1273,6 +1315,7 @@ async fn create_agent_key(
         state.store.write().await.agent_keys.insert(
             id.clone(),
             AgentKey {
+                scopes: scopes.clone(),
                 id: id.clone(),
                 account_id,
                 name: name.to_owned(),
@@ -1283,6 +1326,7 @@ async fn create_agent_key(
         );
     }
     Ok(Json(AgentKeyResponse {
+        scopes,
         id,
         name: name.to_owned(),
         created_at: now(),
@@ -1298,7 +1342,7 @@ async fn list_agent_keys(
     if let Some(db) = &state.database {
         let rows = db
             .query(
-                "SELECT id,name,extract(epoch from created_at)::bigint
+                "SELECT id,name,extract(epoch from created_at)::bigint,scopes
                  FROM agent_api_keys WHERE account_id=$1 AND revoked_at IS NULL
                  ORDER BY created_at DESC",
                 &[&account_id],
@@ -1309,6 +1353,7 @@ async fn list_agent_keys(
             items: rows
                 .into_iter()
                 .map(|row| AgentKeyResponse {
+                    scopes: row.get(3),
                     id: row.get(0),
                     name: row.get(1),
                     created_at: row.get::<_, i64>(2) as u64,
@@ -1324,6 +1369,7 @@ async fn list_agent_keys(
             .values()
             .filter(|key| key.account_id == account_id && !key.revoked)
             .map(|key| AgentKeyResponse {
+                scopes: key.scopes.clone(),
                 id: key.id.clone(),
                 name: key.name.clone(),
                 created_at: key.created_at,
@@ -1758,6 +1804,7 @@ fn world_response(world: &World) -> WorldResponse {
 
 fn me_response(account: &Account) -> MeResponse {
     MeResponse {
+        scopes: all_scopes(),
         account_id: account.id.clone(),
         resident_id: account.resident_id.clone(),
         email: account.email.clone(),
@@ -1793,6 +1840,7 @@ async fn me_from_database(
     let verified: Option<std::time::SystemTime> = row.get(3);
     Ok(Json(MeResponse {
         account_id: row.get(0),
+        scopes: all_scopes(),
         email: row.get(1),
         display_name: row.get(2),
         verified: verified.is_some(),
@@ -2029,6 +2077,7 @@ mod tests {
             State(state.clone()),
             headers.clone(),
             Json(AgentKeyRequest {
+                scopes: vec!["observe".into()],
                 name: "primary".into(),
             }),
         )
