@@ -374,6 +374,12 @@ BEGIN
  FOR t IN SELECT tablename FROM pg_tables WHERE schemaname='public'
  LOOP
    EXECUTE format('LOCK TABLE public.%I IN ACCESS EXCLUSIVE MODE',t);
+   -- First startup can publish an empty daily digest before shutdown.
+   -- Only discard this exact bootstrap shape, inside the import transaction.
+   IF t='daily' THEN
+     DELETE FROM daily WHERE world_id='bay' AND summary=jsonb_build_object(
+        'price_day',day-1,'prices',NULL,'hot',NULL,'upcoming',0);
+   END IF;
    IF t NOT IN ('game_schema','worlds','prices','economy','terrain_cost',
          'frontier_processing_recipes','frontier_livestock_catalog','frontier_production_plans',
          'frontier_budget_config') THEN

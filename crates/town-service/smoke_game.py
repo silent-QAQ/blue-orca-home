@@ -3170,6 +3170,9 @@ def frontier_agent_cli():
             phases.append("granted")
             now += 721
         elif phases == ["granted"]:
+            assert delay == 0.25 and not writes  # journal restored; observe again before acting
+            phases.append("restored")
+        elif phases == ["granted", "restored"]:
             assert sql(f"SELECT worker,status FROM frontier_commissions WHERE id='{order}'") == "alice|running"
             act("alice", "control.take")
             phases.append("taken")
@@ -3206,7 +3209,7 @@ def frontier_agent_cli():
         worker.start()
         try:
             origin = f"http://127.0.0.1:{account.server_port}"
-            argv = ["town_agent.py", "--game", url, "--account", origin, "--autonomous"]
+            argv = ["town_agent.py", "--game", url, "--account", origin, "--autonomous", "--memory", ":memory:"]
             with patch.object(sys, "argv", argv), patch.dict(os.environ, {"TOWN_AGENT_KEY": "fixture"}), \
                     patch.object(town_agent, "time", clock), patch.object(town_agent.Client, "game", observe):
                 assert town_agent.main() == 0
@@ -3214,9 +3217,10 @@ def frontier_agent_cli():
             account.shutdown()
             worker.join()
     assert requests == [("/api/v1/auth/agent-login", {"key": "fixture"}, None),
-                        ("/api/v1/auth/refresh", {"refresh_token": "fixture-1"}, None)]
+                        ("/api/v1/auth/refresh", {"refresh_token": "fixture-1"}, None),
+                        ("/api/v1/auth/logout", {}, "Bearer agent:alice")]
     assert writes == ["commission.accept"], writes
-    assert phases == ["granted", "taken"]
+    assert phases == ["granted", "restored", "taken"]
     after = client.game("game/state")
     assert after["inventory"] == before["inventory"] and after["wallet"] == before["wallet"]
     print("Autonomous CLI: separate account login and refresh, waited for grant, preferred commission over sale, stopped after takeover")
@@ -3544,6 +3548,9 @@ def frontier_adaptive_weather():
                         decorations=[dict(x=x, y=0, item="wood", working=False, generation=1, kind=1)
                                      for x in (1, -1)], home_cells=[], farm_cells=[], market_cells=[],
                         facility_cells=[], village_entries=[])
+        if path == "game/action" and body["type"] == "control.renew":
+            assert body["args"]["reason"] and body["args"]["control_epoch"] == control["control"]["epoch"]
+            return {"result": {}}
         assert path == "game/action" and body["type"] == "work.gather", (path, body)
         targets.append(body["args"]["x"])
         if len(targets) == 1:
