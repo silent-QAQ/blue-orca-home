@@ -159,7 +159,7 @@ private fun AppPages(home: HomeRuntime, status: CoreStatus.Ready, linux: () -> L
                     }
                 }
             }
-            AppPage.Community -> CommunityPage(::open)
+            AppPage.Community -> CommunityPage(home, ::open)
             AppPage.Models -> ModelCenter(path, modelEntry) { open(AppPage.Connections) }
             AppPage.Connections -> Connections(path, ::back)
             AppPage.Settings -> SettingsMenu(settingsScroll, ::open, ::back)

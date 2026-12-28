@@ -297,14 +297,13 @@ private fun CommunityDrafts(store: ChatStore, sid: String, enabled: Boolean) {
                 if (state == "unknown") {
                     Text("发布结果待核实，请先查看平台记录。")
                     if (kind == "qzone_diary" || kind == "heybox_post") {
-                        val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
                         val qzone = kind == "qzone_diary"
                         TextButton(enabled = enabled, onClick = { store.run {
                             val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
                             checkNotNull(clipboard).setPrimaryClip(android.content.ClipData.newPlainText("社区标题", row.string("topic")))
                         } }) { Text("复制标题") }
                         TextButton(enabled = enabled, onClick = { store.run {
-                            uriHandler.openUri(if (qzone) "https://i.qq.com/" else "https://www.xiaoheihe.cn/app/bbs/")
+                            openMediaSite(context, if (qzone) QZONE_HOME else HEYBOX_HOME)
                         } }) { Text(if (qzone) "打开 QQ 空间" else "打开小黑盒") }
                     }
                     TextButton(enabled = enabled, onClick = { change("sent") }) { Text("已手动发布") }
