@@ -39,11 +39,44 @@ internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: ()
             SettingsGroup("通用", listOf(AppPage.Preferences, AppPage.Privacy), open)
             SettingsGroup("显示与壁纸", listOf(AppPage.Appearance), open)
             SettingsGroup("数据与渠道", listOf(AppPage.Channels, AppPage.Backup), open)
+            QqGroupReplySettings()
             BallSettings()
             PhoneControlSettings()
             GithubUpdateSettings()
             SettingsGroup("应用信息", listOf(AppPage.About), open)
         }
+    }
+}
+
+internal fun android.content.Context.qqGroupReplyPrefs() =
+    getSharedPreferences("qq_group_reply", android.content.Context.MODE_PRIVATE)
+
+@Composable
+private fun QqGroupReplySettings() {
+    val prefs = androidx.compose.ui.platform.LocalContext.current.qqGroupReplyPrefs()
+    var enabled by remember(prefs) { mutableStateOf(prefs.getBoolean("enabled", false)) }
+    var groups by remember(prefs) { mutableStateOf(prefs.getString("groups", "").orEmpty()) }
+    var names by remember(prefs) { mutableStateOf(prefs.getString("names", "").orEmpty()) }
+    ChatCard {
+        Text("QQ 群聊回复", fontWeight = FontWeight.Bold)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text("回复白名单群内的 @ 消息", Modifier.weight(1f))
+            Switch(checked = enabled, onCheckedChange = {
+                enabled = it
+                prefs.edit().putBoolean("enabled", it).apply()
+            })
+        }
+        if (enabled) {
+            OutlinedTextField(groups, {
+                groups = it
+                prefs.edit().putString("groups", it).apply()
+            }, Modifier.fillMaxWidth(), label = { Text("群号白名单，逗号分隔") })
+            OutlinedTextField(names, {
+                names = it
+                prefs.edit().putString("names", it).apply()
+            }, Modifier.fillMaxWidth(), label = { Text("点名称呼（选填，逗号分隔）") })
+        }
+        Text("名单留空时不回复群消息。修改在下次启动渠道时生效。", color = chatMuted)
     }
 }
 

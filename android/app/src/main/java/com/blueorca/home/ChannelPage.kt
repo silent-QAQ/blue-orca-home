@@ -9,6 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
@@ -32,9 +33,7 @@ internal fun ChannelPage(home: HomeRuntime, back: () -> Unit) {
     // Credentials never enter the Android instance-state bundle.
     var token by remember { mutableStateOf("") }
     var users by remember { mutableStateOf("") }
-    var groups by remember { mutableStateOf("") }
-    var groupNames by remember { mutableStateOf("") }
-    var replyGroups by remember { mutableStateOf(false) }
+    val groupPrefs = LocalContext.current.qqGroupReplyPrefs()
     var voiceReplies by remember { mutableStateOf(false) }
     val running = snapshot.optBoolean("running")
     val connected = snapshot.optBoolean("connected")
@@ -107,22 +106,19 @@ internal fun ChannelPage(home: HomeRuntime, back: () -> Unit) {
                     keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                     visualTransformation = PasswordVisualTransformation(), label = { Text("访问令牌，仅本次运行有效") })
                 OutlinedTextField(users, { users = it }, Modifier.fillMaxWidth(), label = { Text("私聊白名单，逗号分隔") })
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text("回复白名单群内的 @ 消息", Modifier.weight(1f))
-                    Switch(checked = replyGroups, onCheckedChange = { replyGroups = it })
-                }
-                if (replyGroups) OutlinedTextField(groups, { groups = it }, Modifier.fillMaxWidth(), label = { Text("群号白名单，逗号分隔") })
-                if (replyGroups) OutlinedTextField(groupNames, { groupNames = it }, Modifier.fillMaxWidth(),
-                    label = { Text("点名称呼（选填，逗号分隔）") })
+                Text("群聊回复规则在「设置 → QQ 群聊回复」中配置。")
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text("本次启动使用语音回复", Modifier.weight(1f))
                     Switch(checked = voiceReplies, enabled = !busy, onCheckedChange = { voiceReplies = it })
                 }
                 if (voiceReplies) Text("每条回复会交给已绑定的语音合成模型，可能产生费用。合成失败时不投递。仅当协议端明确拒绝语音时，才改发一次文字。更换语音模型后需要重启渠道。")
                 Button(enabled = !busy && token.isNotBlank() && snapshot.has("running"), modifier = Modifier.fillMaxWidth(), onClick = {
+                    val replyGroups = groupPrefs.getBoolean("enabled", false)
+                    val groups = groupPrefs.getString("groups", "").orEmpty()
+                    val groupNames = groupPrefs.getString("names", "").orEmpty()
                     submit(JSONObject().put("op", "channel_start").put("voiceReplies", voiceReplies).put("mode", if (reverse) "reverse" else "forward")
                         .put("wsUrl", endpoint.trim()).put("listenPort", port.toIntOrNull() ?: 0).put("accessToken", token)
-                        .put("allowedUsers", channelIds(users)).put("replyGroups", replyGroups).put("groupAllowList", channelIds(groups))
+                        .put("allowedUsers", channelIds(users)).put("replyGroups", replyGroups).put("groupAllowList", channelIds(if (replyGroups) groups else ""))
                         .put("groupMentionNames", org.json.JSONArray(if (replyGroups)
                             groupNames.split(',', '，').map { it.trim() }.filter { it.isNotEmpty() } else emptyList<String>())))
                     voiceReplies = false

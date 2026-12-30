@@ -955,7 +955,28 @@ function channelMode() {
 }
 on('direction','change',channelMode);
 on('port','input',channelMode);
-on('groupSwitch','change', () => { $('groupBox').hidden = !$('groupSwitch').checked; });
+const groupReplyKey = 'orca.qqGroupReply';
+function loadGroupReply() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(groupReplyKey) || '{}');
+    $('groupSwitch').checked = saved.enabled === true;
+    $('groups').value = typeof saved.groups === 'string' ? saved.groups : '';
+    $('groupNames').value = typeof saved.names === 'string' ? saved.names : '';
+  } catch (_) {
+    $('groupSwitch').checked = false;
+  }
+  $('groupBox').hidden = !$('groupSwitch').checked;
+}
+function saveGroupReply() {
+  $('groupBox').hidden = !$('groupSwitch').checked;
+  localStorage.setItem(groupReplyKey, JSON.stringify({
+    enabled:$('groupSwitch').checked, groups:$('groups').value, names:$('groupNames').value,
+  }));
+}
+loadGroupReply();
+on('groupSwitch','change',saveGroupReply);
+on('groups','input',saveGroupReply);
+on('groupNames','input',saveGroupReply);
 function renderChannel(s) {
   const mode = s.mode === 'reverse' ? '反向监听' : '正向连接';
   $('botState').textContent = s.connected ? `${mode} · 已连接机器人 ${s.botId}` : s.running ? `${mode} · 等待连接` : '已停止';
