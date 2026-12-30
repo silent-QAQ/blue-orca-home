@@ -65,6 +65,12 @@ android {
     }
 }
 
+val bridgeAssets = tasks.register<Sync>("bridgeAssets") {
+    from(workspace.resolve("tools")) { include("orca-linux-bridge.py", "orca-dsh.mjs") }
+    into(layout.buildDirectory.dir("generated/bridgeAssets"))
+}
+android.sourceSets.getByName("main").assets.directories.add(layout.buildDirectory.dir("generated/bridgeAssets").get().asFile.path)
+
 val sdk = androidComponents.sdkComponents.sdkDirectory
 val rustLibraries = tasks.register<Exec>("rustLibraries") {
     workingDir(workspace)
@@ -126,7 +132,7 @@ val live2dLibraries = abis.map { abi ->
     }
 }
 
-tasks.named("preBuild") { dependsOn(generateBindings, live2dLibraries) }
+tasks.named("preBuild") { dependsOn(generateBindings, live2dLibraries, bridgeAssets) }
 
 val buildHost = tasks.register<Exec>("buildHost") {
     workingDir(workspace)

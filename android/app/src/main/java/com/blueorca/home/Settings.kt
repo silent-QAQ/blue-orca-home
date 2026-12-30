@@ -314,7 +314,7 @@ internal fun ConversationSettings(path: String, back: () -> Unit) {
             issue?.let { Text(it, color = MaterialTheme.colorScheme.error) }
             if (revision != null) {
                 ChatCard {
-                    Text("Agent 任务工具权限", fontWeight = FontWeight.Bold)
+                    Text("Agent 和 Linux 工具权限", fontWeight = FontWeight.Bold)
                     ChatChoice("权限", permission, permissions, !busy) { permission = it }
                     Text(when (permission) {
                         "off" -> "不允许模型调用工具。"
@@ -359,7 +359,7 @@ internal fun ConversationSettings(path: String, back: () -> Unit) {
             }
         }
     }
-    if (confirm) ChatConfirm("确认完全允许？", "模型可以直接写入当前会话的事实。聊天中的第三方插件仍须逐次确认，联网权限每次单独选择。",
+    if (confirm) ChatConfirm("确认完全允许？", "模型可以直接写入当前会话的事实。已开启的 Linux 工具可在聊天和 Agent 中自动执行，结果发送给模型。Wasm 插件仍须逐次确认。",
         "确认开启", { confirm = false }) { confirm = false; update(true) }
 }
 

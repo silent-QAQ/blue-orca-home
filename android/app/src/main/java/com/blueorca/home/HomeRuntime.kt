@@ -17,6 +17,7 @@ class OrcaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         OffscreenBrowser.app = this
+        LinuxTools.app = this
         if (android.os.Build.VERSION.SDK_INT < 28 || Application.getProcessName() == packageName) livePrefs().upgradeFishMoves()
     }
     internal val home by lazy { HomeRuntime(this) }

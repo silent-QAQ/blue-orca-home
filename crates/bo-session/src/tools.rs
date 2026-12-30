@@ -1131,6 +1131,7 @@ pub(super) async fn execute(
     call: &Value,
     grant: &Value,
     registry: &plugin_tools::Registry,
+    linux: &linux_tools::Catalog,
     key: &dyn Platform,
     study: &mut StudySources,
     scheduled: bool,
@@ -1157,6 +1158,9 @@ pub(super) async fn execute(
     } else if let Ok(args) = serde_json::from_str::<Value>(raw) {
         let outcome = match registry.get(name) {
             Some(entry) => entry.run(turn, ctx, &args, grant).await,
+            None if name.starts_with("linux_") => {
+                linux.run(turn, ctx, name, &args, grant, key).await
+            }
             None => {
                 let outcome = apply(study, turn, ctx, name, &args, grant, key, scheduled).await;
                 if let Some(url) = args["url"].as_str() {

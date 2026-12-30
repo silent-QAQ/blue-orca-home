@@ -58,6 +58,7 @@ class ConnectionsTest {
         saveConnection(path, draft, false, true, fake)
         val bridge = object : MobileBridge {
             override fun planStarted(turnId: String) = error("unexpected scheduled turn")
+            override fun linuxRequest(request: String): String? = error("unexpected Linux request")
             override fun browserRequest(request: String): String? = error("unexpected browser request")
             override fun seal(context: ByteArray, plaintext: ByteArray): ByteArray? = null
             override fun unseal(context: ByteArray, envelope: ByteArray): ByteArray? = null

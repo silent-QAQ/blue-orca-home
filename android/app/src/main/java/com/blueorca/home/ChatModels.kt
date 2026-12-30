@@ -69,7 +69,7 @@ internal fun ModelCenter(path: String, initialPurpose: String, openConnections: 
                         })
                 }
             }
-            Text("普通聊天不调用工具。请在「Agent 任务」使用网页搜索、图片识别和朗读等工具，在「角色外观」生成设计稿。",
+            Text("普通聊天默认关闭工具，可在「Linux 运行环境 → 工具桥接」开启白名单工具。请在「Agent 任务」使用网页搜索、图片识别和朗读等工具，在「角色外观」生成设计稿。",
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
                 color = chatMuted, style = MaterialTheme.typography.bodySmall)
             if (store.busy) LinearProgressIndicator(Modifier.fillMaxWidth())

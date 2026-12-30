@@ -49,7 +49,7 @@ private fun summarizeTools(records: List<JSONObject>): String = records.grouping
         "web_search" -> "搜索网页"
         "read_webpage" -> "阅读网页"
         "recognize_remote_image" -> "识别公网图片"
-        else -> "扩展工具"
+        else -> record.string("name").takeIf { it.startsWith("linux_") }?.let { "Linux · " + it.removePrefix("linux_") } ?: "扩展工具"
     }
     val status = when (record.opt("ok")) {
         true -> "成功"
@@ -286,7 +286,7 @@ internal class ChatThread(
             try {
                 val raw = orcaCall(path, chatRequest("send", "session_id" to sessionId,
                     "turn_id" to id, "text" to message, "images" to JSONArray(attachments),
-                    "avatar_actions" to JSONArray(avatarActions())), delta = buffer::add)
+                    "avatar_actions" to JSONArray(avatarActions())), linux = true, delta = buffer::add)
                 images = emptyList()
                 ticker.cancel()
                 val result = JSONObject(raw)

@@ -11,6 +11,7 @@ mod ai_config;
 pub mod bilibili;
 mod channels;
 mod conversation;
+mod linux_tools;
 mod plugin_tools;
 mod prompt;
 #[cfg(any(windows, target_os = "linux"))]
@@ -28,6 +29,10 @@ type Delta<'a> = dyn Fn(&str, &str) + Send + Sync + 'a;
 #[cfg(any(windows, target_os = "linux", target_os = "android"))]
 pub use bo_capabilities::browser::WebView;
 pub trait Platform: Send + Sync {
+    /// Only an interactive, opted-in host can supply a Linux tool catalog.
+    fn linux_request(&self, _request: String) -> Option<String> {
+        None
+    }
     /// Report a registered scheduled turn before model or tool work begins.
     fn plan_started(&self, _turn_id: &str) -> bool {
         true

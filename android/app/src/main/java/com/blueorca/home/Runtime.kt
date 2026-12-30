@@ -16,6 +16,7 @@ internal fun stopTurn(id: String) = cancelTurn(id)
 internal suspend fun orcaCall(
     path: String,
     req: JSONObject,
+    linux: Boolean = false,
     planStarted: (String) -> Boolean = { true },
     delta: (String, String) -> Unit = { _, _ -> },
 ): String =
@@ -26,6 +27,8 @@ internal suspend fun orcaCall(
         if (mayRequestApproval) activeTurns.update { it + 1 }
         val bridge = object : MobileBridge {
             override fun planStarted(turnId: String) = planStarted.invoke(turnId)
+            override fun linuxRequest(request: String): String? =
+                if (linux && req.optString("op") == "send") LinuxTools.request(request) else null
             override fun browserRequest(request: String): String? = OffscreenBrowser.request(request)
             override fun seal(context: ByteArray, plaintext: ByteArray) = ProviderKey(plaintext).seal(context)
             override fun unseal(context: ByteArray, envelope: ByteArray) = ProviderKey().decrypt(context, envelope)

@@ -8,6 +8,7 @@ pub trait MobileBridge: Send + Sync {
     fn unseal(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>>;
     fn delta(&self, text: String, reasoning: String);
     fn browser_request(&self, request: String) -> Option<String>;
+    fn linux_request(&self, request: String) -> Option<String>;
 }
 struct Mobile(Box<dyn MobileBridge>);
 #[cfg(target_os = "android")]
@@ -17,6 +18,9 @@ impl bo_session::WebView for Mobile {
     }
 }
 impl bo_session::Platform for Mobile {
+    fn linux_request(&self, request: String) -> Option<String> {
+        self.0.linux_request(request)
+    }
     fn plan_started(&self, turn_id: &str) -> bool {
         self.0.plan_started(turn_id.into())
     }

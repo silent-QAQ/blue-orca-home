@@ -219,6 +219,7 @@ pub async fn send(
     let mut exchanges: Vec<Value> = Vec::new();
     let mut exchange_cost = 0usize;
     let mut used_ids = HashSet::new();
+    let mut linux_calls = 0usize;
     let mut study = tools::StudySources::default();
     let mut facts_written = false;
     let mut speech_used = false;
@@ -319,7 +320,8 @@ pub async fn send(
             turn.check()?;
             let mut grant = archive::settings(dir, &json!({"op":"get_settings"}))?;
             grant["context_tokens"] = json!(cap);
-            let enabled = agent && grant["permission"] != "off" && options["permission"] != "off";
+            let permitted = matches!(grant["permission"].as_str(), Some("ask" | "full"))
+                && matches!(options["permission"].as_str(), Some("ask" | "full"));
             let mut request = json!({"model":model_name,"messages":messages,"reasoning_compatibility":compatibility});
             apply_reasoning(&mut request, profile, &options);
             if !exchanges.is_empty() {
@@ -329,8 +331,9 @@ pub async fn send(
                 }));
             }
             let mut registry = plugin_tools::Registry::default();
-            if enabled {
-                let mut defs = tools::available(
+            let mut defs = json!([]);
+            if agent && permitted {
+                defs = tools::available(
                     facts_written,
                     recall_enabled && grant["recall_tokens"] != 0,
                     speech_used,
@@ -354,6 +357,14 @@ pub async fn send(
                     .checked_sub(prompt::cost(&defs.to_string()))
                     .ok_or(prompt::CAPACITY)?;
                 registry = plugin_tools::Registry::load(dir, &grant, &mut defs, remaining);
+            }
+            let linux = if permitted && !remote && !scheduled && linux_calls < 8 {
+                linux_tools::Catalog::offer(key, &mut defs, room)
+            } else {
+                linux_tools::Catalog::default()
+            };
+            let enabled = defs.as_array().is_some_and(|items| !items.is_empty());
+            if enabled {
                 request["tools"] = defs;
             }
             // Bind dispatch to the exact tool set sent on this iteration, including
@@ -407,7 +418,7 @@ pub async fn send(
             if let Some(calls) = message["tool_calls"].as_array().filter(|v| !v.is_empty()) {
                 if !enabled {
                     return Err(if !agent && !remote {
-                        "普通聊天不执行工具，请从「Agent 任务」发起。"
+                        "普通聊天未开放工具，请检查 Linux 工具桥接和工具权限。"
                     } else {
                         "本轮未开放工具，模型返回了意外的工具请求"
                     }
@@ -424,6 +435,17 @@ pub async fn send(
                     if !used_ids.insert(call_id.to_owned()) {
                         return Err("模型重复使用工具调用标识，已中止本轮".into());
                     }
+                }
+                linux_calls += calls
+                    .iter()
+                    .filter(|c| {
+                        c["function"]["name"]
+                            .as_str()
+                            .is_some_and(|s| s.starts_with("linux_"))
+                    })
+                    .count();
+                if linux_calls > 8 {
+                    return Err("每轮最多调用八次 Linux 工具".into());
                 }
                 // Reserve a compact receipt per call before starting any side effects.
                 let mut reserve = base_cost;
@@ -474,7 +496,7 @@ pub async fn send(
                         speech_used |= name == "voice_say";
                         check_plan()?;
                         tools::execute(
-                            turn, &ctx, call, &grant, &registry, key, &mut study, scheduled,
+                            turn, &ctx, call, &grant, &registry, &linux, key, &mut study, scheduled,
                         )
                         .await?
                     };

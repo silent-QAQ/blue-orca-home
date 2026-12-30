@@ -26,7 +26,7 @@ import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 
 internal enum class LinuxTab(val label: String) {
-    Terminal("命令行"), QQ("QQ"), SnowLuma("SnowLuma"), Other("其他应用")
+    Terminal("命令行"), Termux("Termux"), Bridge("工具桥接"), QQ("QQ"), SnowLuma("SnowLuma"), Other("其他应用")
 }
 
 /**
@@ -151,6 +151,8 @@ internal fun LinuxEnvironmentPage(workspace: LinuxWorkspace, visible: Boolean) {
         Spacer(Modifier.height(8.dp))
         when (workspace.tab) {
             LinuxTab.Terminal -> TerminalPane(workspace.sessions)
+            LinuxTab.Termux -> TermuxPane()
+            LinuxTab.Bridge -> TermuxBridgePane(visible)
             LinuxTab.QQ -> AppUnavailableCard(
                 "QQ Linux 运行器尚未安装",
                 "接入 Linux QQ 还需要 Linux rootfs、应用安装包和图形显示后端。虚拟屏幕引擎接口会在后续接入。"

@@ -2,6 +2,7 @@ package com.blueorca.home
 
 import android.content.Context
 import android.content.Intent
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageInfo
 import android.content.pm.PackageManager
 import android.os.SystemClock
@@ -23,6 +24,14 @@ internal data class GithubReleaseUpdate(
     val tag: String,
     val versionCode: Long,
     val versionName: String,
+    val size: Long,
+    val sha256: String,
+    val downloadUrl: String,
+)
+
+internal data class GithubApkArtifact(
+    val tag: String,
+    val fileName: String,
     val size: Long,
     val sha256: String,
     val downloadUrl: String,
@@ -89,12 +98,32 @@ internal object GithubUpdate {
     fun parseBuildCode(tag: String): Long? =
         Regex("-build([1-9][0-9]{0,9})$").find(tag)?.groupValues?.get(1)?.toLongOrNull()
 
-    private suspend fun measure(route: Route, update: GithubReleaseUpdate): Long {
-        val count = minOf(update.size, SAMPLE.toLong()).toInt()
+    fun latestTermuxAsset(
+        tag: String,
+        files: List<Pair<String, Long>>,
+        checksums: String,
+        supportedAbis: List<String>,
+    ): GithubApkArtifact {
+        require(tag.matches(Regex("v[0-9A-Za-z._+-]{1,80}"))) { "Termux 发布标签格式不正确" }
+        val names = supportedAbis.filter { it in setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86") }
+            .map { "termux-app_${tag}+github-debug_${it}.apk" } + "termux-app_${tag}+github-debug_universal.apk"
+        val byName = files.toMap()
+        val selected = names.firstNotNullOfOrNull { name -> byName[name]?.takeIf { it in 1..MAX_APK }?.let { name to it } }
+            ?: error("Termux 发布没有适合此设备的 APK")
+        val escaped = Regex.escape(selected.first)
+        val match = Regex("(?m)^([0-9a-fA-F]{64})\\s+\\*?$escaped\\r?$").find(checksums)
+            ?: error("Termux 校验文件中没有匹配此设备的 APK")
+        val encodedName = java.net.URLEncoder.encode(selected.first, "UTF-8").replace("+", "%20")
+        return GithubApkArtifact(tag, selected.first, selected.second, match.groupValues[1].lowercase(),
+            "https://github.com/termux/termux-app/releases/download/$tag/$encodedName")
+    }
+
+    private suspend fun measure(route: Route, url: String, size: Long): Long {
+        val count = minOf(size, SAMPLE.toLong()).toInt()
         val start = SystemClock.elapsedRealtime()
-        val c = open(route.address(update.downloadUrl), update.size, sample = count, deadline = start + PROBE_MS)
+        val c = open(route.address(url), size, sample = count, deadline = start + PROBE_MS)
         try {
-            validateResponse(c, update.size, count)
+            validateResponse(c, size, count)
             val data = ByteArray(count)
             c.inputStream.use { input ->
                 var n = 0
@@ -112,13 +141,12 @@ internal object GithubUpdate {
         } finally { c.disconnect() }
     }
 
-    private suspend fun ranked(update: GithubReleaseUpdate, report: (UpdateState) -> Unit): List<Route> = coroutineScope {
+    private suspend fun ranked(url: String, size: Long, version: String, report: (UpdateState) -> Unit): List<Route> = coroutineScope {
         val done = AtomicInteger()
-        val version = "${update.versionName} · 构建 ${update.versionCode}"
         report(UpdateState("正在测速 0/${routes.size}", version))
         val results = routes.map { route ->
             async(Dispatchers.IO) {
-                val speed = try { measure(route, update) }
+                val speed = try { measure(route, url, size) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { 0L }
                 synchronized(done) { report(UpdateState("正在测速 ${done.incrementAndGet()}/${routes.size}", version)) }
@@ -132,23 +160,33 @@ internal object GithubUpdate {
     suspend fun downloadAndVerify(context: Context, update: GithubReleaseUpdate, accelerate: Boolean,
                                   report: (UpdateState) -> Unit): File {
         require(update.versionCode > currentVersion(context)) { "发布版本没有高于当前版本" }
+        return downloadApk(context, update.downloadUrl, update.size, update.sha256,
+            "${update.versionName} · 构建 ${update.versionCode}", APK_NAME, accelerate, report) {
+            verifyPackage(context, it, update.versionCode)
+        }
+    }
+
+    internal suspend fun downloadApk(context: Context, url: String, size: Long, hash: String,
+                                     version: String, fileName: String, accelerate: Boolean,
+                                     report: (UpdateState) -> Unit, verify: (File) -> Unit): File {
+        require(size in 1..MAX_APK && hash.matches(Regex("[0-9a-f]{64}"))) { "安装包校验信息无效" }
+        require(fileName in setOf(APK_NAME, "termux-app.apk"))
         val dir = File(context.filesDir, "updates").apply { mkdirs() }
-        require(dir.isDirectory && !dir.isSymbolicLinkCompat()) { "更新目录不可用" }
-        val candidates = if (accelerate) ranked(update, report) else listOf(official)
+        require(dir.isDirectory && !dir.isSymbolicLinkCompat()) { "下载目录不可用" }
+        val candidates = if (accelerate) ranked(url, size, version, report) else listOf(official)
         val temp = File.createTempFile("download-", ".part", dir)
-        val version = "${update.versionName} · 构建 ${update.versionCode}"
         try {
             for ((index, route) in candidates.withIndex()) {
                 currentCoroutineContext().ensureActive()
                 val title = if (index == 0) "正在下载 · ${route.name}" else "线路失败，切换至 ${route.name}（${index+1}/${candidates.size}）"
-                val active = UpdateState(title, version, total = update.size)
+                val active = UpdateState(title, version, total = size)
                 report(active)
                 try {
-                    download(route.address(update.downloadUrl), temp, update.size) { bytes, speed ->
+                    download(route.address(url), temp, size) { bytes, speed ->
                         report(active.copy(bytes = bytes, rate = speed))
                     }
-                    report(active.copy(message = "正在校验 SHA-256", bytes = update.size))
-                    require(sha256(temp) == update.sha256) { "APK SHA-256 不匹配" }
+                    report(active.copy(message = "正在校验 SHA-256", bytes = size))
+                    require(sha256(temp) == hash) { "APK SHA-256 不匹配" }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
@@ -156,10 +194,10 @@ internal object GithubUpdate {
                     continue
                 }
                 currentCoroutineContext().ensureActive()
-                report(active.copy(message = "正在核对包名、版本和签名", bytes = update.size))
-                verifyPackage(context, temp, update.versionCode)
+                report(active.copy(message = "正在核对安装包信息", bytes = size))
+                verify(temp)
                 currentCoroutineContext().ensureActive()
-                val apk = File(dir, APK_NAME)
+                val apk = File(dir, fileName)
                 check(temp.renameTo(apk)) { "无法保存已验证的更新包" }
                 return apk
             }
@@ -168,15 +206,19 @@ internal object GithubUpdate {
     }
 
     fun launchInstaller(context: Context, apk: File) {
-        require(context.packageManager.canRequestPackageInstalls()) { "请先允许大肥鱼之家安装本次更新" }
+        if (!context.packageManager.canRequestPackageInstalls()) {
+            context.startActivity(Intent(android.provider.Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                android.net.Uri.parse("package:${context.packageName}")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            return
+        }
         val uri = FileProvider.getUriForFile(context, "${context.packageName}.updates", apk)
-        context.startActivity(Intent(Intent.ACTION_VIEW).apply {
+        try { context.startActivity(Intent(Intent.ACTION_VIEW).apply {
             setDataAndType(uri, "application/vnd.android.package-archive")
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-        })
+        }) } catch (_: ActivityNotFoundException) { error("系统找不到 APK 安装器") }
     }
 
-    private fun readText(url: String, limit: Int): String {
+    internal fun readText(url: String, limit: Int): String {
         val c = open(url, limit.toLong())
         try {
             val bytes = ByteArrayOutputStream()
@@ -212,7 +254,7 @@ internal object GithubUpdate {
                 c.readTimeout = probeTimeout ?: 15000
                 c.setRequestProperty("User-Agent", "Blue-Orca-Home-Android")
                 c.setRequestProperty("Accept-Encoding", "identity")
-                c.setRequestProperty("Accept", if (address == API) "application/vnd.github+json" else "*/*")
+                c.setRequestProperty("Accept", if (url.host == "api.github.com") "application/vnd.github+json" else "*/*")
                 if (head) c.requestMethod = "HEAD"
                 if (sample > 0) c.setRequestProperty("Range", "bytes=0-${sample-1}")
                 val code = c.responseCode

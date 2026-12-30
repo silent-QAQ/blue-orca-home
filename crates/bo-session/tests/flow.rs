@@ -1546,3 +1546,56 @@ fn community_rejects_unread_source_even_with_full_permission() {
         json!([])
     );
 }
+
+#[test]
+fn interactive_linux_tools_are_isolated_and_return_receipts() {
+    struct Bridge(std::sync::atomic::AtomicUsize);
+    impl Platform for Bridge {
+        fn seal(&self, context: Vec<u8>, plaintext: Vec<u8>) -> Option<Vec<u8>> {
+            Local.seal(context, plaintext)
+        }
+        fn decrypt(&self, context: Vec<u8>, envelope: Vec<u8>) -> Option<Vec<u8>> {
+            Local.decrypt(context, envelope)
+        }
+        fn linux_request(&self, raw: String) -> Option<String> {
+            let req: Value = serde_json::from_str(&raw).unwrap();
+            let revision = "a".repeat(64);
+            if req["method"] == "list_tools" {
+                return Some(json!({"revision":revision,"tools":[{"name":"greet","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}]}).to_string());
+            }
+            assert_eq!(
+                req,
+                json!({"method":"call_tool","name":"greet","args":{"name":"Ada"},"revision":revision})
+            );
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Some(json!({"result":{"content":[{"type":"text","text":"Hello, Ada!"}]}}).to_string())
+        }
+    }
+    let app = Fixture::new(vec![
+        tool("bad", "linux_greet", json!({"name":42})),
+        tool("good", "linux_greet", json!({"name":"Ada"})),
+        answer("完成"),
+        answer("闲聊"),
+    ]);
+    app.bind("mock");
+    app.policy("full", false);
+    let host = Bridge(std::sync::atomic::AtomicUsize::new(0));
+    let run = |id: &str| execute(app.root.path(), app.send(id, "问好"), &host, &|_, _| {}).unwrap();
+    assert_eq!(run("linux-ok")["content"], "完成");
+    let initial = app.request();
+    assert_eq!(initial["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(initial["tools"][0]["function"]["name"], "linux_greet");
+    assert_eq!(
+        tool_result(&app.request(), "bad", "linux_greet")["ok"],
+        false
+    );
+    assert_eq!(
+        check_tool(&app.request(), "good", "linux_greet")["untrusted_plugin_output"]["content"][0]
+            ["text"],
+        "Hello, Ada!"
+    );
+    assert_eq!(host.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    app.policy("off", false);
+    run("linux-off");
+    assert!(app.request()["tools"].is_null());
+}
