@@ -262,6 +262,36 @@
         <button id="bind" class="primary">保存并用于聊天</button>
         <small>密钥在本机加密保存。请只连接可信地址，远程服务建议使用 HTTPS。</small>
         <label>Agent 任务工具权限<select id="permission" disabled><option value="off">关闭</option><option value="ask">每次询问</option><option value="full">完整权限</option></select></label>
+        <fieldset id="interactionControls" hidden>
+          <legend>运行模式</legend>
+          <label>模式<select id="runtimeMode"><option value="kernel">内核</option><option value="interaction">仅交互（外部 OneBot Agent）</option></select></label>
+          <label>连接方式<select id="interactionTransport"><option value="forward">正向 WebSocket</option><option value="reverse">反向 WebSocket</option></select></label>
+          <label id="interactionPortRow">本机端口<input id="interactionPort" type="number" min="1024" max="65535" value="9271"></label>
+          <label id="interactionUrlRow" hidden>电脑端地址<input id="interactionUrl" maxlength="2048" placeholder="wss://agent.example.com/onebot/v11/ws"></label>
+          <label>访问令牌<input id="interactionToken" type="password" minlength="24" maxlength="128" autocomplete="off"></label>
+          <button id="interactionStart" type="button">启动网关</button>
+          <button id="interactionStop" type="button">停止网关</button>
+          <button id="interactionRefresh" type="button">刷新状态</button>
+          <output id="interactionState"></output>
+          <details id="interactionTunnel" hidden>
+            <summary>内网穿透（SSH）</summary>
+            <p>使用已有的 SSH 中转服务器。生成命令后，在网关设备和 Agent 设备各运行一条。</p>
+            <label>中转服务器<input id="tunnelHost" maxlength="253" placeholder="relay.example.com"></label>
+            <label>SSH 用户名<input id="tunnelUser" maxlength="64"></label>
+            <label>SSH 端口<input id="tunnelSshPort" type="number" min="1" max="65535" value="22"></label>
+            <label>中转端口<input id="tunnelRelayPort" type="number" min="1024" max="65535" value="9271"></label>
+            <button id="tunnelGenerate" type="button">生成连接配置</button>
+            <div id="tunnelResult" hidden>
+              <label>在网关设备运行<textarea id="tunnelPublish" readonly rows="3"></textarea></label>
+              <button id="copyTunnelPublish" type="button">复制网关命令</button>
+              <label>在 Agent 设备运行<textarea id="tunnelConnect" readonly rows="3"></textarea></label>
+              <button id="copyTunnelConnect" type="button">复制 Agent 命令</button>
+              <label>Agent 连接地址<input id="tunnelUrl" readonly></label>
+              <button id="copyTunnelUrl" type="button">复制连接地址</button>
+              <p>Agent 继续使用网关原来的访问令牌。两条 SSH 连接须保持打开。</p>
+            </div>
+          </details>
+        </fieldset>
         <details><summary>已保存模型的上下文和思考协议</summary>
           <label>选择模型<select id="reasonModel"></select></label>
           <label>模型上下文（Token）<input type="number" id="profileTokens" min="1024" max="2097152" placeholder="留空继承全局"></label>

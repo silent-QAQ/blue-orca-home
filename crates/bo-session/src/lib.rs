@@ -12,6 +12,7 @@ pub mod bilibili;
 mod channels;
 mod conversation;
 mod linux_tools;
+mod onebot;
 mod plugin_tools;
 mod prompt;
 #[cfg(any(windows, target_os = "linux"))]
@@ -23,6 +24,7 @@ pub mod sidecar;
 mod tools;
 mod transfer;
 pub use channels::channel;
+pub use onebot::shutdown as stop_interaction_gateway;
 pub use queue::stop;
 type Reply = Result<Value, String>;
 type Delta<'a> = dyn Fn(&str, &str) + Send + Sync + 'a;
@@ -264,6 +266,12 @@ pub fn start_plugin_worker(dir: &Path) {
                         .unwrap_or_default()
                         .as_millis()
                         .min(i64::MAX as u128) as i64;
+                    let Ok(_mode) = onebot::MODE.try_read() else {
+                        return false;
+                    };
+                    if onebot::interaction(&dir) != Ok(false) {
+                        return false;
+                    }
                     let Ok(leases) = bo_plugin::claim_due_tasks(&dir, now, 30_000, 4) else {
                         return false;
                     };
@@ -285,6 +293,10 @@ pub fn start_plugin_worker(dir: &Path) {
 /// Claim and execute at most one user plan. The caller owns the authenticated
 /// platform key and decides whether the host is currently allowed to run work.
 pub fn run_due_plan(dir: &Path, key: &dyn Platform) -> Result<bool, String> {
+    let _mode = onebot::MODE.try_read().map_err(|_| "运行模式正在切换")?;
+    if onebot::interaction(dir)? {
+        return Ok(false);
+    }
     let Some(plan) = chat::command(dir, &json!({"op":"claim_plan"}))?
         .as_object()
         .cloned()
@@ -329,7 +341,12 @@ pub fn execute(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) ->
         let _guard = try_profile_access().ok_or("数据恢复中，请稍后重试")?;
         let ran = run_due_plan(dir, key)?;
         let state = chat::command(dir, &json!({"op":"has_plans"}))?;
-        Ok(json!({"ran":ran,"has":state["has"],"wait_seconds":state["wait_seconds"]}))
+        let wait = if onebot::interaction(dir)? {
+            json!(60)
+        } else {
+            state["wait_seconds"].clone()
+        };
+        Ok(json!({"ran":ran,"has":state["has"],"wait_seconds":wait}))
     } else {
         dispatch(dir, req, key, delta)
     };
@@ -358,13 +375,29 @@ fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Re
             if bo_channels::command(dir, &json!({"op":"channel_status"}))?["running"] == true {
                 return Err("请先停止渠道".into());
             }
+            onebot::shutdown(dir);
             return bo_storage::backup::command(dir, &req);
         }
         _ => {}
     }
     let _guard = ACCESS.try_read().map_err(|_| "正在恢复数据，请稍后重试")?;
+    let _mode = match op {
+        "send" | "avatar_design" | "diary_retry" => {
+            Some(onebot::MODE.try_read().map_err(|_| "运行模式正在切换")?)
+        }
+        _ => None,
+    };
     match op {
+        "interaction_tunnel" => onebot::tunnel(dir, &req),
+        "interaction_start"
+        | "interaction_reverse_start"
+        | "interaction_stop"
+        | "interaction_status" => onebot::control(dir, &req),
+        "avatar_design" | "diary_retry" if onebot::interaction(dir)? => {
+            Err("仅交互模式不运行内置 Agent".into())
+        }
         "avatar_design" => run(conversation::design(dir, &req, key)),
+        "send" if onebot::interaction(dir)? => run(onebot::send(dir, &req, delta)),
         "send" => run(conversation::send(dir, &req, key, delta, false)),
         "ai_preview" | "ai_import" => ai_config::command(dir, &req, key),
         "remote_models" | "probe" => {
@@ -388,6 +421,16 @@ fn dispatch(dir: &Path, req: Value, key: &dyn Platform, delta: &Delta<'_>) -> Re
                     Ok(json!({"ok":true}))
                 }
             })
+        }
+        "save_settings" if req.get("runtime_mode").is_some() => {
+            let _mode = onebot::MODE
+                .try_write()
+                .map_err(|_| "请先结束正在运行的 Agent 任务，再切换模式")?;
+            let settings = archive::settings(dir, &req)?;
+            if settings["runtime_mode"] == "kernel" {
+                onebot::shutdown(dir);
+            }
+            Ok(settings)
         }
         "save_settings" | "get_settings" => archive::settings(dir, &req),
         "diagnostics" => bo_storage::diagnostics::report(dir),

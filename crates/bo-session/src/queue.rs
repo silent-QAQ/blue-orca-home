@@ -30,6 +30,7 @@ struct State {
     closed: bool,
     cancelled: bool,
     active: bool,
+    no_append: bool,
     parts: Vec<String>,
     count: usize,
     chars: usize,
@@ -127,6 +128,9 @@ pub fn append(dir: &Path, id: &str, text: &str) -> Reply {
         return Err("渠道来信不能从应用内追加".into());
     }
     let mut s = lock(&t.state);
+    if s.no_append {
+        return Err("外部 OneBot Agent 回复期间不支持追加消息".into());
+    }
     if s.closed || s.cancelled {
         return Err("本轮已结束，请重新发送".into());
     }
@@ -181,6 +185,10 @@ pub fn decide(dir: &Path, req: &Value) -> Reply {
     Err("审批已过期".into())
 }
 impl Turn {
+    pub fn disallow_append(&self) {
+        lock(&self.state).no_append = true;
+    }
+
     pub fn check(&self) -> Result<(), String> {
         if lock(&self.state).cancelled {
             Err(CANCEL.into())

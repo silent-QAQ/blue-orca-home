@@ -601,6 +601,9 @@ async fn change_login(
         };
         if let Some(login) = old {
             login.stop_all();
+            if app.local_publish {
+                bo_session::stop_interaction_gateway(&app.dir);
+            }
             channel::stop(&app.dir, &login.vault)?;
         }
         *app.session.lock().map_err(|_| BUSY)? = next;
@@ -679,7 +682,7 @@ async fn command(
 ) -> ApiResult {
     let command: api::Command = decode(&body)?;
     if !command.allowed_on(app.local_publish) {
-        return Err(invalid("请在本机控制台发布"));
+        return Err(invalid("请在本机控制台执行此操作"));
     }
     let dir = app.dir.clone();
     let local_publish = app.local_publish;

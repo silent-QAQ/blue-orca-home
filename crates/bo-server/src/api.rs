@@ -397,6 +397,25 @@ pub enum Command {
         session_id: String,
     },
     GetSettings {},
+    RuntimeMode {
+        runtime_mode: String,
+    },
+    InteractionStart {
+        port: u16,
+        token: String,
+    },
+    InteractionStop {},
+    InteractionReverseStart {
+        url: String,
+        token: String,
+    },
+    InteractionStatus {},
+    InteractionTunnel {
+        host: String,
+        user: String,
+        ssh_port: u16,
+        relay_port: u16,
+    },
     SaveSettings {
         permission: Permission,
     },
@@ -484,7 +503,17 @@ pub(super) fn valid_media_id(id: &str) -> bool {
 
 impl Command {
     pub fn allowed_on(&self, local_publish: bool) -> bool {
-        local_publish || !matches!(self, Self::PublishCommunityDraft { .. })
+        local_publish
+            || !matches!(
+                self,
+                Self::PublishCommunityDraft { .. }
+                    | Self::RuntimeMode { .. }
+                    | Self::InteractionStart { .. }
+                    | Self::InteractionReverseStart { .. }
+                    | Self::InteractionStop { .. }
+                    | Self::InteractionStatus { .. }
+                    | Self::InteractionTunnel { .. }
+            )
     }
 
     pub fn run(
@@ -616,7 +645,9 @@ impl Command {
             }
             Some("media_tts") => request["purpose"] = json!("tts"),
             Some("media_image") => request["purpose"] = json!("image"),
-            Some("diary_settings" | "memory_settings") => request["op"] = json!("save_settings"),
+            Some("diary_settings" | "memory_settings" | "runtime_mode") => {
+                request["op"] = json!("save_settings")
+            }
             Some("plugin_run") => {
                 // Only the rights reviewed for this execution and still granted can reach the guest.
                 let list = execute(json!({"op":"plugin_list"}))?;
@@ -654,7 +685,7 @@ impl Command {
         if settings {
             Ok(
                 json!({"permission":data["permission"],"auto_diary":data["auto_diary"],"revision":data["revision"],
-                "context_tokens":data["context_tokens"],"facts_max_lines":data["facts_max_lines"],"recall_tokens":data["recall_tokens"]}),
+                "context_tokens":data["context_tokens"],"facts_max_lines":data["facts_max_lines"],"recall_tokens":data["recall_tokens"],"runtime_mode":data["runtime_mode"]}),
             )
         } else {
             Ok(data)
@@ -663,10 +694,18 @@ impl Command {
 }
 
 pub fn safe_error(error: &str) -> Failure {
+    if error == "请填写 SSH 用户名和服务器域名或 IPv4 地址" {
+        return "请填写 SSH 用户名和服务器域名或 IPv4 地址";
+    }
+    if error == "请检查 SSH 端口和中转端口" {
+        return "请检查 SSH 端口和中转端口";
+    }
     // Never echo upstream messages, request fields or database errors.
     let message = error.to_ascii_lowercase();
     let has = |words: &[&str]| words.iter().any(|word| message.contains(word));
-    if has(&["ai 配置"]) {
+    if has(&["onebot", "运行模式", "切换模式"]) {
+        "OneBot 或运行模式操作未完成，请检查网关、连接和当前任务"
+    } else if has(&["ai 配置"]) {
         "AI 配置无效或已变化，请检查地址、模型列表并重新导入"
     } else if has(&["取消", "停止", "cancel"]) {
         "已停止生成"

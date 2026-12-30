@@ -44,6 +44,7 @@ pub fn settings(dir: &Path, req: &Value) -> Reply {
     let options = config.as_object_mut().ok_or(DB)?;
     options.entry("facts_max_lines").or_insert(json!(100));
     options.entry("recall_tokens").or_insert(json!(800));
+    options.entry("runtime_mode").or_insert(json!("kernel"));
     if !valid(&config) {
         return Err("运行配置损坏，请检查备份".into());
     }
@@ -60,10 +61,17 @@ pub fn settings(dir: &Path, req: &Value) -> Reply {
             "thinking",
             "facts_max_lines",
             "recall_tokens",
+            "runtime_mode",
         ] {
             if let Some(v) = req.get(k) {
                 config[k] = v.clone();
             }
+        }
+        if !matches!(
+            config["runtime_mode"].as_str(),
+            Some("kernel" | "interaction")
+        ) {
+            return Err("运行模式无效".into());
         }
         if !valid(&config) {
             return Err("请检查工具权限、上下文（1024～2097152）、共享事实行数（0～1000）和召回预算（0～4000）".into());
@@ -75,6 +83,14 @@ pub fn settings(dir: &Path, req: &Value) -> Reply {
     config["revision"] = json!(revision);
     Ok(config)
 }
+pub fn interaction_context(dir: &Path, sid: &str) -> Reply {
+    db(dir)?.query_row(
+        "SELECT p.id,p.revision FROM sessions s JOIN personas p ON p.id=s.current_persona_id WHERE s.id=? AND s.deleted_at IS NULL",
+        [sid],
+        |r| Ok(json!({"persona_id":r.get::<_, String>(0)?,"persona_revision":r.get::<_, i64>(1)?})),
+    ).map_err(|_| "会话不可用".into())
+}
+
 /// Reusable read-only observer for calls that may outlive their approval dialog.
 /// Each statement sees the latest committed settings. Contention fails closed.
 pub struct ToolGrant {

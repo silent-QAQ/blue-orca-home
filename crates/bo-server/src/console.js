@@ -801,9 +801,87 @@ function configure(id = '') {
 for (const id of ['setup','settings']) on(id,'click', async () => {
   configure();
   $('permission').disabled = true;
-  $('permission').value = (await command('get_settings')).permission;
+  const settings = await command('get_settings');
+  $('permission').value = settings.permission;
+  $('runtimeMode').value = settings.runtime_mode;
   $('permission').disabled = false;
+  $('interactionControls').hidden = location.protocol !== 'http:' || location.hostname !== '127.0.0.1';
+  if (!$('interactionControls').hidden) await interactionStatus();
 });
+async function interactionStatus() {
+  const status = await command('interaction_status');
+  if (status.running) {
+    $('interactionTransport').value = status.transport;
+    if (status.transport === 'reverse') $('interactionUrl').value = status.url;
+  }
+  $('interactionTransport').disabled = status.running;
+  interactionFields();
+  $('interactionState').textContent = status.running ? `${status.url} · ${status.connected ? '已连接' : status.transport === 'reverse' ? '正在连接或重试' : '等待 Agent'}` : '网关未启动';
+  $('interactionStart').disabled = status.running || $('runtimeMode').value !== 'interaction';
+  $('interactionStop').disabled = !status.running;
+  $('interactionTunnel').hidden = !status.running || status.transport !== 'forward';
+  if ($('interactionTunnel').dataset.gatewayUrl !== status.url) {
+    $('tunnelResult').hidden = true;
+    $('interactionTunnel').dataset.gatewayUrl = status.url ?? '';
+  }
+}
+function interactionFields() {
+  const reverse = $('interactionTransport').value === 'reverse';
+  $('interactionPortRow').hidden = reverse;
+  $('interactionUrlRow').hidden = !reverse;
+  $('interactionStart').textContent = reverse ? '连接电脑端 Agent' : '启动网关';
+}
+on('interactionTransport', 'change', interactionFields);
+for (const id of ['tunnelHost','tunnelUser','tunnelSshPort','tunnelRelayPort']) {
+  on(id, 'input', () => { $('tunnelResult').hidden = true; });
+}
+for (const [button, field] of [['copyTunnelPublish','tunnelPublish'],['copyTunnelConnect','tunnelConnect'],['copyTunnelUrl','tunnelUrl']]) {
+  on(button, 'click', async () => {
+    try { await navigator.clipboard.writeText($(field).value); notice('已复制'); }
+    catch { $(field).focus(); $(field).select(); notice('已选中，请手动复制'); }
+  });
+}
+on('tunnelGenerate', 'click', async () => {
+  const button = $('tunnelGenerate');
+  const fields = ['tunnelHost','tunnelUser','tunnelSshPort','tunnelRelayPort'].map($);
+  const gateway = $('interactionTunnel').dataset.gatewayUrl;
+  button.disabled = true;
+  fields.forEach(field => { field.disabled = true; });
+  $('tunnelResult').hidden = true;
+  try {
+    const [host,user,ssh,relay] = fields.map(field => field.value);
+    const data = await command('interaction_tunnel', {host,user,ssh_port:Number(ssh),relay_port:Number(relay)});
+    if (gateway !== $('interactionTunnel').dataset.gatewayUrl) return;
+    $('tunnelPublish').value = data.publish;
+    $('tunnelConnect').value = data.connect;
+    $('tunnelUrl').value = data.url;
+    $('tunnelResult').hidden = false;
+  } finally {
+    button.disabled = false;
+    fields.forEach(field => { field.disabled = false; });
+  }
+});
+on('runtimeMode', 'change', async () => {
+  $('runtimeMode').disabled = true;
+  try { await command('runtime_mode', {runtime_mode:$('runtimeMode').value}); }
+  finally {
+    $('runtimeMode').disabled = false;
+    $('runtimeMode').value = (await command('get_settings')).runtime_mode;
+    await interactionStatus();
+  }
+});
+on('interactionStart', 'click', async () => {
+  const token = $('interactionToken').value;
+  $('interactionToken').value = '';
+  if ($('interactionTransport').value === 'reverse') {
+    await command('interaction_reverse_start', {url:$('interactionUrl').value.trim(), token});
+  } else {
+    await command('interaction_start', {port:Number($('interactionPort').value), token});
+  }
+  await interactionStatus();
+});
+on('interactionStop', 'click', async () => { await command('interaction_stop'); await interactionStatus(); });
+on('interactionRefresh', 'click', interactionStatus);
 on('permission','change', async () => {
   const permission = $('permission').value;
   $('permission').disabled = true;

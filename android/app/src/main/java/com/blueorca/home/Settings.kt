@@ -355,12 +355,125 @@ internal fun ConversationSettings(path: String, back: () -> Unit) {
                     enabled = !busy && valid && permissions.any { it.first == permission }, modifier = Modifier.fillMaxWidth()) {
                     Text("保存以上对话设置")
                 }
+                InteractionSettings(path)
                 PeopleSettings(path)
             }
         }
     }
     if (confirm) ChatConfirm("确认完全允许？", "模型可以直接写入当前会话的事实。已开启的 Linux 工具可在聊天和 Agent 中自动执行，结果发送给模型。Wasm 插件仍须逐次确认。",
         "确认开启", { confirm = false }) { confirm = false; update(true) }
+}
+
+@Composable
+private fun InteractionSettings(path: String) {
+    val scope = rememberCoroutineScope()
+    var mode by remember(path) { mutableStateOf("") }
+    var port by remember(path) { mutableStateOf("9271") }
+    var token by remember(path) { mutableStateOf("") }
+    var reverse by remember(path) { mutableStateOf(false) }
+    var reverseUrl by remember(path) { mutableStateOf("") }
+    var status by remember(path) { mutableStateOf(JSONObject()) }
+    var issue by remember(path) { mutableStateOf("") }
+    var busy by remember(path) { mutableStateOf(false) }
+    suspend fun refresh() {
+        mode = JSONObject(orcaCall(path, chatRequest("get_settings"))).string("runtime_mode")
+        status = JSONObject(orcaCall(path, chatRequest("interaction_status")))
+    }
+    fun update(request: JSONObject? = null) {
+        if (busy) return
+        busy = true
+        issue = ""
+        scope.launch {
+            try {
+                if (request != null) orcaCall(path, request)
+                refresh()
+            } catch (e: Exception) { issue = chatError(e) }
+            finally { busy = false }
+        }
+    }
+    LaunchedEffect(path) { update() }
+    Text("运行模式", style = MaterialTheme.typography.titleMedium)
+    Text(if (mode == "interaction") "仅交互：消息由外部 OneBot Agent 回复" else "内核：使用内置 Agent")
+    OutlinedButton(enabled = !busy && mode.isNotEmpty(), onClick = {
+        update(chatRequest("save_settings", "runtime_mode" to if (mode == "interaction") "kernel" else "interaction"))
+    }) { Text(if (mode == "interaction") "切换到内核" else "切换到仅交互") }
+    if (mode == "interaction") {
+        if (status.flag("running")) {
+            Text(status.string("url"))
+            val reverseRunning = status.string("transport") == "reverse"
+            Text(if (status.flag("connected")) "外部 Agent 已连接" else if (reverseRunning) "正在连接电脑端，失败会自动重试" else "等待外部 Agent 连接")
+            OutlinedButton(enabled = !busy, onClick = { update(chatRequest("interaction_stop")) }) { Text("停止网关") }
+            if (!reverseRunning) InteractionTunnelSettings(path, status.string("url"))
+        } else {
+            Row {
+                TextButton(enabled = !busy, onClick = { reverse = false }) { Text(if (!reverse) "✓ 正向 WebSocket" else "正向 WebSocket") }
+                TextButton(enabled = !busy, onClick = { reverse = true }) { Text(if (reverse) "✓ 反向 WebSocket" else "反向 WebSocket") }
+            }
+            if (reverse) {
+                OutlinedTextField(reverseUrl, { reverseUrl = it }, singleLine = true, label = { Text("电脑端 WSS 地址") },
+                    placeholder = { Text("wss://agent.example.com/onebot/v11/ws") })
+            } else {
+                OutlinedTextField(port, { port = it }, singleLine = true, label = { Text("OneBot 本机端口") })
+            }
+            OutlinedTextField(token, { token = it }, singleLine = true, label = { Text("OneBot 访问令牌") },
+                visualTransformation = androidx.compose.ui.text.input.PasswordVisualTransformation())
+            val addressReady = if (reverse) reverseUrl.isNotBlank() else (port.toIntOrNull() ?: 0) in 1024..65535
+            Button(enabled = !busy && addressReady && token.length in 24..128, onClick = {
+                val request = if (reverse) chatRequest("interaction_reverse_start", "url" to reverseUrl.trim(), "token" to token)
+                    else chatRequest("interaction_start", "port" to port.toIntOrNull(), "token" to token)
+                token = ""
+                update(request)
+            }) { Text(if (reverse) "连接电脑端 Agent" else "启动网关") }
+        }
+    }
+    TextButton(enabled = !busy, onClick = { update() }) { Text("刷新运行状态") }
+    if (issue.isNotEmpty()) Text(issue, color = MaterialTheme.colorScheme.error)
+}
+
+@Composable
+private fun InteractionTunnelSettings(path: String, gatewayUrl: String) {
+    val scope = rememberCoroutineScope()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    var expanded by remember(path, gatewayUrl) { mutableStateOf(false) }
+    var host by remember(path) { mutableStateOf("") }
+    var user by remember(path) { mutableStateOf("") }
+    var ssh by remember(path) { mutableStateOf("22") }
+    var relay by remember(path) { mutableStateOf("9271") }
+    var result by remember(path, gatewayUrl) { mutableStateOf<JSONObject?>(null) }
+    var issue by remember(path, gatewayUrl) { mutableStateOf("") }
+    var busy by remember(path, gatewayUrl) { mutableStateOf(false) }
+    fun copy(label: String, value: String) {
+        val clipboard = context.getSystemService(android.content.ClipboardManager::class.java)
+        clipboard?.setPrimaryClip(android.content.ClipData.newPlainText(label, value))
+    }
+    TextButton(onClick = { expanded = !expanded }) { Text("内网穿透（SSH）") }
+    if (expanded) {
+        Text("使用已有的 SSH 中转服务器。在网关设备（如手机上的 Termux）和 Agent 设备各运行一条命令。")
+        OutlinedTextField(host, { host = it; result = null }, enabled = !busy, singleLine = true, label = { Text("中转服务器") })
+        OutlinedTextField(user, { user = it; result = null }, enabled = !busy, singleLine = true, label = { Text("SSH 用户名") })
+        OutlinedTextField(ssh, { ssh = it; result = null }, enabled = !busy, singleLine = true, label = { Text("SSH 端口") })
+        OutlinedTextField(relay, { relay = it; result = null }, enabled = !busy, singleLine = true, label = { Text("中转端口") })
+        Button(enabled = !busy && host.isNotBlank() && user.isNotBlank() && (ssh.toIntOrNull() ?: 0) in 1..65535 && (relay.toIntOrNull() ?: 0) in 1024..65535, onClick = {
+            val request = chatRequest("interaction_tunnel", "host" to host, "user" to user,
+                "ssh_port" to ssh.toIntOrNull(), "relay_port" to relay.toIntOrNull())
+            busy = true
+            issue = ""
+            result = null
+            scope.launch {
+                try { result = JSONObject(orcaCall(path, request)) }
+                catch (e: Exception) { issue = chatError(e) }
+                finally { busy = false }
+            }
+        }) { Text("生成连接配置") }
+        result?.let { data ->
+            TextButton(onClick = { copy("网关设备命令", data.string("publish")) }) { Text("复制网关设备命令") }
+            TextButton(onClick = { copy("Agent 设备命令", data.string("connect")) }) { Text("复制 Agent 设备命令") }
+            Text(data.string("url"))
+            TextButton(onClick = { copy("Agent 连接地址", data.string("url")) }) { Text("复制 Agent 连接地址") }
+            Text("Agent 继续使用网关原来的访问令牌。两条 SSH 连接须保持打开。")
+        }
+        if (issue.isNotEmpty()) Text(issue, color = MaterialTheme.colorScheme.error)
+    }
 }
 
 private data class ToolApproval(

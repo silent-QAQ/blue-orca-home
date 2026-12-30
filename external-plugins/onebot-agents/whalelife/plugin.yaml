@@ -1,0 +1,4 @@
+id: blue-orca-onebot
+name: Blue Orca OneBot
+description: 接收 Blue Orca Home 的对话并通过 WhaleLife 回复
+version: 0.1.0

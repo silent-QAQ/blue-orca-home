@@ -34,6 +34,10 @@ fn bound_speech(dir: &Path) -> Result<String, String> {
 
 fn speech(state: &Arc<Running>, dir: &Path, text: &str) -> Result<String, String> {
     let _read = ACCESS.try_read().map_err(|_| "正在恢复数据")?;
+    let _mode = onebot::MODE.try_read().map_err(|_| "运行模式正在切换")?;
+    if onebot::interaction(dir)? {
+        return Err("仅交互模式不使用渠道语音模型".into());
+    }
     let mut stop = state.stopped.subscribe();
     let model_id = state.speech_model.as_deref().ok_or("未启用语音回复")?;
     if *stop.borrow() || !Arc::ptr_eq(state, &live(dir)?) || bound_speech(dir)? != model_id {
@@ -59,6 +63,10 @@ fn speech(state: &Arc<Running>, dir: &Path, text: &str) -> Result<String, String
 
 fn transcribe(state: &Arc<Running>, dir: &Path, bytes: &[u8]) -> Result<String, String> {
     let _read = ACCESS.try_read().map_err(|_| "正在恢复数据")?;
+    let _mode = onebot::MODE.try_read().map_err(|_| "运行模式正在切换")?;
+    if onebot::interaction(dir)? {
+        return Err("仅交互模式不使用渠道转写模型".into());
+    }
     if !Arc::ptr_eq(state, &live(dir)?) {
         return Err("渠道实例已失效".into());
     }
@@ -130,6 +138,7 @@ fn incoming(
     images: &[String],
 ) -> Result<bo_channels::MediaAnswer, String> {
     let _read = ACCESS.try_read().map_err(|_| "正在恢复数据")?;
+    let _mode = onebot::MODE.try_read().map_err(|_| "运行模式正在切换")?;
     if !Arc::ptr_eq(state, &live(dir)?) {
         return Err("渠道实例已失效".into());
     }
@@ -141,13 +150,17 @@ fn incoming(
         .insert(id.clone());
     let _turn = Inbound(state.clone(), id.clone());
     let req = json!({"op":"send","session_id":origin,"turn_id":id,"text":text,"images":images,"sender_qq":sender.to_string()});
-    let answer = run(conversation::send(
-        dir,
-        &req,
-        state.platform.as_ref(),
-        &|_, _| {},
-        true,
-    ));
+    let answer = if onebot::interaction(dir)? {
+        run(onebot::send_channel(dir, &req))
+    } else {
+        run(conversation::send(
+            dir,
+            &req,
+            state.platform.as_ref(),
+            &|_, _| {},
+            true,
+        ))
+    };
     diagnostics::record(dir, Event::Chat, answer.is_ok());
     if !Arc::ptr_eq(state, &live(dir)?) {
         return Err("渠道已停止".into());
