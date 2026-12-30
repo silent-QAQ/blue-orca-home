@@ -31,7 +31,8 @@ internal data class GithubReleaseUpdate(
 internal object GithubUpdate {
     private const val API = "https://api.github.com/repos/silent-QAQ/blue-orca-home/releases/latest"
     private const val APK_NAME = "blue-orca-home-android.apk"
-    private const val MAX_APK = 160L * 1024 * 1024
+    private const val MAX_APK_MIB = 256L
+    private const val MAX_APK = MAX_APK_MIB * 1024 * 1024
     private const val REPO = "https://github.com/silent-QAQ/blue-orca-home/releases/"
     private const val SAMPLE = 256 * 1024
     private const val PROBE_MS = 5000L
@@ -79,7 +80,7 @@ internal object GithubUpdate {
 
     private fun release(tag: String, size: Long, hash: String, url: String): GithubReleaseUpdate {
         require(url == releaseUrl(tag)) { "发布包地址与 GitHub 版本不匹配" }
-        require(size in 1..MAX_APK) { "APK 大小无效或超过 160 MiB" }
+        require(size in 1..MAX_APK) { "APK 大小无效或超过 $MAX_APK_MIB MiB" }
         require(hash.matches(Regex("[0-9A-Fa-f]{64}"))) { "未收到有效的 SHA-256" }
         return GithubReleaseUpdate(tag, requireNotNull(parseBuildCode(tag)), tag.removePrefix("v").substringBefore("-build"),
             size, hash.lowercase(), url)
