@@ -9,7 +9,13 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
+    <uses-feature android:name="android.hardware.camera.front" android:required="false" />
     <queries>
+        <intent><action android:name="android.intent.action.MAIN" /><category android:name="android.intent.category.LAUNCHER" /></intent>
         <intent><action android:name="android.speech.RecognitionService" /></intent>
         <intent><action android:name="android.intent.action.TTS_SERVICE" /></intent>
     </queries>
@@ -29,6 +35,11 @@
                 android:value="User-enabled floating chat controls, active OneBot connection, scheduled Agent plans or optional background runtime, stoppable via notification" />
         </service>
         <service android:name=".ScreenFrameService" android:exported="false" android:foregroundServiceType="mediaProjection" />
+        <service android:name=".CompanionService" android:exported="false" android:foregroundServiceType="camera" />
+        <activity android:name=".CompanionActivity" android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.companion" android:theme="@style/QuickTheme" />
+        <activity android:name=".AppPickerActivity" android:exported="false" android:excludeFromRecents="true"
+            android:taskAffinity="${applicationId}.picker" android:theme="@style/QuickTheme" />
         <service android:name=".BallVoiceService" android:exported="false" android:foregroundServiceType="microphone" />
         <activity android:name=".VoiceStartActivity" android:exported="false" android:excludeFromRecents="true"
             android:taskAffinity="${applicationId}.voice" android:theme="@style/QuickTheme" />

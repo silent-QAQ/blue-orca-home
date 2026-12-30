@@ -37,6 +37,39 @@ internal class FloatingBall(private val service: Context, private val home: Home
     private val root = RingWindow(service)
     private val caption = VoiceCaption(service, wm)
     private val wave = VoiceWave()
+    private var visitor: FishView? = null
+    private val dismissVisitor = Runnable { hideVisitor() }
+    fun clearReaction() {
+        hideVisitor()
+        if (!active) clearSubtitle()
+    }
+    private fun hideVisitor() {
+        root.removeCallbacks(dismissVisitor)
+        visitor?.let { runCatching { wm.removeViewImmediate(it) } }
+        visitor=null
+    }
+    // A short, touch-through appearance beside the ball when the wallpaper is covered.
+    fun react(duration: Int) {
+        if (!isShown() || expanded || active || home.visible || AvatarBubble.wallpaperVisible ||
+            !prefs.getBoolean("fish_visitor",true)) return
+        if (visitor==null) {
+            val w=minOf(dp(132),metrics.widthPixels/3)
+            val h=w*4/3
+            val placement=WindowManager.LayoutParams(w,h,WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_SECURE,PixelFormat.TRANSLUCENT).apply {
+                gravity=Gravity.TOP or Gravity.LEFT
+                alpha=.76f
+                x=(params.x+(size-w)/2).coerceIn(0,(metrics.widthPixels-w).coerceAtLeast(0))
+                y=if (params.y>h+dp(20)) params.y-h-dp(6) else params.y+size+dp(6)
+            }
+            val view=FishView(service,floating=true) { hideVisitor() }
+            runCatching { wm.addView(view,placement) }.onFailure { return }
+            visitor=view
+        }
+        root.removeCallbacks(dismissVisitor)
+        root.postDelayed(dismissVisitor,duration+450L)
+    }
     private var active = false
     private var listening = false
     private val idleBackground = circle("#D7F4F1")
@@ -95,6 +128,7 @@ internal class FloatingBall(private val service: Context, private val home: Home
                 MotionEvent.ACTION_MOVE -> {
                     val mx = e.rawX - dx; val my = e.rawY - dy
                     if (moved || hypot(mx, my) > slop) {
+                        if (!moved) hideVisitor()
                         moved = true; view.cancelLongPress(); view.isPressed = false
                         x = startX + mx.toInt(); y = startY + my.toInt(); position(size)
                     }
@@ -123,17 +157,25 @@ internal class FloatingBall(private val service: Context, private val home: Home
         refreshIcon()
         layout(false)
         wm.addView(root, params)
+        if (service is OrcaForegroundService) {
+            FishReactions.attach(service,this)
+            root.post { FishReactions.refresh() }
+        }
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
     }
     fun suspendDisplay(hidden: Boolean) {
         if (hidden) {
+            hideVisitor()
             root.finishPress(false)
             if (active) BallVoiceService.stop()
             caption.clear()
         }
         root.visibility = if (hidden) View.INVISIBLE else View.VISIBLE
+        FishReactions.refresh()
     }
     fun close() {
+        FishReactions.detach(this)
+        if (service is OrcaForegroundService) CompanionService.stop()
         suspendDisplay(true)
         prefs.unregisterOnSharedPreferenceChangeListener(prefsListener)
         if (root.parent != null) runCatching { wm.removeViewImmediate(root) }
@@ -153,6 +195,7 @@ internal class FloatingBall(private val service: Context, private val home: Home
     }
     fun voiceState(running: Boolean, recording: Boolean = false) {
         if (expanded) layout(false)
+        if (running) hideVisitor()
         active = running
         listening = recording
         wave.reset()
@@ -189,10 +232,11 @@ internal class FloatingBall(private val service: Context, private val home: Home
         runCatching { service.startActivity(intent) }.onFailure { Toast.makeText(service, "请允许后台弹出界面", Toast.LENGTH_SHORT).show() }
     }
     private fun layout(open: Boolean) {
+        if (open) hideVisitor()
         expanded = open
         root.voiceSlice = -1
         root.removeAllViews()
-        val side = if (open) minOf(dp(248), metrics.widthPixels, metrics.heightPixels - dp(48)).coerceAtLeast(size) else size
+        val side = if (open) minOf(dp(282), metrics.widthPixels, metrics.heightPixels - dp(48)).coerceAtLeast(size) else size
         position(side)
         if (open) {
             val voice = BallMenu.Entry("语音") { subtitle("按住语音键说话，松开发送") }
@@ -204,7 +248,10 @@ internal class FloatingBall(private val service: Context, private val home: Home
                     val next = VoiceLevel.entries[(prefs.voiceLevel().ordinal+1)%VoiceLevel.entries.size]
                     prefs.setVoiceLevel(next)
                     Toast.makeText(service,"壁纸声音 · ${next.title}",Toast.LENGTH_SHORT).show()
-                }) + BallMenu.entries()
+                }, BallMenu.Entry(if (CompanionService.running) "停止陪伴" else "陪伴模式") {
+                    if (CompanionService.running) CompanionService.stop()
+                    else service.startActivity(Intent(service,CompanionActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                }, BallMenu.Entry("应用") { service.showAppPicker() }) + BallMenu.entries()
             root.voiceSlice = items.indexOf(voice)
             val diameter = side / 4
             val r = side * LABEL_RADIUS / 2

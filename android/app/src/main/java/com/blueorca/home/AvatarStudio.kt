@@ -64,6 +64,7 @@ internal fun ClipEditor(id: String, action: FishAction, busy: Boolean, loading: 
     }
     HorizontalDivider()
     Text("动作配音 · ${clips.size}/8",fontWeight=FontWeight.Bold)
+    if (id==DEFAULT_AVATAR && action.builtinCount()>0) Text("未绑定时自动使用内置配音，移除自选配音后恢复。",color=chatMuted)
     Text("每次随机播放一条。选择 30 秒内、8 MiB 以内的音频，或用已绑定的语音模型合成。",color=chatMuted,style=MaterialTheme.typography.bodySmall)
     clips.forEachIndexed { i,clip ->
         Row(verticalAlignment=Alignment.CenterVertically) {

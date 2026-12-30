@@ -20,10 +20,15 @@ internal fun FishAction.supported(params: Set<String>): Boolean {
         "nod" -> has("ParamAngleY", "ParamAngleY2")
         "shake_head" -> has("ParamAngleX", "ParamAngleX2")
         "look_left", "look_right" -> has("ParamAngleX", "ParamAngleX2", "ParamEyeBallX")
-        "tilt", "sway" -> has("ParamAngleZ", "ParamAngleZ2")
+        "tilt" -> has("ParamAngleZ", "ParamAngleZ2")
+        "sway" -> has("ParamAngleZ", "ParamAngleZ2", "ParamBodyAngleZ", "ParamBodyAngleX", "ParamBodyAngleY")
+        "wave", "hop", "dance", "stretch", "bow", "peek", "dizzy", "nap" ->
+            has("ParamBodyAngleZ", "ParamBodyAngleX", "ParamBodyAngleY")
         else -> false
     } && when (face) {
         "none" -> true
+        "joy", "comfort", "shy" -> has("ParamEyeLOpen", "ParamEyeROpen", "ParamMouthForm")
+        "surprise" -> has("ParamMouthOpenY")
         "smile" -> has("ParamMouthForm", "ParamEyeLSmile", "ParamEyeRSmile")
         "wink" -> has("ParamEyeLOpen")
         "puff" -> has("CheekPuff")
@@ -118,6 +123,9 @@ internal class ImportedMotion(dir: File, meta: JSONObject) : AvatarMotion {
         set("ParamBreath", .5f+.5f*sin(seconds*1.6).toFloat())
         set("ParamAngleX", gyro.x+4*sin(seconds*.8).toFloat()); set("ParamAngleY", gyro.y)
         set("ParamEyeBallX", gyro.x/24); set("ParamEyeBallY", gyro.y/20)
+        set("ParamBodyAngleX", gyro.x*.36f + 4*sin(seconds*1.05).toFloat())
+        set("ParamBodyAngleZ", 3*sin(seconds*.86).toFloat())
+        set("ParamBodyAngleY", gyro.y*.3f + 3*sin(seconds*1.6).toFloat())
         idle?.apply(ids,out,seconds%idle.duration,1f)
         action?.let { a ->
             val phase = (seconds-start)*1000/a.duration

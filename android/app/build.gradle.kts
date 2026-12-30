@@ -34,6 +34,7 @@ android {
         versionName = providers.gradleProperty("orcaVersionName").orElse("0.2.0-beta.6").get()
         ndk { abiFilters += abis }
     }
+    androidResources { noCompress += listOf("wav") }
     buildFeatures { compose = true; buildConfig = true }
     defaultConfig { buildConfigField("boolean", "TOWN_PREVIEW", "false") }
     if (townPreview) buildTypes.getByName("debug") {
@@ -147,6 +148,7 @@ dependencies {
     // Google Maven: AndroidX / Compose (Apache-2.0).
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.core:core-ktx")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation(platform("androidx.compose:compose-bom:2025.05.01"))
     implementation("androidx.compose.foundation:foundation")

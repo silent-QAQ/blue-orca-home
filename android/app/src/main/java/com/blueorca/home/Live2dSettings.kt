@@ -110,7 +110,7 @@ internal fun Live2dSettings() {
             Text("触摸互动 · 聊天与动态壁纸", Modifier.weight(1f))
             Switch(touch, { touch = it; prefs.edit().putBoolean("touch", it).apply() })
         }
-        if (touch) Text("轻点头部或身体、双击、长按后松开、左右轻扫。桌面手势由启动器转发。", color = chatMuted)
+        if (touch) Text("轻点头部或身体、双击、长按后松开、左右轻扫。大幅上滑跳跃、下滑鞠躬，点脚跳舞、点尾巴害羞。桌面手势由启动器转发。", color = chatMuted)
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(if (hasGyro) "陀螺仪跟随 · 转动手机试试" else "设备没有陀螺仪", Modifier.weight(1f))
             Switch(gyro && hasGyro, { gyro = it; prefs.edit().putBoolean("gyro", it).apply() }, enabled = hasGyro)
@@ -144,8 +144,21 @@ internal fun ActionLibrary() {
         editor = null
     }
     ChatCard {
+        Text("日常互动", fontWeight = FontWeight.Bold)
+        for ((key,label) in listOf("fish_wake" to "亮屏解锁后挥手问好", "fish_shake" to "连续摇晃时头晕",
+            "fish_power" to "充电和低电量提醒", "fish_idle" to "空闲时随机做动作（无声）", "fish_captions" to "悬浮球显示互动台词",
+            "fish_visitor" to "在其他应用旁短暂显示角色")) {
+            var checked by remember(key) { mutableStateOf(prefs.getBoolean(key,true)) }
+            Row(verticalAlignment=Alignment.CenterVertically) {
+                Text(label, Modifier.weight(1f))
+                Switch(checked,{ checked=it; prefs.edit().putBoolean(key,it).apply() })
+            }
+        }
+        Text("聊天角色、动态壁纸或常驻悬浮球运行时可互动。相机陪伴请从悬浮球开启。",color=chatMuted)
+    }
+    ChatCard {
         Text("动作与表情 · ${actions.size}/$MAX_ACTIONS", fontWeight = FontWeight.Bold)
-        Text("点播放查看效果。已启用的动作也可由聊天模型触发。", color = chatMuted)
+        Text("点播放查看效果。前 32 个启用的动作也可由聊天模型触发。", color = chatMuted)
         Row {
             Button(onClick = { editor = if (id == DEFAULT_AVATAR) FishAction("", "nod", "smile") else FishAction("") }, enabled = actions.size < MAX_ACTIONS) { Text("注册动作") }
             TextButton(onClick = { save(actions + defaults.filter { a -> actions.none { it.id == a.id } }.take(MAX_ACTIONS - actions.size)) }) { Text("补回默认动作") }
@@ -156,6 +169,7 @@ internal fun ActionLibrary() {
                 Column(Modifier.weight(1f)) {
                     Text(a.label(), fontWeight = FontWeight.Bold)
                     Text(if (a.enabled) "${a.duration} ms · ${a.strength}%" else "已停用", color = chatMuted, style = MaterialTheme.typography.bodySmall)
+                    if (id==DEFAULT_AVATAR && a.voices.isEmpty() && a.builtinCount()>0) Text("内置配音 × ${a.builtinCount()}",color=chatMuted,style=MaterialTheme.typography.bodySmall)
                     if (a.voices.isNotEmpty()) Text("随机配音 × ${a.voices.size}", color = chatMuted,style = MaterialTheme.typography.bodySmall)
                 }
                 TextButton(onClick = { prefs.trigger(a.id) }, enabled = a.enabled) { Text("播放") }

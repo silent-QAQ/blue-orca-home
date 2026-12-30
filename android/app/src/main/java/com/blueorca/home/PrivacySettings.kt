@@ -80,6 +80,9 @@ internal fun PrivacySettings(home: HomeRuntime, back: () -> Unit) {
         Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(rememberScrollState()).padding(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             ChatCard {
+                Text("相机陪伴", fontWeight = FontWeight.Bold)
+                Text("仅从悬浮球手动开启。画面只在内存中处理，表情结果仅用于本地互动。无需联网，不生成照片或识别记录。熄屏后自动停止。", color = chatMuted)
+                HorizontalDivider()
                 Text("后台运行", fontWeight = FontWeight.Bold)
                 Text("通知是用户可见的后台服务入口。常驻选项会让服务在没有聊天和渠道任务时继续显示通知，以提高进程存活机会；Android 或厂商仍可停止它。", color = chatMuted)
                 BackgroundTask.entries.filter { it != BackgroundTask.Ball }.forEach { task ->

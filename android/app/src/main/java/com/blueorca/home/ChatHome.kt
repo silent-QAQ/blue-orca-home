@@ -116,7 +116,8 @@ internal fun ColumnScope.Conversation(
     LaunchedEffect(thread.turn) { if (active) list.scrollToItem(0) }
     if (thread.loading) LinearProgressIndicator(Modifier.fillMaxWidth())
     val welcome = thread.history.isEmpty() && !active && thread.ready
-    val prefs = androidx.compose.ui.platform.LocalContext.current.livePrefs()
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val prefs = context.livePrefs()
     BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()
         .then(if (!welcome && visible && !thread.isAgent) Modifier.fishTouch(prefs, requireEnabled = true) else Modifier)
         .background(Brush.radialGradient(listOf(Color(0xFFD9EEEF), Color.Transparent)))) {
@@ -202,8 +203,12 @@ internal fun ColumnScope.Conversation(
                 if (active) TextButton(onClick = thread::stop, enabled = !thread.stopping) {
                     Text(if (thread.stopping) "停止中" else "停止", color = MaterialTheme.colorScheme.error)
                 }
-                Button(onClick = thread::submit, enabled = enabled && thread.ready && !thread.loading && !thread.appending &&
-                    !thread.stopping && (active || model != null) && thread.draft.isNotBlank()) { Text(if (active) "补充" else "发送") }
+                val open = if (!active && !thread.isAgent && thread.images.isEmpty()) context.launchQuery(thread.draft) else null
+                Button(onClick = {
+                    if (open==null) thread.submit()
+                    else { context.showAppPicker(open); thread.draft="" }
+                }, enabled = enabled && thread.ready && !thread.loading && !thread.appending &&
+                    !thread.stopping && (active || model != null || open!=null) && thread.draft.isNotBlank()) { Text(if (active) "补充" else if (open!=null) "打开" else "发送") }
             }
         }
     }

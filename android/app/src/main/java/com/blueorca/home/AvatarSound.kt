@@ -55,11 +55,18 @@ internal object AvatarSound {
             if (event <= nonce || prefs.getLong("action_nonce",0L) != event || prefs.avatarId() != avatar ||
                 SystemClock.elapsedRealtimeNanos()-event !in 0..1_000_000_000L) return@launch
             nonce = event
+            effect(app,action,if (avatar==DEFAULT_AVATAR) fishLine(action.voiceKey()) else null)
+        }
+    }
+    fun effect(app: Context, action: FishAction, line: FishLine?) {
+        scope.launch {
+            val prefs=app.livePrefs()
             effect?.cancel()
             if (conversations.isNotEmpty() || dialogue?.isActive == true || prefs.voiceLevel() != VoiceLevel.All) return@launch
-            val clip = action.voices.randomOrNull() ?: return@launch
+            val clip = action.voices.randomOrNull()
+            if (clip==null && line==null) return@launch
             effect = launch {
-                try { playSpeechFile(app.voiceFile(clip)) }
+                try { if (clip!=null) playSpeechFile(app.voiceFile(clip)) else line?.play(app) }
                 catch (e: CancellationException) { throw e }
                 catch (_: Exception) { android.widget.Toast.makeText(app,"动作配音无法播放，请重新绑定。",android.widget.Toast.LENGTH_SHORT).show() }
             }
@@ -78,9 +85,9 @@ internal object AvatarSound {
             finally { if (dialogue === task) dialogue = null }
         }
     }
-    suspend fun follow(player: MediaPlayer, file: File) = coroutineScope {
+    suspend fun follow(player: MediaPlayer, file: File?, asset: android.content.res.AssetFileDescriptor? = null) = coroutineScope {
         val envelope = Envelope()
-        launch(Dispatchers.IO) { runCatching { envelope.decode(file) } }
+        launch(Dispatchers.IO) { runCatching { envelope.decode(file,asset) } }
         while (isActive && speaking === player) {
             val bin = runCatching { player.currentPosition/40 }.getOrNull() ?: break
             level = envelope.at(bin)
@@ -95,11 +102,12 @@ private class Envelope {
     private val levels = FloatArray(15000)
     @Volatile private var size = 0
     fun at(i: Int) = if (i in 0 until size) levels[i] else -1f
-    suspend fun decode(file: File) {
+    suspend fun decode(file: File?, asset: android.content.res.AssetFileDescriptor?) {
         val source = MediaExtractor()
         var codec: MediaCodec? = null
         try {
-            source.setDataSource(file.path)
+            if (asset==null) source.setDataSource(requireNotNull(file).path)
+            else source.setDataSource(asset.fileDescriptor,asset.startOffset,asset.length)
             val index = (0 until source.trackCount).first { source.getTrackFormat(it).getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true }
             source.selectTrack(index)
             val format = source.getTrackFormat(index)

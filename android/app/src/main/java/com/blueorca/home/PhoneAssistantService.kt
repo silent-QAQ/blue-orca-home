@@ -102,6 +102,18 @@ class PhoneAssistantService : AccessibilityService() {
         }
     }
 
+    internal fun launchApp(component: ComponentName): Boolean {
+        if (connected!==this || controlling || !unlocked() || component.packageName==packageName) return false
+        return runCatching {
+            val intent=Intent.makeMainActivity(component).addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
+            val launcher=Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(component.packageName)
+            check(packageManager.queryIntentActivities(launcher,0).any { it.activityInfo.name==component.className })
+            val info=packageManager.getActivityInfo(component,0)
+            check(info.exported && info.enabled && info.applicationInfo.enabled)
+            startActivity(intent)
+        }.isSuccess
+    }
+
     internal fun authorized() = controlling && connected === this && unlocked() &&
         manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
 

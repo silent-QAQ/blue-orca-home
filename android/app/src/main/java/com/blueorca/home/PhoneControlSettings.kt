@@ -49,6 +49,16 @@ internal fun PhoneControlSettings() {
             }) { Text("打开无障碍设置") }
         } else Text("无障碍服务已连接", color = chatMuted)
         HorizontalDivider()
+        Text("打开应用",fontWeight=FontWeight.Bold)
+        Text("按名称查找桌面应用，重名时手动选择。无需截图或视觉模型。",color=chatMuted)
+        OutlinedButton(onClick={ context.showAppPicker() }) { Text("查找并打开应用") }
+        var commands by remember { mutableStateOf(prefs.getBoolean("open_commands",false)) }
+        Row(verticalAlignment=Alignment.CenterVertically) {
+            Text("用聊天或悬浮球语音说「打开微信」",Modifier.weight(1f))
+            Switch(commands, { commands=it; prefs.edit().putBoolean("open_commands",it).apply() },enabled=service!=null)
+        }
+        Text("开启后，明确的打开指令在手机上处理，不发给聊天模型。语音转写仍按你的输入设置进行。",color=chatMuted)
+        HorizontalDivider()
         Text("手机接管 · 视觉 Agent", fontWeight = FontWeight.Bold)
         if (Build.VERSION.SDK_INT < 30) Text("无障碍截图需要 Android 11 或更高版本。")
         else if (service?.controlling == true) {

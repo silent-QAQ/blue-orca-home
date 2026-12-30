@@ -31,6 +31,8 @@ internal class RingWindow(context: Context) : FrameLayout(context) {
         "M3 3L21 21 M10 5Q17 4 22 12L19 16 M6 7L2 12Q8 21 16 18 M9 10Q7 16 14 15",
         "M3 10V14 M7 6V18 M12 2V22 M17 6V18 M21 10V14",
         "M3 9H7L12 5V19L7 15H3Z M16 9Q19 12 16 15 M19 5Q25 12 19 19",
+        "M12 21L4 13C-2 5 8 0 12 7C16 0 26 5 20 13Z",
+        "M3 3H10V10H3Z M14 3H21V10H14Z M3 14H10V21H3Z M14 14H21V21H14Z",
         "M12 4V20 M4 12H20"
     ).map { PathParser.createPathFromPathData(it) }
     private var pressedSlice = -1

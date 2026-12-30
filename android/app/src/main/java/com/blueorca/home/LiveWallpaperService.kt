@@ -24,6 +24,7 @@ class LiveWallpaperService : WallpaperService() {
         override fun onCreate(surfaceHolder: SurfaceHolder) {
             super.onCreate(surfaceHolder)
             setTouchEventsEnabled(true)
+            if (!isPreview) FishReactions.attach(this@LiveWallpaperService,this)
         }
 
         override fun onTouchEvent(event: MotionEvent) {
@@ -60,6 +61,7 @@ class LiveWallpaperService : WallpaperService() {
         override fun onVisibilityChanged(visible: Boolean) {
             super.onVisibilityChanged(visible)
             AvatarBubble.visibility(this,visible)
+            FishReactions.refresh()
             if (!visible) tracking = false
             renderer?.let { current -> worker.post { current.setVisible(visible) } }
         }
@@ -71,6 +73,7 @@ class LiveWallpaperService : WallpaperService() {
         }
 
         override fun onDestroy() {
+            FishReactions.detach(this)
             AvatarBubble.visibility(this,false)
             renderer?.let { current -> worker.post { current.close() } }
             renderer = null

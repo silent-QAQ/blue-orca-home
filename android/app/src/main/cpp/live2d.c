@@ -18,13 +18,17 @@ typedef struct {
     float *bounds;
     int *order, *params, *colors;
     float width, height, cx, cy;
-    int param_count;
+    int param_count, builtin;
+    signed char *limbs;
+    GLint joint;
+    float pose[4];
 } Fish;
 
 static void destroy(Fish *fish) {
     if (!fish) return;
     if (fish->textures[0]) glDeleteTextures(TEX_COUNT, fish->textures);
     if (fish->patches[0]) glDeleteTextures(8,fish->patches);
+    free(fish->limbs);
     free(fish->bounds);
     if (fish->program) glDeleteProgram(fish->program);
     free(fish->colors);
@@ -47,7 +51,10 @@ static int init_gl(Fish *fish) {
     GLuint program = fish->program = glCreateProgram();
     attach(program, GL_VERTEX_SHADER,
         "attribute vec2 pos, uv; uniform vec2 scale,offset; uniform vec4 uvbox; varying vec2 tex;"
-        "void main(){ gl_Position=vec4((pos-offset)*scale,0.,1.); tex=(vec2(uv.x,1.-uv.y)-uvbox.xy)*uvbox.zw; }");
+        "uniform vec4 joint;"
+        "void main(){ vec2 p=pos-joint.xy;"
+        "vec2 q=mat2(joint.z,joint.w,-joint.w,joint.z)*p+joint.xy;"
+        "gl_Position=vec4((q-offset)*scale,0.,1.); tex=(vec2(uv.x,1.-uv.y)-uvbox.xy)*uvbox.zw; }");
     attach(program, GL_FRAGMENT_SHADER,
         "precision mediump float; varying vec2 tex; uniform sampler2D atlas;"
         "uniform float opacity; uniform bool masking; uniform vec4 dye;"
@@ -64,6 +71,7 @@ static int init_gl(Fish *fish) {
     glGetProgramiv(program, GL_LINK_STATUS, &linked);
     if (!linked) return 0;
     glUseProgram(program);
+    fish->joint = glGetUniformLocation(program, "joint");
     fish->scale = glGetUniformLocation(program, "scale");
     fish->offset = glGetUniformLocation(program, "offset");
     fish->dye = glGetUniformLocation(program, "dye");
@@ -147,7 +155,21 @@ JNIEXPORT jlong JNICALL JNI(create)(JNIEnv *env, jobject self, jbyteArray data, 
     if (!fish) return 0;
     csmModel *m=fish->model;
     int count=csmGetDrawableCount(m);
-    if (builtin) { fish->width=1.02f; fish->height=1.26f; fish->cx=fish->cy=0; }
+    if (builtin) {
+        fish->builtin=1;
+        fish->width=1.06f; fish->height=1.38f; fish->cx=0; fish->cy=.05f;
+        fish->limbs=calloc(count, sizeof(*fish->limbs));
+        if (!fish->limbs) goto fail;
+        for (int i=0;i<count;i++) {
+            const char *id=csmGetDrawableIds(m)[i];
+            if (strncmp(id,"ArtMesh",7)) continue;
+            int k=atoi(id+7);
+            // Rotate sleeve, forearm and hand together around the shoulder.
+            if (k>=85 && k<=87) fish->limbs[i]=-1;
+            if (k>=88 && k<=90) fish->limbs[i]=1;
+            if (k==67 || k==68) fish->limbs[i]=k==67 ? -2 : 2;
+        }
+    }
     fish->order = calloc(count, sizeof(int));
     fish->colors = calloc(count, sizeof(int));
     fish->bounds = calloc(count,4*sizeof(float));
@@ -237,6 +259,15 @@ static void mesh(Fish *fish, int i) {
         glBindTexture(GL_TEXTURE_2D, fish->textures[csmGetDrawableTextureIndices(m)[i]]);
         glUniform4f(fish->uvbox,0,0,1,1);
     }
+    if (fish->builtin) {
+        int limb=fish->limbs[i];
+        if (limb) {
+            int leg=abs(limb)==2;
+            float side=limb<0 ? -1.f : 1.f;
+            float a=side*fish->pose[leg ? 2 : (limb>0)];
+            glUniform4f(fish->joint,side*(leg?.047f:.078f),leg?-.30f:.018f,cosf(a),sinf(a));
+        } else glUniform4f(fish->joint,0,0,1,0);
+    }
     glUniform4f(fish->dye, ((c>>16)&255)/255.f, ((c>>8)&255)/255.f, (c&255)/255.f, c>>24);
     glUniform1f(fish->opacity, csmGetDrawableOpacities(m)[i]);
     glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, csmGetDrawableVertexPositions(m)[i]);
@@ -254,8 +285,10 @@ JNIEXPORT jboolean JNICALL JNI(draw)(JNIEnv *env, jobject self, jlong handle, ji
     float *params = csmGetParameterValues(m);
     for (int i = 0; i < fish->param_count; i++) {
         int j=fish->params[i];
-        if (j>=0) params[j]=isfinite(v[i]) ? v[i] : csmGetParameterDefaultValues(m)[j];
+        if (j>=0) params[j]=isfinite(v[i]) ? fmaxf(csmGetParameterMinimumValues(m)[j],
+            fminf(v[i],csmGetParameterMaximumValues(m)[j])) : csmGetParameterDefaultValues(m)[j];
     }
+    if (fish->builtin && fish->param_count>=4) memcpy(fish->pose,v+fish->param_count-4,sizeof fish->pose);
     (*env)->ReleaseFloatArrayElements(env, values, v, JNI_ABORT);
     csmResetDrawableDynamicFlags(m);
     csmUpdateModel(m);
@@ -268,7 +301,8 @@ JNIEXPORT jboolean JNICALL JNI(draw)(JNIEnv *env, jobject self, jlong handle, ji
     glUseProgram(fish->program);
     // Fit the visible idle silhouette (symmetric margins for turning and breathing).
     float unit = fminf(w / fish->width, (h-top) / fish->height);
-    glUniform2f(fish->offset,fish->cx,fish->cy+top/(2.f*unit));
+    glUniform4f(fish->joint,0,0,1,0);
+    glUniform2f(fish->offset,fish->cx,fish->cy+top/(2.f*unit)-fish->pose[3]);
     glUniform2f(fish->scale, 2 * unit / w, 2 * unit / h);
     int previous = -1;
     for (int k = 0; k < count; k++) {

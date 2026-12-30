@@ -233,6 +233,9 @@ class QuickChatActivity : ComponentActivity() {
         val bytes = ScreenFrame.bytes
         val available = thread != null && thread.ready && thread.turn == null && !thread.loading && !importing
         fun send(message: String, image: String? = null): Boolean {
+            if (image==null) launchQuery(message)?.let {
+                showAppPicker(it); finish(); return true
+            }
             if (thread == null || thread !== home.thread || thread.turn != null || !thread.ready || thread.loading ||
                 thread.stopping || thread.appending || thread.draft.isNotBlank() || thread.images.isNotEmpty()) {
                 issue = "当前会话有草稿或正在处理消息，请先回到应用处理。"
@@ -299,7 +302,8 @@ class QuickChatActivity : ComponentActivity() {
                             }.padding(horizontal = 8.dp, vertical = 14.dp),
                                 color = if (canPress) MaterialTheme.colorScheme.primary else chatMuted)
                         }
-                        Button(enabled = available && voiceMode.isEmpty() && (text.isNotBlank() || bytes != null), onClick = {
+                        val launchOnly = bytes==null && launchQuery(text)!=null
+                        Button(enabled = (available || launchOnly) && voiceMode.isEmpty() && (text.isNotBlank() || bytes != null), onClick = {
                             if (bytes == null) { if (send(text)) text = "" }
                             else if (thread != null) scope.launch {
                                 importing = true
@@ -312,7 +316,7 @@ class QuickChatActivity : ComponentActivity() {
                                     }
                                 } catch (e: Exception) { issue = chatError(e) } finally { importing = false }
                             }
-                        }) { Text(if (bytes == null) "发送" else "发送截图") }
+                        }) { Text(if (launchOnly) "打开" else if (bytes == null) "发送" else "发送截图") }
                     }
                 }
             }

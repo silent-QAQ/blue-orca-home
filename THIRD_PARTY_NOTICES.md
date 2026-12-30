@@ -164,3 +164,9 @@ SnowLuma 2.4.2：本地 `SnowLuma-main` 的 Core 增加原生管理模式；Andr
 MPL-2.0 为文件级弱著佐权许可，上述 `MPL-2.0` 分组组件（UniFFI、cssparser、selectors 等）按各自版本
 在 crates.io 公开源码（https://crates.io/crates/<名称>/<版本>），许可全文见 https://mozilla.org/MPL/2.0/ 。
 对这些组件源文件所做的修改（如有）须按 MPL-2.0 提供；本项目自有代码不受 MPL-2.0 传染。
+
+## Android 本地陪伴与语音
+
+- [OpenCV Zoo](https://github.com/opencv/opencv_zoo/tree/48b10fa505aeb51fbd127fc60a5c660040e823b7/models) 的 YuNet `face_detection_yunet_2026may.onnx`（MIT，Copyright 2020 Shiqi Yu）与 Progressive Teacher / MobileFaceNet `facial_expression_recognition_mobilefacenet_2022july.onnx`（Apache-2.0，Copyright 2022 Shenzhen Institute of Artificial Intelligence and Robotics for Society），原始权重分别保存为 `assets/companion/yunet.onnx` 和 `fer.onnx`。许可随包置于同目录。五点对齐参考上游 `facial_fer_model.py`，Android 端使用 Kotlin 实现。
+- [ONNX Runtime Android 1.22.0](https://github.com/microsoft/onnxruntime/tree/v1.22.0)，MIT，Copyright Microsoft Corporation。仅使用 CPU 本地推理，许可见 `assets/companion/ORT-LICENSE.txt`。
+- `assets/live2d/voice` 中的中文短句在开发时使用 [MeloTTS](https://github.com/myshell-ai/MeloTTS)（MIT，Copyright 2024 MyShell.ai）的 [sherpa-onnx 转换版](https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models) 本地合成，已转为 24 kHz 单声道 PCM。随包提供 `MeloTTS-LICENSE.txt`；不包含合成模型或参考录音。

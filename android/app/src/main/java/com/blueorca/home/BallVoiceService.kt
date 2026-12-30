@@ -144,15 +144,14 @@ class BallVoiceService : Service() {
         AvatarSound.beginConversation(conversationJob)
         try {
             view.subtitle("准备语音…", 2000)
-            val thread = conversation()
-            owner = thread
-            checkSession(thread)
+            val commands = livePrefs().getBoolean("open_commands",false) && PhoneAssistantService.connected!=null
+            if (!commands) { owner=conversation(); checkSession(checkNotNull(owner)) }
             val target = if (mode == SpeechMode.Online) onlineTarget(view) else null
             check(press?.held != false) { "准备完成，请重新按住说话。" }
             if (free) offline?.prepare(applicationContext)
             var first = true
             do {
-                checkSession(thread)
+                owner?.let(::checkSession)
                 check(Settings.canDrawOverlays(this) && canNotify() &&
                     getSystemService(KeyguardManager::class.java)?.isKeyguardLocked == false) { "语音已结束。" }
                 if (first) { view.clearSubtitle(); first = false }
@@ -174,6 +173,11 @@ class BallVoiceService : Service() {
                 currentCoroutineContext().ensureActive()
                 view.voiceState(true)
                 check(text.isNotEmpty()) { "没有听清，请再试一次。" }
+                launchQuery(text)?.let { name ->
+                    showAppPicker(name)
+                    return
+                }
+                val thread = owner ?: conversation().also { owner=it }
                 checkSession(thread)
                 view.subtitle(text, paginate = true)
                 thread.draft = text

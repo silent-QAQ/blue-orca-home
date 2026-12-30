@@ -17,6 +17,7 @@ class OrcaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
         OffscreenBrowser.app = this
+        if (android.os.Build.VERSION.SDK_INT < 28 || Application.getProcessName() == packageName) livePrefs().upgradeFishMoves()
     }
     internal val home by lazy { HomeRuntime(this) }
 }
@@ -188,7 +189,7 @@ internal class HomeRuntime(private val app: Application) {
             syncService()
             if (!active && exiting) forgetConversation()
         }, avatarActions = { if (livePrefs.getBoolean("enabled", true) || AvatarBubble.wallpaperVisible)
-            livePrefs.actions().filter { it.enabled }.map { it.id } else emptyList() },
+            livePrefs.actions().filter { it.enabled }.take(32).map { it.id } else emptyList() },
             onAvatarAction = { action -> livePrefs.trigger(action) },
             onReply = { if (livePrefs.getBoolean("bubble",true)) AvatarBubble.show(it) }
         ).also { it.load() }
@@ -288,6 +289,7 @@ internal class HomeRuntime(private val app: Application) {
         plansStopped = true
         stopPlanMonitor()
         BallVoiceService.stop()
+        CompanionService.stop()
         PhoneAssistantService.connected?.stopControl()
         hideBall()
         agentThread?.stop()

@@ -51,7 +51,7 @@ internal fun FishBackground(modifier: Modifier, dimmed: Boolean, preview: Boolea
 }
 
 // A TextureView participates in Compose clipping and z-order. It owns no touch handlers.
-private class FishView(context: Context, private val failed: () -> Unit) :
+internal class FishView(context: Context, private val floating: Boolean = false, private val failed: () -> Unit) :
     TextureView(context), TextureView.SurfaceTextureListener {
     private lateinit var worker: Handler
     private lateinit var renderer: FishRenderer
@@ -62,10 +62,25 @@ private class FishView(context: Context, private val failed: () -> Unit) :
         surfaceTextureListener = this
     }
 
+    override fun onWindowVisibilityChanged(visibility: Int) {
+        super.onWindowVisibilityChanged(visibility)
+        if (!floating && visibility==VISIBLE && isAttachedToWindow) {
+            FishReactions.attach(context,this)
+            FishReactions.refresh()
+        } else FishReactions.detach(this)
+    }
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (!floating && windowVisibility==VISIBLE) FishReactions.attach(context,this)
+    }
+    override fun onDetachedFromWindow() {
+        FishReactions.detach(this)
+        super.onDetachedFromWindow()
+    }
     override fun onSurfaceTextureAvailable(surface: SurfaceTexture, w: Int, h: Int) {
         val thread = HandlerThread("Dafeiyu-GL").apply { start() }
         worker = Handler(thread.looper)
-        renderer = FishRenderer(context, worker) {
+        renderer = FishRenderer(context, worker, floating=floating) {
             post { if (surfaceTexture === surface) failed() }
         }
         val current = renderer
@@ -133,8 +148,26 @@ internal class IdleMotion(assets: AssetManager) : AvatarMotion {
         val eye = (abs(seconds % 4.6 - 3.2) / 0.13).coerceAtMost(1.0).toFloat()
         values[tracks.size] = eye
         values[tracks.size + 1] = eye
+        // Counter-rotate the torso and delay the hair, hem and tail tips.
+        val turn = sin(seconds*.93).toFloat()
+        val roll = sin(seconds*1.13+.4).toFloat()
+        fun put(id: String, value: Float) { values[ids.indexOf(id)] = value }
+        put("ParamBodyAngleX", 6*turn + gyro.x*.42f)
+        put("ParamBodyAngleXX", 4*turn + gyro.x*.25f)
+        put("ParamBodyAngleY3", 4*roll + gyro.y*.36f)
+        put("ParamBodyAngleZ", -4*roll - gyro.x*.18f)
+        put("ParamBodyAngleZ2", 5*turn)
+        put("@leftArm", .05f+.065f*roll); put("@rightArm", .05f-.065f*roll)
+        put("@stride", .02f*turn); put("@lift", .006f*roll)
+        put("Param", 2*turn); put("Param2", 2*roll); put("Param3", 1.6f*turn)
+        put("Param4", 2*roll); put("Param5", -2*roll)
+        put("Param49", 2.5f*roll); put("Param62", -2.5f*roll)
+        repeat(4) { j ->
+            put("Param${76+j}", 2.1f*sin(seconds*1.13-j*.4).toFloat())
+            put("Param${84+j}", 2.3f*sin(seconds*1.32-j*.36).toFloat())
+        }
         // A short phase lag from the base to the tip of the tail.
-        repeat(4) { i -> values[tracks.size + 2 + i] = .16f * sin(seconds * 1.6 - i * .45).toFloat() }
+        repeat(4) { i -> values[tracks.size + 2 + i] = .31f * sin(seconds * 1.6 - i * .45).toFloat() }
         values[ids.indexOf("ParamAngleX2")] += gyro.x
         values[ids.indexOf("ParamAngleY2")] += gyro.y
         values[ids.indexOf("ParamEyeBallX")] = gyro.x / 24
@@ -148,7 +181,7 @@ internal class IdleMotion(assets: AssetManager) : AvatarMotion {
 }
 
 internal class FishRenderer(
-    private val app: Context, private val worker: Handler, private val wallpaper: Boolean = false, private val failed: () -> Unit
+    private val app: Context, private val worker: Handler, private val wallpaper: Boolean = false, private val floating: Boolean = false, private val failed: () -> Unit
 ) : Runnable {
     private val assets = app.assets
     private val gyro = FishGyro(app.getSystemService(android.hardware.SensorManager::class.java), worker)
@@ -168,6 +201,7 @@ internal class FishRenderer(
     private var bowl = false
     private var lips = intArrayOf()
     private lateinit var prefs: android.content.SharedPreferences
+    private var lastReaction = -1L
     private var lastActionNonce = 0L
     private var visible = true
 
@@ -282,7 +316,7 @@ internal class FishRenderer(
             dress(handle, colors.keys.toTypedArray(),colors.values.toIntArray())
         }
         val next = prefs.getLong("background_revision", 0)
-        if (revision != next) {
+        if (!floating && revision != next) {
             revision = next
             try { layer.load(prefs.getString("background_path", null).orEmpty(), visible) }
             catch (_: Exception) { backgroundError() }
@@ -297,13 +331,19 @@ internal class FishRenderer(
             motion.setAction(action, now / 1000.0)
             if (action != null) AvatarSound.trigger(app.applicationContext,action,nonce,modelId)
         }
+        val event = FishReactions.latest
+        if (event!=null && event.time!=lastReaction && event.avatar==modelId) {
+            lastReaction=event.time
+            val age=SystemClock.elapsedRealtime()-event.time
+            if (age in 0L until event.action.duration.toLong()) motion.setAction(event.action,(now-age)/1000.0)
+        }
         val values = motion.sample(now / 1000.0, gyro)
         if (bowl) values[motion.ids.indexOf("Param89")] = 1f
         val mouth = AvatarSound.mouth()
         if (mouth >= 0f) for (i in lips) values[i] = mouth
         try { layer.draw(width, height, prefs.getBoolean("flip_x", false), prefs.getBoolean("flip_y", false)) }
         catch (_: RuntimeException) { backgroundError() }
-        val top = try { bubble.prepare(width,height,modelId==DEFAULT_AVATAR) }
+        val top = if (floating) 0 else try { bubble.prepare(width,height,modelId==DEFAULT_AVATAR) }
             catch (_: RuntimeException) { bubble.close(); AvatarBubble.current.value = null; 0 }
             catch (_: OutOfMemoryError) { bubble.close(); AvatarBubble.current.value = null; 0 }
         val drawn = draw(handle, width, height, values, top)

@@ -76,7 +76,7 @@ private suspend fun playVoice(path: String, id: String) {
     playSpeechFile(File(path, media.getString("id")))
 }
 
-internal suspend fun playSpeechFile(file: File) = coroutineScope {
+internal suspend fun playSpeechFile(file: File?, asset: android.content.res.AssetFileDescriptor? = null) = coroutineScope {
     val player = MediaPlayer()
     val finished = CompletableDeferred<Boolean>()
     var tracking: Job? = null
@@ -89,10 +89,11 @@ internal suspend fun playSpeechFile(file: File) = coroutineScope {
             if (!finished.isCompleted && isActive) runCatching {
                 it.start()
                 AvatarSound.start(it)
-                tracking = launch { AvatarSound.follow(player,file) }
+                tracking = launch { AvatarSound.follow(player,file,asset) }
             }.onFailure { finished.complete(false) }
         }
-        player.setDataSource(file.absolutePath)
+        if (asset==null) player.setDataSource(requireNotNull(file).absolutePath)
+        else player.setDataSource(asset.fileDescriptor,asset.startOffset,asset.length)
         player.prepareAsync()
         check(withTimeoutOrNull(600_000) { finished.await() } == true) { "语音播放失败，请检查音频格式。" }
     } finally {
