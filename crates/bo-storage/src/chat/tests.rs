@@ -970,3 +970,150 @@ fn daily_memory_excludes_explicit_work_turns_but_keeps_original_history() {
     assert!(history.to_string().contains("帮我调试代码"));
     assert!(history.to_string().contains("帮我写一份周报"));
 }
+
+#[test]
+fn owner_private_chat_recalls_both_ways_without_merging_history() {
+    let root = setup();
+    let dir = root.path();
+    let app = default_session(dir);
+    let private = "onebot:1:private:123";
+    let group = "onebot:1:group:123";
+    let stranger = "onebot:1:private:456";
+    let second = "onebot:2:private:123";
+    for sid in [group, stranger, second] {
+        crate::archive::channel_session(dir, sid).unwrap();
+    }
+    let mut cfg = json!({"op":"save_people","revision":0,"enabled":true,"owner":{"qq":"123","address":"私人资料"},"share_owner":true,"qq_allowlist":[],"owner_chat_memory":true});
+    command(dir, &cfg).unwrap();
+    command(dir, &turn(&app, "a", "以后叫我小鹿。海岛旅行带草帽。")).unwrap();
+    command(dir, &turn(&app, "b", "帮我写代码处理海岛订单")).unwrap();
+    command(
+        dir,
+        &turn(&app, "c", "[定时计划，非用户实时发言] 海岛定时通知"),
+    )
+    .unwrap();
+    let (id, turn_id, _) = delivery::receive(
+        dir,
+        delivery::Incoming {
+            source: private,
+            sender: 123,
+            external_id: 1,
+            digest: &[3; 32],
+            text: "以后叫我小满。海岛旅行带相机。",
+            managed: true,
+        },
+    )
+    .unwrap()
+    .unwrap();
+    let mut request = json!({"op":"context","session_id":private,"external":true,"sender_qq":"123","query":"海岛旅行","current_turn":turn_id});
+    let inbound = command(dir, &request).unwrap();
+    assert_eq!(inbound["identity"]["interaction"], json!(["称呼：小鹿"]));
+    assert!(
+        inbound["identity"]["owner_memories"]
+            .to_string()
+            .contains("草帽")
+    );
+    assert_eq!(inbound["history"], json!([]));
+    for hidden in ["订单", "定时通知", "私人资料", "相机", "隐藏推理"] {
+        assert!(!inbound.to_string().contains(hidden));
+    }
+    assert!(delivery::sending(dir, id, false).unwrap());
+    delivery::finish(dir, id, "sent", "确认", Some("海岛助手回复"), None).unwrap();
+    let app_request = json!({"op":"context","session_id":app,"query":"海岛旅行"});
+    let local = command(dir, &app_request).unwrap();
+    assert_eq!(local["identity"]["interaction"], json!(["称呼：小满"]));
+    assert!(
+        local["identity"]["owner_memories"]
+            .to_string()
+            .contains("相机")
+    );
+    assert!(!local["history"].to_string().contains("相机"));
+    assert!(!local.to_string().contains("海岛助手回复"));
+    request["current_turn"] = json!("next");
+    request["session_id"] = json!(second);
+    let across = command(dir, &request).unwrap()["identity"].to_string();
+    assert!(across.contains("相机") && across.contains("草帽"));
+    for (sid, sender) in [
+        (group, "123"),
+        (stranger, "456"),
+        (stranger, "123"),
+        (private, "456"),
+    ] {
+        request["session_id"] = json!(sid);
+        request["sender_qq"] = json!(sender);
+        let result = command(dir, &request).unwrap();
+        assert!(result["identity"]["owner_memories"].is_null());
+        assert!(!result.to_string().contains("草帽"));
+    }
+    for (key, value) in [
+        ("owner_chat_memory", json!(false)),
+        ("owner_chat_memory", json!(true)),
+        ("owner", json!({"qq":"456"})),
+        ("owner", json!({"qq":"123"})),
+        ("qq_paused", json!(true)),
+    ] {
+        cfg[key] = value;
+        cfg["revision"] = command(dir, &cfg).unwrap()["revision"].clone();
+        let ctx = command(dir, &app_request).unwrap();
+        let linked = cfg["owner_chat_memory"] == true
+            && cfg["owner"]["qq"] == "123"
+            && cfg["qq_paused"] != true;
+        assert_eq!(ctx["identity"].to_string().contains("相机"), linked);
+    }
+}
+
+#[test]
+fn owner_memory_rechecks_visibility_policy_and_persona() {
+    let root = setup();
+    let dir = root.path();
+    let app = default_session(dir);
+    let sid = "onebot:1:private:123";
+    let group = "onebot:1:group:123";
+    let db = crate::open(dir).unwrap();
+    let mut cfg = json!({"op":"save_people","revision":0,"enabled":true,"owner":{"qq":"123"},"share_owner":false,"qq_allowlist":[]});
+    db.execute(
+        "INSERT OR REPLACE INTO app_settings(key,value) VALUES('people_memory',?)",
+        [cfg.to_string()],
+    )
+    .unwrap();
+    assert_eq!(
+        command(dir, &json!({"op":"get_people"})).unwrap()["owner_chat_memory"],
+        false
+    );
+    cfg["owner_chat_memory"] = json!(true);
+    command(dir, &cfg).unwrap();
+    for (source, id, body) in [
+        (sid, "qq", "海岛私聊"),
+        (group, "group", "海岛群聊"),
+        (sid, "hidden", "海岛隐藏"),
+        (sid, "old", "海岛旧版"),
+    ] {
+        crate::archive::channel_session(dir, source).unwrap();
+        let mut msg = turn(source, id, body);
+        msg["sender_qq"] = json!("123");
+        command(dir, &msg).unwrap();
+    }
+    db.execute_batch("UPDATE messages SET excluded=1 WHERE turn_id='hidden'; UPDATE messages SET persona_revision='999' WHERE turn_id='old';").unwrap();
+    let query = json!({"op":"context","session_id":app,"query":"海岛"});
+    let get = |req: &Value| command(dir, req).unwrap()["identity"]["owner_memories"].clone();
+    let found = get(&query);
+    assert_eq!(found.as_array().unwrap().len(), 1);
+    assert!(found.to_string().contains("海岛私聊"));
+    for (key, value) in [
+        ("scheduled", json!(true)),
+        ("recall_tokens", json!(0)),
+        ("external", json!(true)),
+    ] {
+        let mut limited = query.clone();
+        limited[key] = value;
+        assert!(get(&limited).is_null());
+    }
+    command(dir, &json!({"op":"trash","session_id":sid})).unwrap();
+    assert_eq!(get(&query), json!([]));
+    command(dir, &json!({"op":"restore","session_id":sid})).unwrap();
+    assert_eq!(get(&query), found);
+    cfg["revision"] = json!(1);
+    cfg["qq_allowlist"] = json!(["456"]);
+    command(dir, &cfg).unwrap();
+    assert!(get(&query).is_null());
+}

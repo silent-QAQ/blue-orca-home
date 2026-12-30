@@ -192,6 +192,19 @@ impl Input<'_> {
                 notes.push(note);
             }
         }
+        if identity["owner"] == true {
+            for note in rows(&identity["owner_memories"])
+                .iter()
+                .filter_map(Value::as_str)
+            {
+                let n = cost(note) + 2;
+                if n <= daily_budget {
+                    daily_budget -= n;
+                    left -= n;
+                    notes.push(note.to_owned());
+                }
+            }
+        }
         // Source excerpts share the retrieval allowance, after explicit recall.
         if !self.channel {
             for note in rows(&ctx["study_notes"]).iter().filter_map(Value::as_str) {
@@ -350,6 +363,31 @@ impl Input<'_> {
 #[cfg(test)]
 mod memory_tests {
     use super::*;
+
+    #[test]
+    fn owner_excerpts_require_owner_and_fit_remaining_recall_budget() {
+        let mut ctx = json!({"prompt":"助手","recall_budget":100,"identity":{"owner":true,"owner_memories":["主人私聊片段"]}});
+        let build = |ctx: &Value| {
+            Input {
+                ctx,
+                text: "旅行",
+                images: &[],
+                timestamp: "2026-12-26",
+                channel: true,
+                budget: 2048,
+            }
+            .assemble()
+            .unwrap()
+            .0[1]["content"]
+                .to_string()
+        };
+        assert!(build(&ctx).contains("主人私聊片段"));
+        ctx["identity"]["owner"] = json!(false);
+        assert!(!build(&ctx).contains("主人私聊片段"));
+        ctx["identity"]["owner"] = json!(true);
+        ctx["recall_budget"] = json!(0);
+        assert!(!build(&ctx).contains("主人私聊片段"));
+    }
 
     #[test]
     fn relationship_respects_recall_budget_and_distinct_days() {

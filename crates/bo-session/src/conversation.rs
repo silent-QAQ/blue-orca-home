@@ -248,7 +248,7 @@ pub async fn send(
         let mut ctx = chat::command(
             dir,
             &json!({"op":"context","session_id":sid,"query":text,
-            "total_tokens":cap,"limit":(cap / 12).clamp(100,32768),"external":remote,"sender_qq":sender,"current_turn":id,
+            "total_tokens":cap,"limit":(cap / 12).clamp(100,32768),"external":remote,"scheduled":scheduled,"sender_qq":sender,"current_turn":id,
             "facts_max_lines":options["facts_max_lines"],"recall_tokens":options["recall_tokens"]}),
         )?;
         if channel && let Ok(collection) = chat::stickers::list(dir) {

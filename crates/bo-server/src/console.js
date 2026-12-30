@@ -1190,7 +1190,7 @@ on('savePeople','click',async () => {
   const qq_allowlist=[...new Set($('rememberQQ').value.split(/[,，、\s]+/).filter(Boolean))];
   if (qq_allowlist.some(id=>!(/^[1-9]\d*$/).test(id))) throw Error('请用逗号分隔 QQ 号');
   await command('save_people',{owner,qq_allowlist,qq_paused:$('pauseQQ').checked,qq_transient:$('transientQQ').checked,
-    enabled:$('autoPeople').checked,share_owner:$('shareOwner').checked,revision:peopleRevision});
+    owner_chat_memory:$('ownerChatMemory').checked,enabled:$('autoPeople').checked,share_owner:$('shareOwner').checked,revision:peopleRevision});
   await loadDiary(); notice('已保存人物设置');
 });
 async function loadDiary() {
@@ -1206,6 +1206,7 @@ async function loadDiary() {
   for (const key of Object.keys(ownerFields)) $('owner_'+key).value=cfg.owner[key] || '';
   $('rememberQQ').value=cfg.qq_allowlist.join(', ');
   $('pauseQQ').checked=cfg.qq_paused; $('transientQQ').checked=cfg.qq_transient;
+  $('ownerChatMemory').checked=cfg.owner_chat_memory;
   $('autoPeople').checked=cfg.enabled; $('shareOwner').checked=cfg.share_owner; $('people').disabled=false;
   $('dailyRows').replaceChildren(...daily.map(d=>{
     const refs=make('details');

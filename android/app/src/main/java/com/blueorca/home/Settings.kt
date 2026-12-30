@@ -473,6 +473,7 @@ private fun PeopleSettings(path: String) {
     var revision by remember(path) { mutableStateOf<Long?>(null) }
     var enabled by remember { mutableStateOf(true) }
     var share by remember { mutableStateOf(false) }
+    var ownerChat by remember(path) { mutableStateOf(false) }
     var pauseQQ by remember(path) { mutableStateOf(false) }
     var transientQQ by remember(path) { mutableStateOf(false) }
     var allow by remember { mutableStateOf("") }
@@ -485,13 +486,14 @@ private fun PeopleSettings(path: String) {
             try {
                 val ids = allow.split(Regex("[,，、\\s]+")).filter { it.isNotBlank() }.distinct()
                 val req = if (save) chatRequest("save_people", "owner" to JSONObject(values.mapValues { it.value.trim() }),
-                    "qq_paused" to pauseQQ, "qq_transient" to transientQQ,
+                    "owner_chat_memory" to ownerChat, "qq_paused" to pauseQQ, "qq_transient" to transientQQ,
                     "qq_allowlist" to JSONArray(ids), "share_owner" to share, "enabled" to enabled, "revision" to revision)
                     else chatRequest("get_people")
                 val cfg = JSONObject(orcaCall(path, req))
                 revision = cfg.getLong("revision")
                 enabled = cfg.getBoolean("enabled")
                 share = cfg.getBoolean("share_owner")
+                ownerChat = cfg.getBoolean("owner_chat_memory")
                 pauseQQ = cfg.getBoolean("qq_paused")
                 transientQQ = cfg.getBoolean("qq_transient")
                 val list = cfg.getJSONArray("qq_allowlist")
@@ -527,6 +529,11 @@ private fun PeopleSettings(path: String) {
                 OutlinedTextField(values[key].orEmpty(), { values[key] = it; status = "" }, Modifier.fillMaxWidth(),
                     enabled = !busy, singleLine = true, label = { Text(label) })
             }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text("主人私聊记忆互通", Modifier.weight(1f))
+                Switch(ownerChat, { ownerChat = it; status = "" }, enabled = !busy)
+            }
+            Text("同一数据库中，应用对话和已绑定的主人 QQ 私聊可互相回忆称呼、回复偏好和相关聊天片段。仅限同一人格版本，群聊不参与。需开启本地自动总结和召回，且主人 QQ 未被暂停或排除。", color = chatMuted)
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text("应用内对话时将以上资料发给模型", Modifier.weight(1f))
                 Switch(share, { share = it; status = "" }, enabled = !busy)

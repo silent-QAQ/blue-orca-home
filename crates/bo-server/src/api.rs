@@ -184,6 +184,8 @@ pub enum Command {
     SavePeople {
         owner: BTreeMap<String, String>,
         share_owner: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        owner_chat_memory: Option<bool>,
         enabled: bool,
         qq_allowlist: Vec<String>,
         revision: i64,

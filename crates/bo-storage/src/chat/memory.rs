@@ -19,6 +19,7 @@ fn validate(db: &Connection, cfg: &Value) -> ChatResult<()> {
     let owner = cfg["owner"].as_object().ok_or(BAD)?;
     if owner.keys().any(|k| !FIELDS.contains(&k.as_str()))
         || !cfg["share_owner"].is_boolean()
+        || !cfg["owner_chat_memory"].is_boolean()
         || !cfg["enabled"].is_boolean()
         || !cfg["qq_transient"].is_boolean()
         || !cfg["qq_paused"].is_boolean()
@@ -81,6 +82,10 @@ fn policy(db: &Connection) -> ChatResult<Value> {
                 .insert(key.into(), json!(false));
         }
     }
+    // Existing QQ bindings predate permission to recall app chats in private messages.
+    if cfg.get("owner_chat_memory").is_none() {
+        cfg["owner_chat_memory"] = json!(!cfg["owner"]["qq"].as_str().is_some_and(valid_id));
+    }
     validate(db, &cfg)?;
     Ok(cfg)
 }
@@ -107,6 +112,7 @@ pub(crate) fn restore(db: &Connection, raw: Option<&str>, rollback: bool) -> Opt
         }
         cfg["owner"] = json!({});
         cfg["share_owner"] = json!(false);
+        cfg["owner_chat_memory"] = json!(false);
         validate(db, &cfg).ok()?;
         if !rollback {
             let local = next["qq_allowlist"].as_array()?;
@@ -148,6 +154,7 @@ pub(super) fn settings(db: &Connection, req: &Value) -> ChatResult<Value> {
         return Err(Input("人物设置已变更，请刷新"));
     }
     let next = json!({"owner":req["owner"],"share_owner":req["share_owner"],"enabled":req["enabled"],
+        "owner_chat_memory":req.get("owner_chat_memory").unwrap_or(&old["owner_chat_memory"]),
         "qq_transient":req.get("qq_transient").unwrap_or(&old["qq_transient"]),
         "qq_paused":req.get("qq_paused").unwrap_or(&old["qq_paused"]),
         "qq_allowlist":req["qq_allowlist"],"revision":old["revision"].as_i64().and_then(|n|n.checked_add(1)).ok_or(BAD)?});
@@ -187,12 +194,16 @@ fn person<'a>(sid: &'a str, sender: Option<&'a str>, cfg: &Value, origin: &str) 
     if !sid.starts_with("onebot:") && origin != "qq" {
         return Some("app");
     }
-    if cfg["qq_paused"] == true {
-        return None;
-    }
     let id = sender
         .or_else(|| sid.split_once(":private:").map(|(_, v)| v))
         .filter(|id| valid_id(id))?;
+    allowed_qq(cfg, id)
+}
+
+fn allowed_qq<'a>(cfg: &Value, id: &'a str) -> Option<&'a str> {
+    if cfg["qq_paused"] == true {
+        return None;
+    }
     let allowed = cfg["qq_allowlist"].as_array()?;
     (allowed.is_empty() || allowed.iter().any(|v| v == id)).then_some(id)
 }
@@ -511,35 +522,141 @@ pub fn group_topic(dir: &Path, sid: &str, sender: u64, question: &str) -> bool {
     check().unwrap_or(false)
 }
 
-// Derive from attributable statements so a removed source cannot leave a stale profile.
-fn interaction(
+// A group sender may be the owner without the audience being private.
+fn owner_peer<'a>(sid: &str, cfg: &'a Value, req: &Value) -> Option<&'a str> {
+    let qq = cfg["owner"]["qq"].as_str().filter(|v| valid_id(v))?;
+    if cfg["owner_chat_memory"] != true
+        || req["scheduled"] == true
+        || req["total_tokens"] == 0
+        || allowed_qq(cfg, qq).is_none()
+    {
+        return None;
+    }
+    let local = req["external"] != true && req["sender_qq"].is_null() && !sid.contains(':');
+    let private = req["sender_qq"] == qq && owner_private(sid, qq);
+    (local || private).then_some(qq)
+}
+
+fn owner_private(sid: &str, qq: &str) -> bool {
+    sid.strip_prefix("onebot:")
+        .and_then(|s| s.split_once(":private:"))
+        .is_some_and(|(bot, peer)| valid_id(bot) && peer == qq)
+}
+
+struct Statement {
+    text: String,
+    channel: bool,
+    other: bool,
+    day: String,
+}
+
+// Only read eligible user statements; never merge session histories or their sequence numbers.
+fn statements(
     db: &Connection,
     s: &Session<'_>,
     who: &str,
     current: Option<&str>,
-) -> ChatResult<Vec<String>> {
-    let mut stmt = db.prepare(
-        "SELECT substr(m.text,1,512) FROM messages m JOIN memory_sources x ON x.message_id=m.id
-         WHERE m.session_id=?1 AND x.session_id=?1 AND x.persona=?2 AND x.person=?3
-         AND m.persona_revision=CAST(?4 AS TEXT) AND m.role='user' AND m.type='message'
-         AND m.transient=0 AND m.excluded=0 AND m.memory_origin!='unknown'
-         AND m.turn_id IS NOT NULL AND m.turn_id IS NOT ?5
-         AND m.text NOT LIKE '[定时计划，非用户实时发言]%'
-         ORDER BY m.seq DESC LIMIT 256",
-    )?;
+    peer: Option<&str>,
+) -> ChatResult<Vec<Statement>> {
+    let scope = if peer.is_some() {
+        "m.memory_origin='native' AND (
+            (x.person='app' AND m.sender IS NULL AND instr(m.session_id,':')=0) OR
+            (x.person=?4 AND m.sender=?4 AND m.session_id GLOB 'onebot:*:private:' || ?4))
+         ORDER BY m.rowid DESC"
+    } else {
+        "m.session_id=?4 AND x.person=?5 ORDER BY m.seq DESC"
+    };
+    let mut stmt = db.prepare(&format!(
+        "SELECT substr(m.text,1,512),m.session_id,x.day FROM messages m
+         JOIN memory_sources x ON x.message_id=m.id AND x.session_id=m.session_id
+         JOIN sessions src ON src.id=m.session_id AND src.deleted_at IS NULL
+         WHERE x.persona=?1 AND m.persona_id=?1 AND m.persona_revision=CAST(?2 AS TEXT)
+         AND m.role='user' AND m.type='message' AND m.transient=0 AND m.excluded=0
+         AND m.memory_origin!='unknown' AND m.turn_id IS NOT NULL AND m.turn_id IS NOT ?3
+         AND m.text NOT LIKE '[定时计划，非用户实时发言]%' AND {scope} LIMIT 256"
+    ))?;
+    let mut rows = if let Some(qq) = peer {
+        stmt.query(params![s.persona, s.revision, current, qq])?
+    } else {
+        stmt.query(params![s.persona, s.revision, current, s.id, who])?
+    };
+    let mut result = Vec::new();
+    while let Some(row) = rows.next()? {
+        let sid = string(row, 1)?;
+        let channel = sid.starts_with("onebot:");
+        if channel && peer.is_some_and(|qq| !owner_private(&sid, qq)) {
+            continue;
+        }
+        result.push(Statement {
+            text: string(row, 0)?,
+            channel,
+            other: sid != s.id,
+            day: string(row, 2)?,
+        });
+    }
+    Ok(result)
+}
+
+fn owner_memories(sources: &[Statement], req: &Value) -> ChatResult<Vec<String>> {
+    let query = req["query"].as_str().unwrap_or_default();
+    let terms = retrieval::image_terms(query);
+    let mut budget = number(req, "recall_tokens", 800, 0, 4000)?
+        .min(number(req, "total_tokens", 12000, 0, i64::MAX)? / 3) as usize;
+    if terms.is_empty() || budget == 0 {
+        return Ok(Vec::new());
+    }
+    let mut ranked = Vec::new();
+    for source in sources.iter().filter(|row| row.other) {
+        let text = extract(&source.text, 256);
+        let lower = text.to_ascii_lowercase();
+        let hits = terms
+            .iter()
+            .filter(|term| lower.contains(term.as_str()))
+            .count();
+        if hits > 0 && !text.contains("[[") && !work_request(&text) {
+            ranked.push((hits, source, retrieval::snippet(&text, &terms)));
+        }
+    }
+    ranked.sort_by_key(|(hits, _, _)| std::cmp::Reverse(*hits));
+    let mut seen = std::collections::HashSet::new();
+    let mut memories = Vec::new();
+    for (_, source, text) in ranked {
+        if !seen.insert(text.clone()) {
+            continue;
+        }
+        let origin = if source.channel {
+            "QQ 私聊"
+        } else {
+            "应用对话"
+        };
+        let note = format!(
+            "[主人在{origin}的发言 · {}，仅供参考，以最新更正为准] {text}",
+            source.day
+        );
+        let cost = retrieval::token_cost(&note) + 6;
+        if cost <= budget {
+            budget -= cost;
+            memories.push(note);
+            if memories.len() == 3 {
+                break;
+            }
+        }
+    }
+    Ok(memories)
+}
+
+fn interaction(sources: &[Statement]) -> Vec<String> {
     let mut name = None;
     let mut length = None;
     let mut order = None;
     let mut detail = Feedback::default();
     let mut examples = Feedback::default();
     let mut example_setting = None;
-    for row in stmt.query_map(params![s.id, s.persona, who, s.revision, current], |r| {
-        string(r, 0)
-    })? {
-        let text = row?;
+    for source in sources {
+        let text = &source.text;
         // Normalize only the standalone OneBot transcript envelope, including
         // the old space separator. The archive and attribution stay untouched.
-        let text = if s.id.starts_with("onebot:") {
+        let text = if source.channel {
             let trimmed = text.trim();
             match trimmed.strip_prefix("[语音]") {
                 Some(tail) => {
@@ -625,7 +742,7 @@ fn interaction(
             }
         }
     }
-    Ok([
+    [
         name,
         length.map(String::from).or_else(|| detail.preference()),
         order.map(String::from),
@@ -636,7 +753,7 @@ fn interaction(
     .into_iter()
     .flatten()
     .filter(|s| !s.is_empty())
-    .collect())
+    .collect()
 }
 
 // Recompute from visible pairs: a failed send, a hidden answer or a policy
@@ -836,8 +953,12 @@ pub(super) fn context(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResu
         if cfg["enabled"] == true && req["recall_tokens"] != 0 {
             if local || (s.id.starts_with("onebot:") && sender == Some(who)) {
                 result["describe_images"] = json!(true);
-                result["interaction"] =
-                    json!(interaction(db, s, who, req["current_turn"].as_str())?);
+                let peer = owner_peer(s.id, &cfg, req);
+                let sources = statements(db, s, who, req["current_turn"].as_str(), peer)?;
+                result["interaction"] = json!(interaction(&sources));
+                if peer.is_some() {
+                    result["owner_memories"] = json!(owner_memories(&sources, req)?);
+                }
                 result["relationship"] = relationship(db, s, who, req["current_turn"].as_str())?;
                 if let Some(note) = image_memory(db, s, who, req)? {
                     result["image_memory"] = json!(note);

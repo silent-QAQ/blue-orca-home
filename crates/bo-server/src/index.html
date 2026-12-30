@@ -149,8 +149,10 @@
         <label><input type="checkbox" id="pauseQQ">暂停全部 QQ 人物记忆与历史召回</label>
         <label><input type="checkbox" id="transientQQ">名单外的新消息仅用于本轮，不保存对话原文</label>
         <small>仅本轮使用文字回复，关闭时名单外仅存档。暂停 QQ 记忆期间，所有 QQ 都按名单外处理。已有存档不会被删除。</small>
-        <small>应用内直接对话默认为主人，单独保留。外部聊天按发送者 QQ 识别主人，不附带主人资料。</small>
+        <small>应用内直接对话默认为主人。外部聊天按发送者 QQ 识别主人，不附带主人资料。</small>
         <div id="ownerFields"></div>
+        <label><input type="checkbox" id="ownerChatMemory">主人私聊记忆互通</label>
+        <small>同一数据库中，应用对话和已绑定的主人 QQ 私聊可互相回忆称呼、回复偏好和相关聊天片段。仅限同一人格版本，群聊不参与。需开启本地自动总结和召回，且主人 QQ 未被暂停或排除。</small>
         <label><input type="checkbox" id="shareOwner">在应用内对话时将以上资料发给模型</label>
         <button type="button" id="savePeople">保存人物设置</button>
       </fieldset>
