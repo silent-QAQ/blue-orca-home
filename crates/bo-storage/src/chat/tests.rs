@@ -984,7 +984,7 @@ fn owner_private_chat_recalls_both_ways_without_merging_history() {
         crate::archive::channel_session(dir, sid).unwrap();
     }
     let mut cfg = json!({"op":"save_people","revision":0,"enabled":true,"owner":{"qq":"123","address":"私人资料"},"share_owner":true,"qq_allowlist":[],"owner_chat_memory":true});
-    command(dir, &cfg).unwrap();
+    cfg["revision"] = command(dir, &cfg).unwrap()["revision"].clone();
     command(dir, &turn(&app, "a", "以后叫我小鹿。海岛旅行带草帽。")).unwrap();
     command(dir, &turn(&app, "b", "帮我写代码处理海岛订单")).unwrap();
     command(
