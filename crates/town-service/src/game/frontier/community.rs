@@ -24,11 +24,7 @@ pub(super) async fn admin(state: State<Game>, h: HeaderMap) -> Reply {
     read(state, h, Path("admin".into())).await
 }
 
-pub(super) async fn admin_action(
-    state: State<Game>,
-    h: HeaderMap,
-    input: Json<Action>,
-) -> Reply {
+pub(super) async fn admin_action(state: State<Game>, h: HeaderMap, input: Json<Action>) -> Reply {
     if !input.kind.starts_with("admin.") {
         return Err(invalid("此入口仅支持管理操作"));
     }
@@ -244,19 +240,23 @@ pub(super) async fn apply(tx: &Transaction<'_>, p: &Player, a: Action) -> Result
             }
             let answer = match &task {
                 Task::Configure { setting, value } if setting == "bounty_cap" => {
-                    let over = tx.query_one(
-                        "SELECT EXISTS(SELECT FROM frontier_commissions
+                    let over = tx
+                        .query_one(
+                            "SELECT EXISTS(SELECT FROM frontier_commissions
                             WHERE status='open' AND fee>$1::int)
                          OR EXISTS(SELECT FROM frontier_commissions
                             WHERE status='running'
                             GROUP BY worker,(finishes_at AT TIME ZONE 'Asia/Shanghai')::date
                             HAVING sum(fee)+bounty_earned(worker,min(finishes_at))>$1::int)",
-                        &[value],
-                    ).await.map_err(busy)?.get::<_,bool>(0);
+                            &[value],
+                        )
+                        .await
+                        .map_err(busy)?
+                        .get::<_, bool>(0);
                     if over {
                         return Err(conflict("INCOME_RESERVED", "代工委托已占用更高的收入额度"));
                     }
-                    shared::write(tx,&p.id,&key,task,row.get(2)).await?
+                    shared::write(tx, &p.id, &key, task, row.get(2)).await?
                 }
                 Task::Configure { setting, value }
                     if matches!(

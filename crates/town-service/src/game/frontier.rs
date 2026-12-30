@@ -322,7 +322,9 @@ async fn execute(g: &Game, p: Player, mut intent: Intent) -> Reply {
     let version = lock_identity(&tx, &p.id).await?;
     let saved = lookup(&tx, &p.id, key, Some(&digest)).await;
     if let (Intent::Action(a), Ok(None)) = (&intent, &saved)
-        && (a.kind.starts_with("bounty.") || a.kind.starts_with("commission.") || community::handles(a))
+        && (a.kind.starts_with("bounty.")
+            || a.kind.starts_with("commission.")
+            || community::handles(a))
     {
         tx.execute("SELECT pg_advisory_xact_lock(63690124)", &[])
             .await
@@ -542,7 +544,10 @@ async fn state(State(g): State<Game>, h: HeaderMap) -> Reply {
     market::describe(&tx, &p.id, &mut data, row.get(6)).await?;
     canvas::describe(&mut data);
     if let Some(actions) = data["allowed_actions"].as_array_mut() {
-        actions.retain(|a| a.as_str().is_some_and(|kind| control::require_scope(&p, kind).is_ok()));
+        actions.retain(|a| {
+            a.as_str()
+                .is_some_and(|kind| control::require_scope(&p, kind).is_ok())
+        });
     }
     tx.commit().await.map_err(busy)?;
     Ok(Json(data))

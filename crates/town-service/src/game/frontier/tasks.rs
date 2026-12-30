@@ -259,7 +259,10 @@ async fn event_head(game: &Game, owner: &str) -> Option<i64> {
     db.query_one(
         "SELECT coalesce((SELECT cursor_id FROM frontier_event_heads WHERE owner=$1),0)",
         &[&owner],
-    ).await.ok().map(|row| row.get(0))
+    )
+    .await
+    .ok()
+    .map(|row| row.get(0))
 }
 
 async fn stream(mut socket: axum::extract::ws::WebSocket, game: Game) {

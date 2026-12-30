@@ -1,4 +1,4 @@
-use axum::{http::header::CONTENT_TYPE, response::Html, routing::get, Router};
+use axum::{Router, http::header::CONTENT_TYPE, response::Html, routing::get};
 
 pub(super) fn routes() -> Router<super::Game> {
     Router::new()

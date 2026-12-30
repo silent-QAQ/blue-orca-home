@@ -68,7 +68,9 @@ async fn history(game: Game, headers: HeaderMap, page: Page, messages: bool) -> 
     } else {
         0
     };
-    Ok(Json(json!({"items":items,"next_before":next,"unread":unread})))
+    Ok(Json(
+        json!({"items":items,"next_before":next,"unread":unread}),
+    ))
 }
 
 pub(super) async fn read(tx: &Transaction<'_>, owner: &str, args: Value) -> Result<Value> {
@@ -124,11 +126,15 @@ pub(super) async fn events(
         .ok_or_else(|| conflict("NOT_JOINED", "请先进入世界"))?;
     let head: i64 = row.get(0);
     let items: Value = row.get(1);
-    let reset = cursor.after.is_none_or(|n| n < (head - 1024).max(0) || n > head);
+    let reset = cursor
+        .after
+        .is_none_or(|n| n < (head - 1024).max(0) || n > head);
     let next = items
         .as_array()
         .and_then(|a| a.last())
         .and_then(|item| item["cursor_id"].as_i64())
         .unwrap_or(head);
-    Ok(Json(json!({"items":items,"cursor":next,"has_more":next<head,"reset":reset})))
+    Ok(Json(
+        json!({"items":items,"cursor":next,"has_more":next<head,"reset":reset}),
+    ))
 }

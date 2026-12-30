@@ -229,7 +229,8 @@ pub(super) async fn upload(State(g): State<Game>, h: HeaderMap, body: Bytes) -> 
         let mut db = g.pool.get().await.map_err(busy)?;
         let tx = db.transaction().await.map_err(busy)?;
         lock_profile(&tx, &p.id).await?;
-        let epoch = h.get("x-control-epoch")
+        let epoch = h
+            .get("x-control-epoch")
             .and_then(|v| v.to_str().ok())
             .and_then(|s| s.parse::<i64>().ok());
         super::control::authorize_lease(&tx, &p, epoch).await?;

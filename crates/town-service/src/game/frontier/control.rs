@@ -160,9 +160,8 @@ pub(super) async fn authorize(
     if action.kind.starts_with("control.") {
         let permitted = match action.kind.as_str() {
             "control.renew" => player.actor_kind == "agent",
-            "control.grant" | "control.pause" | "control.take" | "control.revoke" | "control.suggest" => {
-                player.actor_kind == "human"
-            }
+            "control.grant" | "control.pause" | "control.take" | "control.revoke"
+            | "control.suggest" => player.actor_kind == "human",
             _ => return Err(invalid("未知控制操作")),
         };
         if !permitted {
@@ -223,14 +222,26 @@ pub(super) async fn authorize_lease(
 }
 
 pub(super) async fn apply(tx: &Transaction<'_>, player: &Player, action: Action) -> Result<Value> {
-    if matches!(action.kind.as_str(), "control.pause" | "control.revoke" | "control.take")
-        && tx.query_opt("SELECT resident FROM resident_control WHERE resident=$1 AND mode='agent'",
-            &[&player.id]).await.map_err(busy)?.is_some()
+    if matches!(
+        action.kind.as_str(),
+        "control.pause" | "control.revoke" | "control.take"
+    ) && tx
+        .query_opt(
+            "SELECT resident FROM resident_control WHERE resident=$1 AND mode='agent'",
+            &[&player.id],
+        )
+        .await
+        .map_err(busy)?
+        .is_some()
     {
         // execute() settled completed work before dispatching this transition.
         super::work::cancel(tx, &player.id).await?;
-        tx.execute("UPDATE players SET revision=revision+1 WHERE id=$1", &[&player.id])
-            .await.map_err(busy)?;
+        tx.execute(
+            "UPDATE players SET revision=revision+1 WHERE id=$1",
+            &[&player.id],
+        )
+        .await
+        .map_err(busy)?;
     }
     match action.kind.as_str() {
         "control.grant" => {
@@ -280,12 +291,18 @@ pub(super) async fn apply(tx: &Transaction<'_>, player: &Player, action: Action)
             }))
         }
         "control.suggest" => {
-            let request: Suggestion = serde_json::from_value(action.args)
-                .map_err(|_| invalid("请指定建议目标"))?;
-            if !matches!(request.goal.as_str(), "auto" | "home" | "farm" | "earn" | "rest") {
+            let request: Suggestion =
+                serde_json::from_value(action.args).map_err(|_| invalid("请指定建议目标"))?;
+            if !matches!(
+                request.goal.as_str(),
+                "auto" | "home" | "farm" | "earn" | "rest"
+            ) {
                 return Err(invalid("建议目标应为 auto、home、farm、earn 或 rest"));
             }
-            let client = player.active_agent_client_id.as_deref().ok_or_else(control_lost)?;
+            let client = player
+                .active_agent_client_id
+                .as_deref()
+                .ok_or_else(control_lost)?;
             let row = tx.query_opt(
                 "UPDATE resident_control SET suggestion_id=nextval('frontier_suggestion_ids'),
                     suggestion_goal=$3,suggestion_decision='pending',agent_reason='',updated_at=clock_timestamp()
@@ -302,7 +319,9 @@ pub(super) async fn apply(tx: &Transaction<'_>, player: &Player, action: Action)
                 .map_err(|_| invalid("续租需要控制版本和有效的回复参数"))?;
             let epoch = input.control_epoch;
             let reason = input.reason.as_deref().map(str::trim);
-            if reason.is_some_and(|text| text.chars().count() > 160 || text.chars().any(char::is_control)) {
+            if reason.is_some_and(|text| {
+                text.chars().count() > 160 || text.chars().any(char::is_control)
+            }) {
                 return Err(invalid("决策说明最多 160 字，不能包含控制字符"));
             }
             match (input.suggestion_id, input.decision.as_deref()) {
@@ -330,8 +349,10 @@ pub(super) async fn apply(tx: &Transaction<'_>, player: &Player, action: Action)
                 .await
                 .map_err(busy)?
                 .ok_or_else(control_lost)?;
-            Ok(json!({"mode":"agent","control_epoch":epoch,"lease_until":row.get::<_,String>(0),
-                "suggestion_updated":row.get::<_,bool>(1)}))
+            Ok(
+                json!({"mode":"agent","control_epoch":epoch,"lease_until":row.get::<_,String>(0),
+                "suggestion_updated":row.get::<_,bool>(1)}),
+            )
         }
         "control.pause" | "control.revoke" => {
             let row = tx
