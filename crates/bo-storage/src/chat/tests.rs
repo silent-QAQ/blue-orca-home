@@ -660,7 +660,13 @@ fn persona_isolation_hides_history_and_search_but_keeps_facts() {
     let result = command(dir, &ctx).unwrap();
     assert_eq!(result["history"], json!([]));
     assert_eq!(result["recall"], json!([]));
-    assert_eq!(result["facts"][0], "共享偏好");
+    assert_eq!(result["facts"], json!([]));
+    let mut fact_query = ctx.clone();
+    fact_query["query"] = json!("共享偏好");
+    assert_eq!(
+        command(dir, &fact_query).unwrap()["facts"],
+        json!(["共享偏好"])
+    );
     change["isolated"] = json!(false);
     command(dir, &change).unwrap();
     let result = command(dir, &ctx).unwrap();
@@ -903,4 +909,64 @@ fn v5_upgrade_retains_selection_and_backfills_only_identifiable_people() {
         .unwrap(),
         json!([])
     );
+}
+#[test]
+fn fact_recall_is_direct_plus_one_sparse_shared_term_hop() {
+    let root = setup();
+    let dir = root.path();
+    let sid = default_session(dir);
+    let add = |text: &str, shared: bool| {
+        command(
+            dir,
+            &json!({"op":"put_fact","session_id":sid,"text":text,"shared":shared}),
+        )
+        .unwrap();
+    };
+    add("我喜欢爵士乐，周末去蓝鲸书店。", false);
+    add("蓝鲸书店的常客推荐了桂花茶。", false);
+    add("桂花茶要用温水冲泡。", false);
+    add("晚安。", false);
+    let recall = |query: &str| {
+        command(
+            dir,
+            &json!({"op":"context","session_id":sid,"query":query,
+        "recall_tokens":800,"explicit":true}),
+        )
+        .unwrap()["facts"]
+            .clone()
+    };
+    let result = recall("爵士乐");
+    assert_eq!(result.as_array().unwrap().len(), 2);
+    assert!(result.to_string().contains("蓝鲸书店的常客"));
+    assert!(!result.to_string().contains("桂花茶要用温水"));
+    assert_eq!(recall("棒球"), json!([]));
+}
+
+#[test]
+fn daily_memory_excludes_explicit_work_turns_but_keeps_original_history() {
+    let root = setup();
+    let dir = root.path();
+    let sid = default_session(dir);
+    for (id, body) in [
+        ("casual", "周末想去公园散步。"),
+        ("work", "帮我调试代码，修复这个报错。"),
+        ("report", "帮我写一份周报。"),
+        ("ordinary", "我喜欢喝乌龙茶。"),
+    ] {
+        command(dir, &turn(&sid, id, body)).unwrap();
+    }
+    let list = command(dir, &json!({"op":"daily_memories","session_id":sid})).unwrap();
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert!(
+        list[0]["body"]
+            .as_str()
+            .unwrap()
+            .contains("周末想去公园散步")
+    );
+    let body = list[0]["body"].as_str().unwrap();
+    assert!(!body.contains("调试代码"));
+    assert!(!body.contains("周报"));
+    let history = command(dir, &json!({"op":"history","session_id":sid})).unwrap();
+    assert!(history.to_string().contains("帮我调试代码"));
+    assert!(history.to_string().contains("帮我写一份周报"));
 }

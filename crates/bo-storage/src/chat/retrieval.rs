@@ -159,7 +159,7 @@ fn freshness(days: f64, pinned: bool, explicit: bool) -> f64 {
     }
 }
 
-fn token_cost(body: &str) -> usize {
+pub(super) fn token_cost(body: &str) -> usize {
     let ascii = body.bytes().filter(u8::is_ascii).count();
     ascii.div_ceil(4) + body.chars().count() - ascii
 }
@@ -237,7 +237,7 @@ pub(super) fn recall_tool(db: &Connection, s: &Session<'_>, req: &Value) -> Chat
     if budget == 0 {
         return Ok(output);
     }
-    let keyword = text(req, "query", 2048)?.to_lowercase();
+    text(req, "query", 2048)?;
     let mut count = 0;
     // Count the serialized metadata as well as excerpts, across both arrays.
     let mut add = |key: &str, item: Value| -> ChatResult<bool> {
@@ -249,8 +249,8 @@ pub(super) fn recall_tool(db: &Connection, s: &Session<'_>, req: &Value) -> Chat
         }
         Ok(count == 6)
     };
-    for body in facts::for_context(db, s, req)? {
-        if body.to_lowercase().contains(&keyword) && add("facts", Value::String(body))? {
+    for body in facts::recall(db, s, req)? {
+        if add("facts", Value::String(body))? {
             return Ok(output);
         }
     }

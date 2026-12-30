@@ -176,7 +176,12 @@ pub(super) fn for_context(
             result.push(clipped);
         }
     }
-    // The independent 100-code-point quota does not consume the shared line budget.
+    result.extend(local_facts(db, s)?);
+    Ok(result)
+}
+
+fn local_facts(db: &Connection, s: &Session<'_>) -> ChatResult<Vec<String>> {
+    let mut result = Vec::new();
     let mut local = db.prepare(
         "SELECT text FROM facts WHERE session_id=?1 AND
         (id NOT LIKE 'legacy-fact-%' OR NOT EXISTS(SELECT 1 FROM messages
@@ -186,4 +191,135 @@ pub(super) fn for_context(
         result.push(row?);
     }
     Ok(result)
+}
+
+pub(super) fn for_prompt(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Vec<String>> {
+    if req["query"]
+        .as_str()
+        .is_some_and(|query| !query.trim().is_empty())
+    {
+        return recall(db, s, req);
+    }
+    for_context(db, s, req)
+}
+
+// Build a small, read-only graph from the facts already visible in this session.
+// Broad terms cannot link facts, and inferred neighbors never become new seeds.
+fn related(lines: Vec<String>, query: &str) -> Vec<String> {
+    use std::collections::{BTreeSet, HashMap};
+    let query_terms = retrieval::image_terms(query);
+    if query_terms.is_empty() {
+        return Vec::new();
+    }
+    let terms: Vec<BTreeSet<String>> = lines
+        .iter()
+        .map(|line| retrieval::image_terms(line).into_iter().collect())
+        .collect();
+    let mut frequency = HashMap::new();
+    for keys in &terms {
+        for key in keys {
+            *frequency.entry(key).or_insert(0usize) += 1;
+        }
+    }
+    let mut direct: Vec<_> = terms
+        .iter()
+        .enumerate()
+        .filter_map(|(i, keys)| {
+            let score: usize = query_terms
+                .iter()
+                .filter(|term| keys.contains(*term))
+                .map(|term| 16 / frequency[term].clamp(1, 16))
+                .sum();
+            (score > 0).then_some((std::cmp::Reverse(score), i))
+        })
+        .collect();
+    direct.sort_unstable();
+    let mut selected: Vec<_> = direct.iter().take(6).map(|&(_, i)| i).collect();
+    let mut neighbors = Vec::new();
+    for &(_, seed) in direct.iter().take(3) {
+        for (i, keys) in terms.iter().enumerate() {
+            if i == seed || selected.contains(&i) {
+                continue;
+            }
+            let strength = keys
+                .intersection(&terms[seed])
+                .filter(|key| (2..=12).contains(&frequency[*key]))
+                .count();
+            if strength >= 2 {
+                neighbors.push((std::cmp::Reverse(strength), i));
+            }
+        }
+    }
+    neighbors.sort_unstable();
+    let direct_count = selected.len();
+    for (_, i) in neighbors {
+        if selected.len() >= 6 || selected.len() >= direct_count + 2 {
+            break;
+        }
+        if !selected.contains(&i) {
+            selected.push(i);
+        }
+    }
+    selected.into_iter().map(|i| lines[i].clone()).collect()
+}
+
+pub(super) fn recall(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Vec<String>> {
+    if req["external"] == true || s.id.starts_with("onebot:") {
+        return Ok(Vec::new());
+    }
+    let Some(query) = req["query"].as_str().filter(|s| !s.trim().is_empty()) else {
+        return Ok(Vec::new());
+    };
+    let budget = number(req, "recall_tokens", 800, 0, 4000)?
+        .min(number(req, "total_tokens", 12_000, 0, i64::MAX)? / 3) as usize;
+    if budget == 0 {
+        return Ok(Vec::new());
+    }
+    let lines = for_context(db, s, req)?
+        .iter()
+        .flat_map(|body| body.lines())
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(|line| line.chars().take(512).collect::<String>())
+        .take(1000)
+        .collect();
+    let mut remaining = budget;
+    Ok(related(lines, query)
+        .into_iter()
+        .filter(|line| {
+            let cost = retrieval::token_cost(line) + 10;
+            if cost > remaining {
+                return false;
+            }
+            remaining -= cost;
+            true
+        })
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::related;
+
+    #[test]
+    fn associates_only_once_and_requires_a_direct_match() {
+        let lines = || {
+            [
+                "喜欢爵士乐，周末去蓝鲸书店。",
+                "蓝鲸书店的常客推荐了桂花茶。",
+                "桂花茶要用温水冲泡。",
+                "晚安。",
+            ]
+            .map(str::to_owned)
+            .to_vec()
+        };
+        assert_eq!(
+            related(lines(), "爵士乐"),
+            [
+                "喜欢爵士乐，周末去蓝鲸书店。",
+                "蓝鲸书店的常客推荐了桂花茶。",
+            ]
+        );
+        assert!(related(lines(), "棒球").is_empty());
+    }
 }

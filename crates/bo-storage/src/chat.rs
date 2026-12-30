@@ -622,7 +622,7 @@ fn context(db: &Connection, s: &Session<'_>, req: &Value) -> ChatResult<Value> {
     let facts = if external {
         Vec::new()
     } else {
-        facts::for_context(db, s, req)?
+        facts::for_prompt(db, s, req)?
     };
     let fact_versions = if external {
         json!([])

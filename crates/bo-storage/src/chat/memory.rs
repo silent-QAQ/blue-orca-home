@@ -197,6 +197,33 @@ fn person<'a>(sid: &'a str, sender: Option<&'a str>, cfg: &Value, origin: &str) 
     (allowed.is_empty() || allowed.iter().any(|v| v == id)).then_some(id)
 }
 
+// Only the derived daily layer excludes clear work requests. The raw session
+// remains intact, including its ordinary history and explicit search.
+fn work_request(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    lower.contains("```")
+        || [
+            "帮我写代码",
+            "帮我改代码",
+            "帮我调试",
+            "修复这个报错",
+            "修复编译错误",
+            "跑单元测试",
+            "写一份周报",
+            "帮我写周报",
+            "整理会议纪要",
+            "生成办公表格",
+            "制作ppt",
+            "implement this function",
+            "fix this bug",
+            "debug this code",
+            "draft a status report",
+            "write meeting minutes",
+        ]
+        .iter()
+        .any(|pattern| lower.contains(pattern))
+}
+
 // Keep decisions, preferences and dates before incidental conversation. The budget
 // is in Unicode characters, not UTF-8 bytes. Restore chronology after selection.
 fn extract(text: &str, budget: usize) -> String {
@@ -278,7 +305,7 @@ pub(super) fn maintain(db: &Connection, sid: Option<&str>) -> ChatResult<Value> 
         let (Some(day), Some(user)) = (day, user) else {
             continue;
         };
-        if excluded {
+        if excluded || session.starts_with("agent:") || work_request(&user) {
             continue;
         }
         let prior:String=db.query_row("SELECT body FROM daily_memory WHERE session_id=? AND persona=? AND person=? AND day=?",

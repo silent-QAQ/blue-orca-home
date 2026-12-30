@@ -128,14 +128,13 @@ impl Input<'_> {
             }
         }
         let mut facts = Vec::new();
-        for fact in private_rows("facts").iter().rev().filter_map(Value::as_str) {
+        for fact in private_rows("facts").iter().filter_map(Value::as_str) {
             let n = cost(fact);
             if n <= left / 2 {
                 facts.push(fact);
                 left -= n;
             }
         }
-        facts.reverse();
         let mut covered = HashSet::new();
         let mut diaries = Vec::new();
         let mut diary_budget = left / 3;
