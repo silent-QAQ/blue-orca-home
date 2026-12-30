@@ -86,7 +86,7 @@ internal fun ChatHome(
                     selected = it
                     open(AppPage.Chat)
                 }
-                AppPage.Memory -> if (current != null) key(current) { ChatMemory(store, current) }
+                AppPage.Memory -> if (current != null) key(current) { ChatMemory(store, current, { open(AppPage.Personas) }, { open(AppPage.Preferences) }) }
                     else Text("请先新建会话。")
                 AppPage.Chat -> if (thread == null) {
                     if (home.visible) FishBackground(Modifier.weight(1f).fillMaxWidth(), dimmed = false)

@@ -93,7 +93,7 @@ private fun SourceDialog(store: ChatStore, session: ChatSession, source: Message
 }
 
 @Composable
-internal fun ChatMemory(store: ChatStore, session: ChatSession) {
+internal fun ChatMemory(store: ChatStore, session: ChatSession, openPersona: () -> Unit, openSettings: () -> Unit) {
     var tab by remember { mutableIntStateOf(0) }
     var facts by remember { mutableStateOf(emptyList<ChatFact>()) }
     var edit by remember { mutableStateOf<ChatFact?>(null) }
@@ -230,7 +230,19 @@ internal fun ChatMemory(store: ChatStore, session: ChatSession) {
         }
         return
     }
-    ChatTabs(listOf("记忆", "搜索消息", "工具记录", "日记"), tab, enabled) { tab = it; store.error = null }
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text("L0 人设", Modifier.weight(1f), fontWeight = FontWeight.Bold)
+        TextButton(onClick = openPersona, enabled = enabled) { Text("管理人格") }
+        TextButton(onClick = openSettings, enabled = enabled) { Text("召回设置") }
+    }
+    ChatTabs(listOf("识海", "会话", "工具记录", "日记"), tab, enabled) { tab = it; store.error = null }
+    val description = when (tab) {
+        0 -> "L1 识海：保存偏好和约定，聊天时按相关性召回。"
+        1 -> "L3 会话：查看或搜索聊天原文。自动摘要过滤不会删掉消息。"
+        3 -> "L2 日记：每日摘要跳过明确的编程、办公请求和 Agent 任务；日记另由模型整理。"
+        else -> null
+    }
+    description?.let { Text(it, color = chatMuted, style = MaterialTheme.typography.bodySmall) }
     key(tab) {
         val listState = if (tab == 1) messagesList else rememberLazyListState()
         LazyColumn(Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(vertical = 10.dp),

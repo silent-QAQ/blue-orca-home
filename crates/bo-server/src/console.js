@@ -1044,7 +1044,13 @@ on('channelForm','submit', async () => {
   });
 });
 let memoryVersion = 0, editingFact, diaryRevision, searchQuery, searchOffset;
+const memoryLayerHelp = {
+  facts: '保存偏好和约定。普通聊天按当前消息召回相关事实，直接命中优先，最多补充两条一跳关联事实。',
+  diary: '每日摘要跳过明确的编程、办公请求和 Agent 任务。日记由模型另行整理，已有摘要不会自动重筛。',
+  search: '检索本会话的聊天原文。自动摘要过滤不会删除原文。',
+};
 function memoryTab(tab) {
+  $('memoryLayerHelp').textContent = memoryLayerHelp[tab];
   memoryVersion++;
   for (const key of ['search','facts','diary']) {
     $(key + 'Pane').hidden = tab !== key;
@@ -1060,7 +1066,12 @@ on('memory','click', () => {
   $('matches').replaceChildren();
   $('moreMatches').hidden = true;
   $('memoryPanel').showModal();
-  memoryTab('search');
+  return memoryTab('facts');
+});
+on('memoryPersona','click', () => {
+  $('memoryPanel').close();
+  chooseProfile(activeSession().persona_id);
+  $('profilePanel').showModal();
 });
 $('memoryPanel').onclose = () => { memoryVersion++; };
 for (const tab of ['search','facts','diary']) on(tab + 'Tab','click', () => memoryTab(tab));
@@ -1140,7 +1151,7 @@ on('cancelFact','click', () => editFact(null));
 on('factForm','submit', async () => {
   const text = $('factText').value.trim(), shared = $('shared').checked, version = memoryVersion;
   if (!text) throw Error('请填写事实内容');
-  if (shared && !window.confirm('这条事实会用于所有会话，确认保存？')) return;
+  if (shared && !window.confirm('这条事实可在各个应用内会话中按相关性召回，确认保存？')) return;
   await command('put_fact',{session_id:current,id:editingFact?.id,revision:editingFact?.revision || 0,text,shared});
   if (version === memoryVersion) await loadFacts();
 });

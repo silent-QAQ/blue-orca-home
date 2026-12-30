@@ -344,11 +344,11 @@ internal fun ConversationSettings(path: String, back: () -> Unit) {
                     Text("记忆", fontWeight = FontWeight.Bold)
                     OutlinedTextField(sharedLines, { sharedLines = it }, Modifier.fillMaxWidth(), enabled = !busy,
                         singleLine = true, isError = lines !in 0..1000, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                        label = { Text("共享事实行数") }, supportingText = { Text("0 至 1000，默认 100。设为 0 可隐藏共享事实，仍保留本会话的独立事实。") })
+                        label = { Text("共享事实候选行数") }, supportingText = { Text("0 至 1000，默认 100。设为 0 可隐藏共享事实，仍保留本会话的独立事实。") })
                     OutlinedTextField(recallTokens, { recallTokens = it }, Modifier.fillMaxWidth(), enabled = !busy,
                         singleLine = true, isError = recall !in 0..4000, keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                         label = { Text("记忆召回预算（Token）") }, supportingText = {
-                            Text("0 至 4000，默认 800。设为 0 可关闭召回。实际用量最多为上下文长度的三分之一。")
+                            Text("0 至 4000，默认 800。设为 0 会关闭按当前消息召回的事实和历史。实际用量最多为上下文长度的三分之一。")
                         })
                 }
                 Button(onClick = { if (permission == "full") confirm = true else update(true) },
@@ -511,7 +511,7 @@ private fun PeopleSettings(path: String) {
                 Text("本地自动总结", Modifier.weight(1f))
                 Switch(enabled, { enabled = it; status = "" }, enabled = !busy)
             }
-            Text("每天将前一天的摘要压缩至约 30%，保留聊天原文。关闭会清除自动摘要，重开可从历史重建。", color = chatMuted)
+            Text("每日摘要跳过明确的编程、办公请求和 Agent 任务，保留聊天原文。前一天的摘要压缩至约 30%。关闭会清除自动摘要，重开可从历史重建。", color = chatMuted)
             OutlinedTextField(allow, { allow = it; status = "" }, Modifier.fillMaxWidth(), enabled = !busy,
                 label = { Text("仅记住这些 QQ 号") }, supportingText = { Text("多个用逗号分隔；留空记住全部。应用主人单独保留。") })
             Row(verticalAlignment = Alignment.CenterVertically) {

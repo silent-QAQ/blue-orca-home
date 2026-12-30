@@ -115,7 +115,8 @@
   </dialog>
   <dialog id="memoryPanel" class="wide" aria-labelledby="memoryTitle">
     <div class="bar"><h2 id="memoryTitle">记忆</h2><button data-close>关闭</button></div>
-    <div class="row modes"><button id="searchTab">消息检索</button><button id="factsTab">事实</button><button id="diaryTab">日记</button></div>
+    <div class="row modes"><button id="memoryPersona" type="button">L0 人设</button><button id="factsTab">L1 识海</button><button id="diaryTab">L2 日记</button><button id="searchTab">L3 会话</button></div>
+    <p id="memoryLayerHelp"></p>
     <section id="searchPane">
       <form id="searchForm" class="bar"><input id="query" type="search" maxlength="256" placeholder="搜索当前会话中的消息" aria-label="关键词" required><button class="primary">检索</button></form>
       <div id="matches"></div><button id="moreMatches" hidden>更多结果</button>
@@ -134,16 +135,16 @@
       <fieldset id="memoryLimits" disabled>
         <legend>所有会话的记忆设置</legend>
         <label>上下文长度（Token）<input id="contextTokens" type="number" required min="1024" max="2097152"></label>
-        <label>共享事实行数<input id="sharedLines" type="number" required min="0" max="1000"></label>
+        <label>共享事实候选行数<input id="sharedLines" type="number" required min="0" max="1000"></label>
         <label>召回预算（Token）<input id="recallTokens" type="number" required min="0" max="4000"></label>
-        <p>默认值依次为 12000、100、800。共享事实和召回可分别设为 0 关闭。召回最多使用上下文的三分之一。</p>
+        <p>默认值依次为 12000、100、800。候选行数设为 0 时不召回共享事实。召回预算设为 0 时关闭按当前消息召回的事实和历史；召回最多使用上下文的三分之一。</p>
         <button type="button" id="saveMemoryLimits">保存记忆设置</button>
         <span id="memoryNotice" role="status"></span>
       </fieldset>
       <fieldset id="people" disabled>
         <legend>主人与人物记忆</legend>
         <label><input type="checkbox" id="autoPeople">本地自动总结</label>
-        <small>每天将前一天的摘要压缩至约 30%。关闭会清除摘要，重开可从聊天原文重建。</small>
+        <small>每日摘要跳过明确的编程、办公请求和 Agent 任务。前一天的摘要压缩至约 30%。关闭会清除摘要，重开可从聊天原文重建。</small>
         <label>仅记住这些 QQ 号<input id="rememberQQ" placeholder="多个用逗号分隔，留空记住全部"></label>
         <label><input type="checkbox" id="pauseQQ">暂停全部 QQ 人物记忆与历史召回</label>
         <label><input type="checkbox" id="transientQQ">名单外的新消息仅用于本轮，不保存对话原文</label>
