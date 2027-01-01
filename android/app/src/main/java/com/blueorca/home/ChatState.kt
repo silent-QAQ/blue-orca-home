@@ -162,6 +162,31 @@ private class ChatBuffer {
     }
 }
 
+// The storage layer returns ascending rows and can stop at its byte cap before LIMIT.
+internal class HistoryWindow {
+    private val newerPages = mutableListOf<Long>()
+    var rows = emptyList<ChatLine>()
+        private set
+    var size = 40
+        private set
+    val newer get() = newerPages.isNotEmpty()
+    fun before(more: Boolean, forward: Boolean) = when {
+        more -> rows.firstOrNull()?.seq
+        forward -> newerPages.lastOrNull()
+        else -> null
+    }
+
+    fun replace(page: List<ChatLine>, limit: Int, more: Boolean = false, forward: Boolean = false) {
+        when {
+            more -> newerPages.add(rows.last().seq + 1L)
+            forward -> newerPages.removeAt(newerPages.lastIndex)
+            else -> newerPages.clear()
+        }
+        size = limit
+        rows = page.takeLast(limit)
+    }
+}
+
 internal class ChatThread(
     val path: String, val sessionId: String, private val scope: CoroutineScope,
     private val onTurn: (Boolean) -> Unit,
@@ -171,7 +196,21 @@ internal class ChatThread(
 ) {
     val isAgent = sessionId.startsWith("agent:")
     var images by mutableStateOf(emptyList<String>())
-    private val pageSize = 40
+    private val pageSize get() = Performance.current.rows
+    private val window = HistoryWindow()
+    var newer by mutableStateOf(false)
+        private set
+
+    private fun showPage(page: List<ChatLine>, size: Int, more: Boolean = false, forward: Boolean = false) {
+        window.replace(page, size, more, forward)
+        history = window.rows
+        older = (history.firstOrNull()?.seq ?: 0L) > 1L
+        newer = window.newer
+        val keys = history.mapTo(hashSetOf()) {
+            if (it.turnId.isBlank()) "row:${it.seq}" else "turn:${it.turnId}"
+        }
+        openThoughts.keys.toList().filterNot(keys::contains).forEach { openThoughts.remove(it) }
+    }
     var history by mutableStateOf(emptyList<ChatLine>())
     var toolSummaries by mutableStateOf(emptyMap<String, String>())
         private set
@@ -192,9 +231,9 @@ internal class ChatThread(
     var turn by mutableStateOf<String?>(null)
         private set
 
-    private suspend fun fetch(before: Long?): List<ChatLine> {
+    private suspend fun fetch(before: Long?, size: Int): List<ChatLine> {
         val raw = orcaCall(path, chatRequest("history", "session_id" to sessionId,
-            "before" to before, "limit" to pageSize))
+            "before" to before, "limit" to size))
         return withContext(Dispatchers.Default) { chatLines(raw) }
     }
 
@@ -212,17 +251,21 @@ internal class ChatThread(
         }
     }
 
-    fun load(more: Boolean = false) {
+    fun load(more: Boolean = false, forward: Boolean = false) {
         if (loading || turn != null) return
         loading = true
         error = null
         scope.launch {
             try {
-                val page = fetch(if (more) history.firstOrNull()?.seq else null)
-                older = (page.firstOrNull()?.seq ?: 0L) > 1L
-                history = if (more) page + history else page
+                val before = window.before(more, forward)
+                if ((more || forward) && before == null) return@launch
+                val size = if (more || forward) window.size else pageSize
+                val rows = fetch(before, size)
+                if (more && rows.isEmpty()) { older = false; return@launch }
+                if (forward && rows.isEmpty()) { error = "历史已变化，请回到最新。"; return@launch }
+                showPage(rows, size, more, forward)
                 ready = true
-                if (!more && page.isNotEmpty()) refreshToolSummaries()
+                if (!more && !forward && page.isNotEmpty()) refreshToolSummaries()
             } catch (e: Exception) { error = chatError(e) }
             finally { loading = false }
         }
@@ -304,13 +347,12 @@ internal class ChatThread(
                         toolSummaries = mapOf(id to summary) + toolSummaries.entries.take(99).associate { it.toPair() }
                     }
                 }
-                // Reconcile against committed rows, preserving older pages already on screen.
+                // Reconcile against committed rows, returning to the latest window.
                 try {
-                    val page = fetch(null)
-                    val first = page.firstOrNull()?.seq ?: throw Exception("未读到新消息")
-                    val previous = history.takeWhile { it.seq < first }
-                    if (previous.isEmpty()) older = (page.firstOrNull()?.seq ?: 0L) > 1L
-                    history = previous + page
+                    val size = pageSize
+                    val page = fetch(null, size)
+                    check(page.isNotEmpty()) { "未读到新消息" }
+                    showPage(page, size)
                 } catch (e: Exception) {
                     if (e is CancellationException) throw e
                     ready = false

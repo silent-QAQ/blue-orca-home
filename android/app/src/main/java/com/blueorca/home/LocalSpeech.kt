@@ -2,7 +2,7 @@ package com.blueorca.home
 
 import android.content.Context
 import android.content.SharedPreferences
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.*
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -60,13 +60,47 @@ private suspend fun modelDirectory(context: Context): File = installLock.withLoc
 
 // One native model per voice session, shared across utterances and freed on dismissal.
 internal class LocalSpeech : AutoCloseable {
+    private val timer = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var eviction: Job? = null
+    private var directory: File? = null
     private var model: Model? = null
+    private var closed = false
+
+    @Synchronized fun releaseIdle() {
+        eviction?.cancel()
+        eviction = null
+        model?.close()
+        model = null
+    }
+
+    private fun acquire(): Model {
+        check(!closed)
+        eviction?.cancel()
+        eviction = null
+        return model ?: Model(checkNotNull(directory).absolutePath).also { model = it }
+    }
+
+    private fun scheduleRelease() {
+        val seconds = Performance.current.idleSeconds
+        if (seconds == 0) releaseIdle() else eviction = timer.launch {
+            delay(seconds * 1000L)
+            synchronized(this@LocalSpeech) { if (isActive) releaseIdle() }
+        }
+    }
 
     suspend fun prepare(context: Context) = withContext(Dispatchers.IO) {
         try {
             val directory = modelDirectory(context)
             ensureActive()
-            model = Model(directory.absolutePath)
+            synchronized(this@LocalSpeech) {
+                check(!closed)
+                this@LocalSpeech.directory = directory
+                Performance.register(this@LocalSpeech)
+                if (Performance.current.idleSeconds > 0) {
+                    acquire()
+                    scheduleRelease()
+                }
+            }
         } catch (_: IOException) {
             error("无法加载本地中文模型，请检查手机存储空间。")
         }
@@ -78,20 +112,29 @@ internal class LocalSpeech : AutoCloseable {
             val text = JSONObject(raw).optString("text").trim()
             if (text.isNotEmpty()) segments.add(text)
         }
-        Recognizer(checkNotNull(model), 16000f).use { recognizer ->
-            val chunk = ByteArray(6400)
-            for (offset in audio.indices step chunk.size) {
-                ensureActive()
-                val length = minOf(chunk.size, audio.size - offset)
-                audio.copyInto(chunk, 0, offset, offset + length)
-                if (recognizer.acceptWaveForm(chunk, length)) collect(recognizer.result)
-            }
-            collect(recognizer.finalResult)
+        synchronized(this@LocalSpeech) {
+            try {
+                Recognizer(acquire(), 16000f).use { recognizer ->
+                    val chunk = ByteArray(6400)
+                    for (offset in audio.indices step chunk.size) {
+                        ensureActive()
+                        val length = minOf(chunk.size, audio.size - offset)
+                        audio.copyInto(chunk, 0, offset, offset + length)
+                        if (recognizer.acceptWaveForm(chunk, length)) collect(recognizer.result)
+                    }
+                    collect(recognizer.finalResult)
+                }
+            } finally { scheduleRelease() }
         }
         val result = segments.joinToString(" ").replace(Regex("(?<=[\\u3400-\\u9fff]) +(?=[\\u3400-\\u9fff])"), "")
         check(result.isNotBlank()) { "没听清，请靠近麦克风再说一次。" }
         result
     }
 
-    override fun close() { model?.close(); model = null }
+    @Synchronized override fun close() {
+        closed = true
+        Performance.unregister(this)
+        timer.cancel()
+        releaseIdle()
+    }
 }

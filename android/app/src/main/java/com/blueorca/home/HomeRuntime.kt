@@ -16,10 +16,21 @@ import java.util.concurrent.atomic.AtomicReference
 class OrcaApplication : Application() {
     override fun onCreate() {
         super.onCreate()
+        Performance.initialize(this)
         OffscreenBrowser.app = this
         LinuxTools.app = this
         if (android.os.Build.VERSION.SDK_INT < 28 || Application.getProcessName() == packageName) livePrefs().upgradeFishMoves()
     }
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= 10) Performance.trim(level != android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN)
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        Performance.trim(true)
+    }
+
     internal val home by lazy { HomeRuntime(this) }
 }
 

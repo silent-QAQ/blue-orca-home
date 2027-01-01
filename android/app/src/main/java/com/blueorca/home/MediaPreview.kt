@@ -98,20 +98,21 @@ internal fun MediaPicker(path: String, onPick: (String) -> Unit, onError: (Strin
     }) { Text(if (loading) "导入中…" else "选图") }
 }
 
-private fun preview(file: File): ImageBitmap {
+private fun preview(file: File, limit: Int): android.graphics.Bitmap {
     val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeFile(file.path, options)
     require(options.outWidth > 0 && options.outHeight > 0) { "图片无法解析" }
     options.inSampleSize = 1
-    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > 1440) {
+    while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > limit) {
         options.inSampleSize *= 2
     }
     options.inJustDecodeBounds = false
-    return BitmapFactory.decodeFile(file.path, options)?.asImageBitmap() ?: error("图片解码失败")
+    return BitmapFactory.decodeFile(file.path, options) ?: error("图片解码失败")
 }
 
 @Composable
 internal fun MediaPreview(path: String, id: String) {
+    var source by remember(path, id) { mutableStateOf<File?>(null) }
     var bitmap by remember(path, id) { mutableStateOf<ImageBitmap?>(null) }
     var voice by remember(path, id) { mutableStateOf<File?>(null) }
     var gif by remember(path, id) { mutableStateOf<File?>(null) }
@@ -125,12 +126,21 @@ internal fun MediaPreview(path: String, id: String) {
                 val mime = data.getString("mime")
                 if (mime.startsWith("audio/")) voice = file
                 else {
-                    bitmap = withContext(Dispatchers.IO) { preview(file) }
+                    source = file
+                    bitmap = withContext(Dispatchers.IO) {
+                        val size = Performance.current.thumbnail
+                        Performance.thumbnail("${file.path}:${file.lastModified()}:${file.length()}:$size") {
+                            preview(file, size)
+                        }.asImageBitmap()
+                    }
                     if (mime == "image/gif") gif = file
                 }
             }
         } catch (e: CancellationException) {
             throw e
+        } catch (_: OutOfMemoryError) {
+            Performance.trim(true)
+            errorText = "内存不足，暂时无法预览"
         } catch (_: Exception) {
             errorText = "媒体已失效或无法打开"
         }
@@ -148,7 +158,16 @@ internal fun MediaPreview(path: String, id: String) {
                         if (animation != null && Build.VERSION.SDK_INT >= 28) {
                             GifPreview(animation, image, modifier) { expanded = false }
                         } else {
-                            Image(image, "轻触关闭大图", modifier.clickable { expanded = false })
+                            val detail by produceState(image, source, image) {
+                                try {
+                                    value = previewSlots.withPermit {
+                                        withContext(Dispatchers.IO) { preview(requireNotNull(source), 1440).asImageBitmap() }
+                                    }
+                                } catch (e: CancellationException) { throw e }
+                                catch (_: Exception) { /* Keep the thumbnail. */ }
+                                catch (_: OutOfMemoryError) { Performance.trim(true) }
+                            }
+                            Image(detail, "轻触关闭大图", modifier.clickable { expanded = false })
                         }
                         StickerControl(path, id)
                     }

@@ -149,17 +149,23 @@ internal fun ColumnScope.Conversation(
                     ChatBubble(thread, true, thread.pending + media, "", turn)
                 }
             }
+            if (thread.newer && !active) item("newer") {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Center) {
+                    TextButton(onClick = { thread.load(forward = true) }, enabled = !thread.loading) { Text("查看较新消息") }
+                    TextButton(onClick = { thread.load() }, enabled = !thread.loading) { Text("回到最新") }
+                }
+            }
             items(thread.history.asReversed(), key = { it.seq }) { row ->
                 ChatBubble(thread, row.role == "user", row.text, row.reasoning, row.turnId, seq = row.seq)
             }
             if (thread.older) item("older") {
-                TextButton(onClick = { thread.load(true) }, Modifier.fillMaxWidth(), enabled = !active && !thread.loading) {
+                TextButton(onClick = { thread.load(true); scope.launch { list.scrollToItem(0) } }, Modifier.fillMaxWidth(), enabled = !active && !thread.loading) {
                     Text("加载更早的消息")
                 }
             }
         }
         if (visible && !welcome && !thread.isAgent) AvatarChatBubble()
-        if (away) FilledTonalButton(onClick = { scope.launch { list.scrollToItem(0) } },
+        if (away) FilledTonalButton(enabled = !thread.loading, onClick = { if (thread.newer) thread.load(); scope.launch { list.scrollToItem(0) } },
             modifier = Modifier.align(Alignment.BottomCenter)) { Text("回到最新") }
     }
     if (thread.diaryWarning) {

@@ -26,6 +26,64 @@ import org.json.JSONObject
 import kotlin.math.roundToInt
 
 @Composable
+internal fun PerformanceSettings(back: () -> Unit) {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val am = remember(context) { context.getSystemService(android.app.ActivityManager::class.java) }
+    var revision by remember { mutableIntStateOf(0) }
+    var mode by remember { mutableStateOf(Performance.selected) }
+    var pss by remember { mutableLongStateOf(0L) }
+    LaunchedEffect(Unit) {
+        while (isActive) {
+            pss = withContext(kotlinx.coroutines.Dispatchers.IO) { android.os.Debug.getPss() }
+            revision++
+            delay(5000)
+        }
+    }
+    val budget = remember(revision) { Performance.current }
+    val cached = remember(revision) { Performance.cachedBytes }
+    BackHandler { back() }
+    Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp),
+        horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(Modifier.widthIn(max = 580.dp).fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            SidebarButton()
+            TextButton(onClick = back) { Text("返回设置") }
+            Text(AppPage.Performance.title, Modifier.weight(1f), fontWeight = FontWeight.Bold,
+                style = MaterialTheme.typography.titleLarge)
+        }
+        Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            ChatCard {
+                Text("画质与资源", fontWeight = FontWeight.Bold)
+                Text("自动 · ${Performance.automatic.title}（${am?.memoryClass ?: 0} MB 应用堆）", color = chatMuted)
+                ChatChoice("性能模式", mode?.name ?: "auto", listOf(
+                    "auto" to "自动（推荐）",
+                    Budget.Small.name to "省内存",
+                    Budget.Medium.name to "均衡",
+                    Budget.Full.name to "高画质"
+                ), true) { selected ->
+                    mode = Budget.entries.find { it.name == selected }
+                    Performance.choose(context, mode)
+                    revision++
+                }
+                Text(when (budget) {
+                    Budget.Small -> "Live2D 最高约 12 帧，图片缓存最多 6 MiB，聊天窗口 24 条；语音模型在识别后释放。"
+                    Budget.Medium -> "Live2D 最高约 16 帧，图片缓存最多 12 MiB，聊天窗口 40 条；语音模型闲置 15 秒后释放。"
+                    Budget.Full -> "Live2D 最高 20 帧，图片缓存最多 24 MiB，聊天窗口 48 条；语音模型闲置 45 秒后释放。"
+                }, color = chatMuted, style = MaterialTheme.typography.bodySmall)
+                Text("内存压力发生后会临时切换到省内存模式。", color = chatMuted, style = MaterialTheme.typography.bodySmall)
+            }
+            ChatCard {
+                Text("资源状态", fontWeight = FontWeight.Bold)
+                Text("图片缓存 ${(cached / 1048576f).let { "%.1f".format(it) }} / ${budget.cacheMiB} MiB", color = chatMuted)
+                if (pss > 0) Text("主进程内存（PSS）约 ${pss / 1024} MiB · 每 5 秒刷新", color = chatMuted)
+                Text("网页读取结束后自动销毁 WebView。清理不删除聊天和原图，下一次本地识别可能稍慢。", color = chatMuted, style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = { Performance.trim(false); revision++ }) { Text("清理空闲图片与语音资源") }
+            }
+        }
+    }
+}
+
+@Composable
 internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: () -> Unit) {
     Column(Modifier.fillMaxSize().safeDrawingPadding().padding(horizontal = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally) {
@@ -36,7 +94,7 @@ internal fun SettingsMenu(scroll: ScrollState, open: (AppPage) -> Unit, back: ()
         }
         Column(Modifier.widthIn(max = 580.dp).fillMaxWidth().verticalScroll(scroll).padding(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
-            SettingsGroup("通用", listOf(AppPage.Preferences, AppPage.Privacy), open)
+            SettingsGroup("通用", listOf(AppPage.Preferences, AppPage.Performance, AppPage.Privacy), open)
             SettingsGroup("显示与壁纸", listOf(AppPage.Appearance), open)
             SettingsGroup("数据与渠道", listOf(AppPage.Channels, AppPage.Backup), open)
             QqGroupReplySettings()

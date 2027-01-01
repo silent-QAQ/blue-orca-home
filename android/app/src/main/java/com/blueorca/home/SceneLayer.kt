@@ -67,7 +67,7 @@ internal class SceneLayer(private val worker: Handler, private val error: () -> 
         glTexParameteri(target, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE)
         glTexParameteri(target, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE)
         if (!video) {
-            val image = overlay ?: requireNotNull(decodeVisual(path, 2048))
+            val image = overlay ?: requireNotNull(decodeVisual(path, Performance.current.texture))
             try {
                 aspect = image.width.toFloat() / image.height
                 GLUtils.texImage2D(target, 0, image, 0)

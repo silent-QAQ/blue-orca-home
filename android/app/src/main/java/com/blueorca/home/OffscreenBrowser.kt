@@ -201,6 +201,10 @@ class BrowserService : Service() {
         main.removeCallbacksAndMessages(null)
         val browser = view
         view = null
+        runCatching { browser?.stopLoading() }
+        runCatching { browser?.onPause() }
+        runCatching { browser?.webViewClient = WebViewClient() }
+        runCatching { browser?.removeAllViews() }
         val result = if (runCatching { browser?.destroy() }.isSuccess) page else FAILED
         reply.send(0, Bundle().apply { putString("page", result) })
     }

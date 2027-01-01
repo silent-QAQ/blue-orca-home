@@ -116,13 +116,13 @@ internal enum class AppPage(val title: String, val icon: String = "") {
     Channels("渠道"), Backup("备份"),
     Settings("设置", "M3 7 H7 M13 7 H21 M7 7 A3 3 0 1 0 13 7 A3 3 0 1 0 7 7 M3 17 H11 M17 17 H21 M11 17 A3 3 0 1 0 17 17 A3 3 0 1 0 11 17"),
     Sessions("会话与人格"), Personas("会话与人格"), Preferences("对话与工具权限"), Appearance("外观与壁纸"),
-    Connections("API 连接"), Privacy("后台运行与隐私"), About("关于");
+    Performance("性能与内存"), Connections("API 连接"), Privacy("后台运行与隐私"), About("关于");
 
     val primary: AppPage get() = when (this) {
         Sessions, Personas -> Chat
         Social -> Social
         Connections -> Models
-        Preferences, Appearance, Privacy, Channels, Backup, About -> Settings
+        Performance, Preferences, Appearance, Privacy, Channels, Backup, About -> Settings
         else -> this
     }
 }
@@ -164,6 +164,7 @@ private fun AppPages(home: HomeRuntime, status: CoreStatus.Ready, linux: () -> L
             AppPage.Connections -> Connections(path, ::back)
             AppPage.Settings -> SettingsMenu(settingsScroll, ::open, ::back)
             AppPage.Preferences -> ConversationSettings(path, ::back)
+            AppPage.Performance -> PerformanceSettings(::back)
             AppPage.Appearance -> AppearanceSettings(::back)
             AppPage.Agent -> AgentPage(home, ::open)
             AppPage.Character -> CharacterPage(home)

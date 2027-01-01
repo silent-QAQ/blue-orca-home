@@ -245,7 +245,21 @@ internal class FishRenderer(
         }
     }
 
+    private var textureLimit = 0
+    private fun textureBudget() = if (floating) 512 else Performance.current.texture
+
+    private fun builtinTexture(path: String): android.graphics.Bitmap {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        assets.open(path).use { BitmapFactory.decodeStream(it, null, options) }
+        options.inJustDecodeBounds = false
+        options.inSampleSize = 1
+        while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize > textureLimit)
+            options.inSampleSize *= 2
+        return assets.open(path).use { requireNotNull(BitmapFactory.decodeStream(it, null, options)) }
+    }
+
     private fun loadModel(id: String) {
+            textureLimit = textureBudget()
             if (handle != 0L) release(handle)
             handle = 0L
             val dir = if (id == DEFAULT_AVATAR) null else app.avatarDir(id)
@@ -256,8 +270,8 @@ internal class FishRenderer(
             handle = create(data, motion.ids, count, dir == null)
             check(handle != 0L) { "模型初始化失败" }
             repeat(count) { i ->
-                val bitmap = if (dir != null) requireNotNull(decodeVisual(dir.resolve("$i.png").path,2048))
-                    else assets.open("$ROOT/texture_0$i.png").use { requireNotNull(BitmapFactory.decodeStream(it)) }
+                val bitmap = if (dir != null) requireNotNull(decodeVisual(dir.resolve("$i.png").path,textureLimit))
+                    else builtinTexture("$ROOT/texture_0$i.png")
                 try {
                     bindTexture(handle, i)
                     GLUtils.texImage2D(GLES20.GL_TEXTURE_2D, 0, bitmap, 0)
@@ -288,7 +302,7 @@ internal class FishRenderer(
     override fun run() {
         if (!visible || handle == 0L) return
         val now = SystemClock.uptimeMillis()
-        if (modelId != prefs.avatarId()) {
+        if (modelId != prefs.avatarId() || textureLimit != textureBudget()) {
             try { loadAvatar() } catch (e: Exception) { fallback(e); return }
             catch (e: OutOfMemoryError) { fallback(e); return }
             lastActionNonce = prefs.getLong("action_nonce",0)
@@ -303,7 +317,7 @@ internal class FishRenderer(
                 clearPatches(handle)
                 val loaded = mutableListOf<String>()
                 for (patch in requested) {
-                    val bitmap = runCatching { decodeVisual(app.patchFile(patch).path,1024) }.getOrNull() ?: continue
+                    val bitmap = runCatching { decodeVisual(app.patchFile(patch).path,textureLimit / 2) }.getOrNull() ?: continue
                     try {
                         bindTexture(handle, 12+loaded.size)
                         GLUtils.texImage2D(GLES20.GL_TEXTURE_2D,0,bitmap,0)
@@ -350,7 +364,7 @@ internal class FishRenderer(
         bubble.draw(width,height)
         if (!drawn || !eglSwapBuffers(display, surface)) {
             fallback(IllegalStateException("模型绘制失败"))
-        } else worker.postAtTime(this, now + if (ValueAnimator.areAnimatorsEnabled()) 50L else 250L)
+        } else worker.postAtTime(this, now + if (ValueAnimator.areAnimatorsEnabled()) Performance.current.frameMs else 250L)
     }
 
     private fun fallback(error: Throwable) {
