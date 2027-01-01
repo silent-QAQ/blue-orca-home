@@ -2818,8 +2818,11 @@ def frontier_return_trip():
     assert len(load['inventory']) == 1 < load['inventory_capacity']
     assert remote.chunk_at(load,(14,14)) is None
     assert load['cooldowns']['tower_ready_at']
-    assert remote.choose_goal(load,(300,300))[0] is None, remote.reason
-    assert '冷却' in remote.reason, remote.reason
+    assert remote.choose_goal(load,(300,300))[0] == 'move.step', remote.reason
+    remote.tick()
+    walked = client.game('game/state')
+    assert point(walked['location']) != (300,300) and walked['inventory']==load['inventory']
+    assert walked['cooldowns']==load['cooldowns'] and '分段返塔' in remote.reason
     # Use the real server's cooldown column, not a forged client decision.
     sql("UPDATE players SET tower_ready_at=DEFAULT WHERE id='alice'")
     remote.tick()
@@ -2831,7 +2834,7 @@ def frontier_return_trip():
     final = client.game('game/state')
     assert final['wallet']['available_coins'] == load['wallet']['available_coins'] + preview['income']
     assert sum(b['quantity'] for b in final['inventory'] if b['item']=='wood') == 20-preview['quantity']
-    print('Remote light load: held for cooldown, teleported, sold at quoted price',flush=True)
+    print('Remote light load: walked during cooldown, teleported, sold at quoted price',flush=True)
     # Reproduce the outer-ring loads observed in the three-resident soak.
     for user, x, y, wood, stone in [('bob',168,47,54,14), ('eve',128,-47,32,36)]:
         sql(f"UPDATE players SET x={5000+x},y={5000+y},last_move=0,view_epoch=view_epoch+1 WHERE id='{user}'; "

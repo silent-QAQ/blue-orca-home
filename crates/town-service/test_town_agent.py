@@ -44,6 +44,20 @@ class GardenTest(unittest.TestCase):
         nodes[10, 0] = dict(wood, x=10)
         self.assertEqual(decide(), ('move.step', dict(dx=1, dy=0)))
 
+    def test_return_segment_around_wall_and_dead_end(self):
+        tower = self.agent.towers[0]
+        self.agent.cell = lambda state,p: (p[0] != 299 or p[1] == 3, None, False)
+        pos = (300,0)
+        visited = set()
+        for _ in range(22):
+            self.assertNotIn(pos,visited)
+            visited.add(pos)
+            dx,dy = self.agent.return_segment(self.state,pos,tower)
+            pos = pos[0]+dx,pos[1]+dy
+        self.assertLessEqual(sum(map(abs,pos)),284)
+        self.agent.cell = lambda state,p: (False,None,False)
+        self.assertIsNone(self.agent.return_segment(self.state,pos,tower))
+
     def test_remote_load_does_not_require_full_bag(self):
         self.state.update(home=None, residence=None, inventory=[dict(item='wood',quantity=16),dict(item='stone',quantity=4)])
         self.agent.chunk_at = Mock(return_value=None)

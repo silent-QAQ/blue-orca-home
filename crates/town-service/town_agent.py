@@ -420,6 +420,7 @@ class Agent:
         self.view = None
         self.chunks = {}
         self.failed = {}
+        self.return_leg = None
         self.rejected_sites = {}
         self.homestead = homestead
         self.rent_max = rent_max
@@ -991,6 +992,25 @@ class Agent:
         self.reason = "按当前塔内报价出售货物"
         return "market.sell", dict(batch_id=sale["batch_id"], quantity=sale["quantity"], market_day=day), None, 0.2
 
+    def return_segment(self, state, here, tower):
+        # Keep the same endpoint through lateral or backward steps around walls.
+        # Every completed leg is strictly closer to the tower than the last.
+        key = (state['location']['world_id'], tower['id'])
+        def distance(pos):
+            return abs(pos[0]-tower['x']) + abs(pos[1]-tower['y'])
+        if self.return_leg is not None:
+            previous, end = self.return_leg
+            if previous == key and here != end and abs(end[0]-here[0])+abs(end[1]-here[1]) <= 48:
+                step, _ = self.route(state, here, destination=lambda p: p == end, max_steps=48)
+                if step:
+                    return step
+            self.return_leg = None
+        goal = distance(here) - 16
+        step, end = self.route(state, here, destination=lambda p: distance(p) <= goal, max_steps=48)
+        if step:
+            self.return_leg = (key, end)
+        return step
+
     def earn_by_gathering(self, state, here, *, read_market=True, reserve=None):
         at_tower = state["location"].get("tower_id")
         materials = [b for b in state["inventory"] if b["item"] in MATERIALS]
@@ -1048,6 +1068,11 @@ class Agent:
                 self.reason = "已备好可售货物且没有可达步行路线，传送回塔出售"
                 return "move.teleport", dict(mode="tower", target_id=tower["id"]), None, 0.7
             if loaded and ready and self.towers:
+                if seconds_until(ready, state['server_time']) > 15:
+                    nearest = min(self.towers, key=lambda t: abs(t['x']-here[0])+abs(t['y']-here[1]))
+                    if step := self.return_segment(state, here, nearest):
+                        self.reason = "传送冷却中，沿可见地形分段返塔"
+                        return self.move(here, step)
                 self.reason = "货物已够返塔，等待传送冷却后出售"
                 return None, {}, None, max(.25, min(15, seconds_until(ready, state["server_time"])))
             self.reason = "背包已满，等待可用收购或调整库存"
