@@ -539,7 +539,8 @@ class Agent:
         walkable = not blocked and pos not in walls and (not water or afloat and not obj and pos not in reserved)
         return walkable, obj, walkable and tile in (0, 1, 2, 6) and pos not in reserved and not (obj and obj["working"])
 
-    def route(self, state, start, desired=(), tower=None, destination=None, limit=8500, max_steps=None, node_filter=None):
+    def route(self, state, start, desired=(), tower=None, destination=None, limit=8500, max_steps=None,
+              node_filter=None, walk_filter=None):
         """Bounded breadth-first search; only reads chunks inside the current view."""
         queue = deque([(start, 0)])
         first = {start: None}
@@ -560,7 +561,8 @@ class Agent:
                 if (not tower and node and node["item"] in desired and not node["working"]
                         and there not in self.failed and (node_filter is None or node_filter(there))):
                     return first[here], node
-                if not at_limit and walkable and there not in first and there not in self.failed:
+                if (not at_limit and walkable and there not in first and there not in self.failed
+                        and (walk_filter is None or walk_filter(there))):
                     first[there] = first[here] or (dx, dy)
                     queue.append((there, steps + 1))
         return None, None
@@ -1357,7 +1359,12 @@ class Agent:
         # Stone takes up to 60 seconds. Allow one second per step each way,
         # plus time for the next server refresh. Never spend the last slot.
         if free >= 2 and remaining > 60 + 2*48 + 15:
-            choice = self.collect(state, here, MATERIALS, max_steps=48-distance)
+            # A Manhattan radius alone drops a target after the first step
+            # around a wall. Keep the whole search inside the same boundary.
+            def within_tower(pos):
+                return abs(pos[0]-tower["x"]) + abs(pos[1]-tower["y"]) <= 48
+
+            choice = self.collect(state, here, MATERIALS, max_steps=48, walk_filter=within_tower)
             if choice[0]:
                 self.reason = "制造期间就近采集，保留成品空位"
                 return choice
@@ -1984,8 +1991,9 @@ class Agent:
         self.reason = "在工作台按工费和批次选择代工单"
         return "commission.accept", dict(id=order["id"]), order["id"], 0.25
 
-    def collect(self, state, here, desired, *, max_steps=None):
-        step, node = self.route(state, here, desired, max_steps=max_steps)
+    def collect(self, state, here, desired, *, max_steps=None, walk_filter=None):
+        options = {"walk_filter": walk_filter} if walk_filter else {}
+        step, node = self.route(state, here, desired, max_steps=max_steps, **options)
         if node:
             self.reason = f"采集可达材料：{node['item']}"
             if step:

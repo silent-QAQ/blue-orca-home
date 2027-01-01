@@ -308,6 +308,20 @@ class GardenTest(unittest.TestCase):
         choice = self.agent.manufacture(self.state, bench, plans)
         self.assertEqual(choice[:2], ("production.claim", dict(venue_id="center", job_id="first")))
 
+    def test_production_errand_can_walk_along_radius_without_leaving_it(self):
+        job = dict(venue_id="center", wake_at="2026-12-28T16:30:00Z")
+        nodes = {(50, 0): dict(x=50, y=0, item="wood", generation=1, working=False),
+                 (45, 2): dict(x=45, y=2, item="stone", generation=1, working=False)}
+        self.agent.cell = lambda s,p: (p not in nodes, nodes.get(p), False)
+        pos = (48, 0)
+        for _ in range(4):
+            action, args, pos, _ = self.agent.production_errand(self.state, pos, job)
+            self.assertEqual(action, "move.step")
+            self.assertLessEqual(abs(pos[0]) + abs(pos[1]), 48)
+            self.assertIn("就近采集", self.agent.reason)
+        self.assertEqual(self.agent.production_errand(self.state, pos, job)[:2],
+                         ("work.gather", dict(x=45, y=2, generation=1)))
+
     def test_production_errand_limits(self):
         job = dict(venue_id="center", wake_at="2026-12-28T16:30:00Z")
         self.agent.cell = lambda s,p: (p != (19,0), dict(x=19,y=0,generation=1,item="wood",
