@@ -64,6 +64,21 @@ class GardenTest(unittest.TestCase):
         self.agent.route.return_value = ((-1, 0), None)
         self.assertEqual(plan(31)[0], "move.step")
 
+    def test_arrival_does_not_bypass_rejected_claim(self):
+        job = dict(kind="production", id="boat", venue_id="center", status="ready",
+                   output_item="rune_ferry", details={})
+        self.agent.pickups = [job]
+        self.agent.pickup_retry["boat"] = 31
+        self.agent.claim_retry["boat"] = float("inf")
+        self.assertIsNone(self.agent.recover_pickup(self.state, (0, 0), "center", 2))
+        self.assertNotIn("boat", self.agent.pickup_retry)
+        bench = dict(venue_id="center", jobs=[])
+        plans = dict(venue_id="center", jobs=[job])
+        self.assertIsNone(self.agent.manufacture(self.state, bench, plans))
+        self.agent.claim_retry["boat"] = 32
+        self.assertIsNone(self.agent.recover_pickup(self.state, (0, 0), "center", 31))
+        self.assertEqual(self.agent.recover_pickup(self.state, (0, 0), "center", 32)[0], "production.claim")
+
     def test_distant_workshop_pickup_during_cooldown(self):
         self.agent.pickups = [dict(kind='production', id='boat', venue_id='center',
                                    status='ready', details={})]

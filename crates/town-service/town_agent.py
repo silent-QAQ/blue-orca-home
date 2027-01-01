@@ -444,6 +444,7 @@ class Agent:
         self.pickups = []
         self.production_due = None
         self.pickup_retry = {}
+        self.claim_retry = {}
         self.returned_lots = set()
         self.model_choice = model_choice
         self.recruit = recruit
@@ -649,6 +650,7 @@ class Agent:
                 self.trade_after = 0
                 self.pickups.clear()
                 self.pickup_retry.clear()
+                self.claim_retry.clear()
                 self.returned_lots.clear()
             self.view = view
         if self.journal:
@@ -718,7 +720,7 @@ class Agent:
                     or pickup_rejected):
                 raise
             if pickup_rejected or (processing_rejected and kind.endswith(".claim")):
-                self.pickup_retry[args.get("job_id") or args["id"]] = time.monotonic() + 30
+                self.claim_retry[args.get("job_id") or args["id"]] = time.monotonic() + 30
             if trade_rejected:
                 self.trade_after = time.monotonic() + (2 if error.code == "VERSION_CONFLICT" else 15)
             if kind.startswith("livestock."):
@@ -1385,7 +1387,9 @@ class Agent:
         if not venue or venue != bench["venue_id"]:
             return None
         full = len(state["inventory"]) >= state["inventory_capacity"]
-        local = [j for j in plans["jobs"] if j["venue_id"] == venue]
+        now = time.monotonic()
+        local = [j for j in plans["jobs"] if j["venue_id"] == venue
+                 and self.claim_retry.get(j.get("id"), 0) <= now]
         for job in local:
             if job["status"] == "ready" and not full:
                 self.reason = f"领取制造成品 · {job['output_item']}"
@@ -1443,7 +1447,8 @@ class Agent:
         if not venue or now < self.processing_retry:
             return None
         local = [j for j in bench["jobs"] if j["venue_id"] == venue
-                 and j["world_id"] == state["location"]["world_id"] and j["item"] in KITCHEN_ITEMS]
+                 and j["world_id"] == state["location"]["world_id"] and j["item"] in KITCHEN_ITEMS
+                 and self.claim_retry.get(j.get("id"), 0) <= now]
         if len(state["inventory"]) < state["inventory_capacity"]:
             for job in local:
                 if job["status"] == "ready":
@@ -1608,6 +1613,7 @@ class Agent:
         free = state["inventory_capacity"] - len(state["inventory"])
         if free <= 0 or not self.pickups:
             return None
+        self.claim_retry = {k: v for k, v in self.claim_retry.items() if v > now}
         self.pickup_retry = {k: v for k, v in self.pickup_retry.items() if v > now}
         jobs = []
         reserved_until = None
@@ -1626,7 +1632,7 @@ class Agent:
                 # A failed walk is no reason to defer a local production claim.
                 if job["kind"] == "production" and job["venue_id"] == site:
                     self.pickup_retry.pop(job["id"], None)
-                if job["id"] not in self.pickup_retry:
+                if job["id"] not in self.pickup_retry and job["id"] not in self.claim_retry:
                     jobs.append((job["venue_id"] != site, remaining, job))
         for remote, _, job in sorted(jobs, key=lambda j: j[:2]):
             venue = job["venue_id"]
