@@ -322,6 +322,18 @@ class GardenTest(unittest.TestCase):
         self.assertEqual(self.agent.production_errand(self.state, pos, job)[:2],
                          ("work.gather", dict(x=45, y=2, generation=1)))
 
+    def test_blocked_production_return_keeps_last_slot_then_retries(self):
+        job = dict(venue_id="center", wake_at="2026-12-28T16:30:00Z")
+        self.state["inventory_capacity"] = 1
+        self.agent.cell = lambda s, p: (False, None, False)
+        def plan():
+            return self.agent.production_errand(self.state, (16, 0), job)
+        self.assertEqual(plan(), (None, {}, None, 5))
+        self.agent.cell = lambda s, p: (True, None, False)
+        self.assertEqual(plan()[:2], ("move.step", dict(dx=-1, dy=0)))
+        self.state["location"]["tower_id"] = "center"
+        self.assertIsNone(self.agent.production_errand(self.state, (14, 0), job))
+
     def test_production_errand_limits(self):
         job = dict(venue_id="center", wake_at="2026-12-28T16:30:00Z")
         self.agent.cell = lambda s,p: (p != (19,0), dict(x=19,y=0,generation=1,item="wood",

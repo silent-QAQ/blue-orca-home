@@ -1373,6 +1373,10 @@ class Agent:
             if step:
                 self.reason = "返回原塔等待制造完成"
                 return self.move(here, step)
+            if free > 0:
+                # Falling through to ordinary gathering would spend the pickup slot.
+                self.reason = "返塔路线暂不可达，保留成品空位并刷新地图"
+                return None, {}, None, max(1, min(5, remaining))
         return None
 
     def manufacture(self, state, bench, plans):
