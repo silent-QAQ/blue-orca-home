@@ -3,6 +3,7 @@
 import concurrent.futures as cf
 import http.server as http
 import json, os, socket, subprocess as sp, sys, threading, time, uuid
+from urllib.parse import quote
 from urllib.request import build_opener, ProxyHandler, Request
 from urllib.error import HTTPError
 from pathlib import Path
@@ -4927,7 +4928,8 @@ def frontier_trip_mobile(*, natural=False):
     x = 5024
     sql(f"UPDATE players SET x={x},y=5001,last_move=0 WHERE id='alice'")
     with sync_playwright() as driver:
-        browser=driver.chromium.launch(channel='msedge',headless=True)
+        channel = 'msedge' if sys.platform == 'win32' else None
+        browser = driver.chromium.launch(channel=channel, headless=True)
         page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
         page.set_default_timeout(12000)
         errors=[]
@@ -5307,7 +5309,8 @@ if __name__ == "__main__":
         os.environ,
         TOWN_MODE="game",
         TOWN_ADDR=url[7:],
-        GAME_DATABASE_URL=dsn,
+        GAME_DATABASE_URL=(dsn.replace('orca_test@', 'orca_test:' + quote(os.environ['PGPASSWORD'], safe='') + '@', 1)
+                           if os.environ.get('GITHUB_ACTIONS') == 'true' and os.environ.get('PGPASSWORD') else dsn),
         GAME_ACCOUNT_ORIGIN="http://127.0.0.1:" + str(auth.server_port),
         GAME_RULESET="legacy",
     )

@@ -10,6 +10,40 @@ permissions:
 # Source-only verification. No release secrets or release signing.
 # GitHub Actions: actions/checkout, actions/setup-python, actions/setup-java (MIT).
 jobs:
+  town-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: cargo build --locked -p town-service
+      - name: Prepare Chromium for touch testing
+        run: |
+          python -m pip install playwright==1.55.0
+          python -m playwright install --with-deps chromium
+      - name: Verify offline mobile gathering, concurrency and workshop recovery
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(pg_config --bindir):$PATH"
+          db=$(mktemp -d "$RUNNER_TEMP/town-pg.XXXXXXXX")
+          export PGPASSWORD=$(openssl rand -hex 24)
+          echo "::add-mask::$PGPASSWORD"
+          initdb -D "$db" -U orca_test --encoding=UTF8 --locale=C --auth=scram-sha-256 --pwfile=<(printf '%s\n' "$PGPASSWORD")
+          pg_ctl -D "$db" -l "$db/server.log" -o "-h 127.0.0.1 -p 57482 -k $db" -w start
+          trap 'pg_ctl -D "$db" -m fast -w stop' EXIT
+          for mode in --trip-mobile-natural --trip-race --manufacturing; do
+            python -u crates/town-service/smoke_game.py target/debug/town-service postgres://orca_test@127.0.0.1:57482/postgres "$mode"
+          done
+
   desktop:
     strategy:
       fail-fast: false
