@@ -1610,15 +1610,21 @@ class Agent:
             return None
         self.pickup_retry = {k: v for k, v in self.pickup_retry.items() if v > now}
         jobs = []
+        reserved_until = None
         for job in self.pickups:
             if job["kind"] in ("commission", "market_pickup") and "market" not in self.scopes:
                 continue
-            if job["id"] in self.pickup_retry or (job["details"].get("lots") or 1) > free:
+            if (job["details"].get("lots") or 1) > free:
                 continue
             expiry = job["details"].get("expires_at")
             remaining = seconds_until(expiry, state["server_time"]) if expiry else float("inf")
             if remaining > 0:
-                jobs.append((job["venue_id"] != site, remaining, job))
+                # Keep the final slot during route backoff as well as on the
+                # failed search itself. Expired products need no reservation.
+                if free == 1 and job["kind"] == "production" and job["venue_id"] != site:
+                    reserved_until = min(remaining, reserved_until or 30)
+                if job["id"] not in self.pickup_retry:
+                    jobs.append((job["venue_id"] != site, remaining, job))
         for remote, _, job in sorted(jobs, key=lambda j: j[:2]):
             venue = job["venue_id"]
             if not remote:
@@ -1656,6 +1662,9 @@ class Agent:
                 self.reason = "沿可见路线返回原场所领货"
                 return self.move(here, step)
             self.pickup_retry[job["id"]] = now + 30
+        if reserved_until is not None:
+            self.reason = "制造成品待领取，保留最后一个空位并等待返程重试"
+            return None, {}, None, max(1, min(5, reserved_until))
         return None
 
     def choose_goal(self, state, here):

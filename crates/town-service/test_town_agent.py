@@ -44,6 +44,26 @@ class GardenTest(unittest.TestCase):
         nodes[10, 0] = dict(wood, x=10)
         self.assertEqual(decide(), ('move.step', dict(dx=1, dy=0)))
 
+    def test_ready_product_keeps_last_slot_through_route_backoff(self):
+        job = dict(kind="production", id="bread", venue_id="center", status="ready", details={})
+        self.agent.pickups = [job]
+        self.state["inventory_capacity"] = 1
+        self.state["cooldowns"]["tower_ready_at"] = "2026-12-28T17:59:00Z"
+        self.agent.route = Mock(return_value=(None, None))
+        def plan(now):
+            return self.agent.recover_pickup(self.state, (18, 0), None, now)
+        self.assertEqual(plan(1), (None, {}, None, 5))
+        self.assertEqual(plan(10), (None, {}, None, 5))
+        self.agent.route.assert_called_once()
+        self.state["inventory_capacity"] = 2
+        self.assertIsNone(plan(12))
+        self.state["inventory_capacity"] = 1
+        job["details"]["expires_at"] = self.state["server_time"]
+        self.assertIsNone(plan(13))
+        job["details"].clear()
+        self.agent.route.return_value = ((-1, 0), None)
+        self.assertEqual(plan(31)[0], "move.step")
+
     def test_distant_workshop_pickup_during_cooldown(self):
         self.agent.pickups = [dict(kind='production', id='boat', venue_id='center',
                                    status='ready', details={})]
