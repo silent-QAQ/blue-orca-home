@@ -101,8 +101,10 @@ impl Catalog {
             ctx["persona_revision"].as_i64().ok_or("人格版本无效")?,
             grant["revision"].as_i64().ok_or("授权版本无效")?,
         )?;
-        let detail = format!("将在 Termux 中执行 {name}，结果会发送给当前模型。参数：\n{args}");
-        if grant["permission"] != "full" && !turn.ask(alias, &detail).await? {
+        let detail =
+            format!("将在已连接的本机工具环境中执行 {name}，结果会发送给当前模型。参数：\n{args}");
+        let confirm = name == "bili_run" || grant["permission"] != "full";
+        if confirm && !turn.ask(alias, &detail).await? {
             return Err("未获批准，请勿重复请求".into());
         }
         turn.check()?;

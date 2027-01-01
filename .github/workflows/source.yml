@@ -27,6 +27,7 @@ jobs:
           python-version: '3.12'
       - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
       - run: rustup default stable
+      - run: python -m unittest tools.test_orca_bili tools.test_linux_bridge -v
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace

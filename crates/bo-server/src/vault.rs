@@ -27,7 +27,7 @@ pub fn token() -> Result<String, Failure> {
     Ok(value)
 }
 
-pub struct Vault(Zeroizing<[u8; 32]>);
+pub struct Vault(Zeroizing<[u8; 32]>, pub(super) bool);
 
 impl Vault {
     /// Only a locally provisioned v1 vault may be used by the LAN endpoint.
@@ -71,7 +71,7 @@ impl Vault {
         Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
             .hash_password_into(password.as_bytes(), &salt, &mut *key)
             .map_err(|_| UNAVAILABLE)?;
-        let vault = Self(key);
+        let vault = Self(key, false);
         if create {
             let verifier = vault.seal(CHECK, CHECK)?;
             let mut options = OpenOptions::new();
@@ -112,6 +112,13 @@ impl Vault {
 }
 
 impl bo_session::Platform for Vault {
+    fn linux_request(&self, request: String) -> Option<String> {
+        if !self.1 {
+            return None;
+        }
+        crate::local_tools::request(request)
+    }
+
     fn seal(&self, context: Vec<u8>, plaintext: Vec<u8>) -> Option<Vec<u8>> {
         Vault::seal(self, &context, &plaintext).ok()
     }
@@ -141,7 +148,7 @@ mod tests {
 
     #[test]
     fn credentials_are_bound_to_connection_and_authenticated() {
-        let vault = Vault(Zeroizing::new([7; 32]));
+        let vault = Vault(Zeroizing::new([7; 32]), false);
         let context = b"bo-provider-v1\0test\0openai-compatible\0https://example.invalid/v1";
         let mut data = vault.seal(context, b"synthetic").unwrap();
         assert_eq!(data.len(), 38);

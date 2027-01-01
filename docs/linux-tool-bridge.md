@@ -6,9 +6,39 @@ Android 可通过 Termux 调用一个 MCP stdio 服务，或直接加载一个�
 
 1. 在「Linux 运行环境 → Termux」下载并安装 [Termux 官方 APK](https://github.com/termux/termux-app/releases)。下载沿用应用更新的 GitHub 加速开关，发布信息和 SHA-256 来自官方。首次打开 Termux 完成初始化。已从其他渠道安装时，Android 可能因签名不同拒绝覆盖。
 2. 在 Termux 运行 `pkg install python coreutils` 和 `mkdir -p ~/.config ~/.termux`。修改 `~/.termux/termux.properties` 中的 `allow-external-apps = true` 并运行 `termux-reload-settings`。
-3. 在「工具桥接」点击「安装或更新内置桥接脚本」，按提示允许应用运行 Termux 命令，再点一次安装。它只写入 `~/.local/bin/orca-linux-bridge` 和 `~/.local/bin/orca-dsh.mjs`。此权限允许应用在 Termux 运行命令，白名单仅限制桥接请求，不能隔离插件自身代码。
+3. 在「工具桥接」点击「安装或更新内置桥接脚本」，按提示允许应用运行 Termux 命令，再点一次安装。它只写入 `~/.local/bin/orca-linux-bridge`、`~/.local/bin/orca-dsh.mjs` 和 `~/.local/bin/orca-bili.py`。此权限允许应用在 Termux 运行命令，白名单仅限制桥接请求，不能隔离插件自身代码。
 4. 按下面任一示例编辑 Termux 的 `~/.config/orca-linux-bridge.json`。点击「连接并列出工具」会启动服务或运行插件的初始化代码，只配置可信文件。点击工具名可手动试用。
 5. 打开「聊天和 Agent 可调用以上工具」。设置中的工具权限为「关闭」时不会提供工具，「按需确认」时每次显示名称和参数，「完全允许」时模型可直接调用。选用支持函数调用的聊天模型，保持主界面在前台。关闭开关、重新连接或结束应用进程会清除授权。配置或插件入口文件变化后要重新连接；依赖文件和 MCP 可执行文件不在配置摘要内。
+
+### B 站完整命令
+
+推荐 Python 虚拟环境。Linux 桌面在项目根目录运行：
+
+```sh
+python3 -m venv .bili-env
+.bili-env/bin/python -m pip install bili-agent==1.4.0 typer==0.24.1
+ORCA_BILI_PYTHON="$PWD/.bili-env/bin/python" ORCA_BILI_ADAPTER="$PWD/tools/orca-bili.py" orca serve --open
+```
+
+工具参数示例：`bili_catalog` 填 `{"prefix":"video watch"}`；`bili_run` 填 `{"arguments":"[\"search\",\"video\",\"Rust\"]"}`。返回 running 时记下 job，稍后用 `bili_job` 传 `{"job":"任务编号"}`，有 next_offset 时将其作为 offset 继续查询。结果在 `~/.local/share/blue-orca-home/bili-jobs/` 明文保存，可能含私信；任务结束后可手动删除对应编号目录。转写和高清抽帧需按参考项目安装 ffmpeg 和配置引擎。图像路径不会自动作为视觉附件传给模型。
+
+
+Termux 安装 Python 3.10+、bili-agent 和兼容版本的 Typer：
+
+~~~sh
+pkg install python
+python -m pip install 'typer==0.24.1' 'bili-agent==1.4.0'
+~~~
+
+也可以把 `bili-cli-main` 目录复制到 Termux，再安装该目录：`python -m pip install 'typer==0.24.1' ~/bili-cli-main`。配置已有的 MCP bridge：
+
+~~~json
+{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp"],"allow":["bili_catalog","bili_run","bili_job"]}
+~~~
+
+首次连接后依次调用 `bili_run` 的 `arguments` `["auth","login"]` 和 `["auth","status"]` 完成扫码登录。登录结果、凭据和限频审计沿用 bili-agent 的本地目录。业务命令通过适配器调用；asr 配置、skills 和 mcp 管理请在终端执行；较慢的请求会返回任务号，使用 `bili_job` 轮询，不要重新提交写入任务。`bili_catalog` 查看当前版本的命令名和参数。Agent 每次执行 `bili_run` 都需确认其显示的命令和参数。图片、音频和视频文件路径是在 Termux 中解释的，二维码图片也需在 Termux 中打开。
+
+桌面控制台使用同一适配器。启动 `orca serve` 前，在该进程环境中设置 `ORCA_BILI_PYTHON` 为已安装 bili-agent 的 Python 绝对路径，`ORCA_BILI_ADAPTER` 为绝对路径 `tools/orca-bili.py`；未设置时不提供 B 站工具。在本机控制台启用工具后即可使用 linux_bili_catalog、linux_bili_run 和 linux_bili_job。局域网服务、定时任务和 OneBot 不提供此入口。
 
 ## 原样加载 Harness 工具
 

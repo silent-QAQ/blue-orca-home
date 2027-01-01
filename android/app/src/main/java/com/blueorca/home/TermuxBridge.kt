@@ -26,7 +26,7 @@ private const val INSTALL = """import json, sys, os, tempfile, pathlib
 root = pathlib.Path.home() / '.local/bin'
 root.mkdir(parents=True, exist_ok=True)
 payload = json.loads(sys.stdin.readline())
-for name in ('orca-dsh.mjs', 'orca-linux-bridge'):
+for name in ('orca-dsh.mjs', 'orca-linux-bridge', 'orca-bili.py'):
     with tempfile.NamedTemporaryFile(dir=root, delete=False) as tmp:
         tmp.write(payload[name].encode())
     os.replace(tmp.name, root / name)
@@ -79,6 +79,7 @@ internal fun TermuxBridgePane(visible: Boolean) {
                 if (method == "install") {
                     fun asset(name: String) = context.assets.open(name).bufferedReader().use { it.readText() }
                     request.put("orca-linux-bridge", asset("orca-linux-bridge.py")).put("orca-dsh.mjs", asset("orca-dsh.mjs"))
+                        .put("orca-bili.py", asset("orca-bili.py"))
                 } else if (method == "call_tool") {
                     require(args.toByteArray().size <= 16_384) { "参数不能超过 16 KiB" }
                     request.put("name", tool.trim()).put("args", JSONObject(args))
@@ -115,8 +116,11 @@ internal fun TermuxBridgePane(visible: Boolean) {
                 Text("""Harness 示例：
 {"plugins":[{"path":"~/plugins/greet.ts"}],"allow":["greet"]}
 MCP 示例：
-{"argv":["/绝对路径/服务","--stdio"],"allow":["search"]}""")
+{"argv":["/绝对路径/服务","--stdio"],"allow":["search"]}
+B 站完整命令（先执行 python -m pip install bili-agent==1.4.0 typer==0.24.1）：
+{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp"],"allow":["bili_catalog","bili_run","bili_job"]}""")
             }
+            Text("B 站工具支持扫码登录、视频阅读、消息、评论私信、动态、投稿和数据查询。先查命令目录，再提交任务并查询进度。任务在 Termux 中继续运行，停止等待不会撤销发布。登录二维码和视频画面路径属于 Termux，需在 Termux 中打开。")
             TextButton(onClick = {
                 runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/silent-QAQ/blue-orca-home/blob/main/docs/linux-tool-bridge.md"))) }
                     .onFailure { result = "无法打开浏览器" }
@@ -134,7 +138,7 @@ MCP 示例：
                 Text("聊天和 Agent 可调用以上工具", Modifier.weight(1f))
                 Switch(active != null, { LinuxTools.catalog.value = if (it) discovered else null }, enabled = ready && discovered != null)
             }
-            Text("仅本次应用运行、主界面在前台时有效。模型支持简单参数工具，复杂参数可手动调用。工具说明和执行结果会发送给模型。设置中的工具权限关闭时不可用；按需确认会展示参数，完全允许时自动执行。")
+            Text("仅本次应用运行、主界面在前台时有效。模型支持简单参数工具，复杂参数可手动调用。工具说明和执行结果会发送给模型。设置中的工具权限关闭时不可用；按需确认会展示参数，完全允许时自动执行，B 站 bili_run 仍需逐次确认。")
             OutlinedTextField(tool, { tool = it.take(128) }, Modifier.fillMaxWidth(), label = { Text("工具名称") }, singleLine = true)
             OutlinedTextField(args, { args = it }, Modifier.fillMaxWidth(), label = { Text("参数（JSON 对象）") })
             Button(onClick = { launch("call_tool") }, enabled = ready && tool.isNotBlank()) { Text("手动调用") }

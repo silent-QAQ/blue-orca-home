@@ -1,4 +1,6 @@
 /target/
+/.bili-env/
+/.bili-install.log
 /android/.gradle/
 /android/.kotlin/
 /android/.idea/

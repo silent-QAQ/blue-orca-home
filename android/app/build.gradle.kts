@@ -28,10 +28,10 @@ android {
         minSdk = api
         targetSdk = 36
         testInstrumentationRunner = "com.blueorca.home.BrowserSmoke"
-        versionCode = providers.gradleProperty("orcaVersionCode").orElse("30").get().toInt().also {
+        versionCode = providers.gradleProperty("orcaVersionCode").orElse("31").get().toInt().also {
             require(it in 3..2_100_000_000) { "orcaVersionCode 必须高于已有的 v2 安装包" }
         }
-        versionName = providers.gradleProperty("orcaVersionName").orElse("0.2.0-beta.9").get()
+        versionName = providers.gradleProperty("orcaVersionName").orElse("0.2.0-beta.10").get()
         ndk { abiFilters += abis }
     }
     androidResources { noCompress += listOf("wav") }
@@ -66,7 +66,7 @@ android {
 }
 
 val bridgeAssets = tasks.register<Sync>("bridgeAssets") {
-    from(workspace.resolve("tools")) { include("orca-linux-bridge.py", "orca-dsh.mjs") }
+    from(workspace.resolve("tools")) { include("orca-linux-bridge.py", "orca-dsh.mjs", "orca-bili.py") }
     into(layout.buildDirectory.dir("generated/bridgeAssets"))
 }
 android.sourceSets.getByName("main").assets.directories.add(layout.buildDirectory.dir("generated/bridgeAssets").get().asFile.path)

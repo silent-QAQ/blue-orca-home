@@ -3,6 +3,7 @@
 mod api;
 mod channel;
 mod lan;
+mod local_tools;
 mod publish;
 mod town;
 mod vault;
@@ -300,7 +301,7 @@ async fn unlock(State(app): State<App>, body: Bytes) -> ApiResult {
         attempts.push_back(Instant::now());
     }
     let dir = app.dir.clone();
-    let (vault, _permit) =
+    let (mut vault, _permit) =
         spawn_blocking(move || Vault::unlock(&dir, password, create).map(|vault| (vault, permit)))
             .await
             .map_err(|_| invalid(BUSY))?
@@ -311,6 +312,7 @@ async fn unlock(State(app): State<App>, body: Bytes) -> ApiResult {
                     reason
                 })
             })?;
+    vault.1 = app.local_publish;
     let cookie = format!("{}={}", app.cookie_name, vault::token().map_err(invalid)?);
     let csrf = vault::token().map_err(invalid)?;
     let response = (
