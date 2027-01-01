@@ -92,6 +92,9 @@ internal fun SocialPage() {
                     settings.apply {
                         javaScriptEnabled = true
                         domStorageEnabled = true
+                        setSupportZoom(true)
+                        builtInZoomControls = true
+                        displayZoomControls = false
                         allowFileAccess = false
                         allowContentAccess = false
                         mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
