@@ -265,7 +265,7 @@ internal class ChatThread(
                 if (forward && rows.isEmpty()) { error = "历史已变化，请回到最新。"; return@launch }
                 showPage(rows, size, more, forward)
                 ready = true
-                if (!more && !forward && page.isNotEmpty()) refreshToolSummaries()
+                if (!more && !forward && rows.isNotEmpty()) refreshToolSummaries()
             } catch (e: Exception) { error = chatError(e) }
             finally { loading = false }
         }
