@@ -55,3 +55,13 @@ test('cancel restores both corners; mouse still selects without toggle',()=>{
   assert.equal(ctx.tripCorner.x,1);assert.equal(ctx.selected.y,4);assert.equal(canvas.dataset.dragging,undefined);
   assert.equal(fixture({}).b.click,undefined);
 });
+
+test('touch swipes never replace a tap, even after returning to the start',()=>{
+  const {ctx,send}=fixture();
+  send('down',1,1);send('up',1,1);
+  assert.deepEqual({...ctx.selected},{x:1,y:1});
+  send('down',0,0);send('up',6,5);
+  assert.deepEqual({...ctx.selected},{x:1,y:1});
+  send('down',0,0);send('move',6,5);send('up',0,0);
+  assert.deepEqual({...ctx.selected},{x:1,y:1});
+});

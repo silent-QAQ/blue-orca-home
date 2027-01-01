@@ -530,10 +530,15 @@ function bindMapGestures(canvas, p, s, n, inspect) {
     canvas.setPointerCapture(e.pointerId);
     canvas.dataset.dragging='true';
     drag = {id:e.pointerId,start,old:selected,corner:tripCorner,
-      area:e.pointerType!=='touch' || touchArea};
+      x:e.clientX,y:e.clientY,area:e.pointerType!=='touch' || touchArea};
   };
   canvas.onpointermove = e => {
-    if (drag?.id!==e.pointerId || n!==view || !drag.area || (s.work && !s.trip)) return;
+    if (drag?.id!==e.pointerId || n!==view) return;
+    if (!drag.area) {
+      if (Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>10) drag.swiped=true;
+      return;
+    }
+    if (s.work && !s.trip) return;
     const end = tile(e);
     if (!end || (end.x===drag.start.x && end.y===drag.start.y && !drag.moved)) return;
     drag.moved = true;
@@ -551,6 +556,11 @@ function bindMapGestures(canvas, p, s, n, inspect) {
     if (drag?.id!==e.pointerId || n!==view) return;
     delete canvas.dataset.dragging;
     const end = tile(e);
+    // A diagonal swipe can end without the browser taking over vertical scrolling.
+    if (!drag.area && (drag.swiped || Math.hypot(e.clientX-drag.x,e.clientY-drag.y)>10)) {
+      drag=null;
+      return;
+    }
     // A fast drag may deliver the final cell only on pointerup.
     if (end && drag.area && (!s.work || s.trip) &&
         (end.x!==drag.start.x || end.y!==drag.start.y)) tripCorner=drag.start;
