@@ -4921,7 +4921,7 @@ def frontier_trip_web_farm(land=False, channel=False):
             browser.close()
 
 
-def frontier_trip_mobile():
+def frontier_trip_mobile(*, natural=False):
     """Exercise the complete web map using a mobile viewport and touch events."""
     from playwright.sync_api import sync_playwright
     x = 5024
@@ -4957,11 +4957,32 @@ def frontier_trip_mobile():
             assert not errors,errors
             page.close()
             await_sql("SELECT count(*) FROM gather_nodes WHERE worker='alice'",'1')
-            sql("UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+            if natural:
+                started = time.monotonic()
+                remaining = float(sql("SELECT extract(epoch FROM finish_at-now()) FROM gather_nodes WHERE worker='alice'"))
+                assert remaining > 0, remaining
+                print('Natural gathering, seconds remaining:', remaining, flush=True)
+                while sql("SELECT status FROM field_trips WHERE owner='alice'") != 'done':
+                    if time.monotonic() - started > remaining + 30:
+                        raise AssertionError('Offline gathering did not settle by its deadline')
+                    time.sleep(1)
+                elapsed = time.monotonic() - started
+                assert elapsed + 0.5 >= remaining, (elapsed, remaining)
+                print('Natural gathering elapsed:', round(elapsed, 1))
+            else:
+                sql("UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='alice'")
             await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
             inventory=api('/api/v2/game/state')['inventory']
             assert sum(b['quantity'] for b in inventory if b['item']=='wood')==2
             assert sql("SELECT sum(delta) FROM material_log WHERE owner='alice' AND item='wood'")=='2'
+            if natural:
+                stop()
+                start()
+                again = api('/api/v2/game/state')
+                assert again['trip']['status'] == 'done' and again['trip']['gains'] == {'wood': 2}
+                assert sum(b['quantity'] for b in again['inventory'] if b['item'] == 'wood') == 2
+                assert sql("SELECT count(*),sum(delta) FROM material_log WHERE owner='alice' AND item='wood'") == '1|2'
+                print('Restart confirmed a single two-wood credit')
             print('mobile touch selection, close, inventory and ledger passed')
         finally:
             browser.close()
@@ -5227,7 +5248,7 @@ def frontier_area():
 
 
 FRONTIER_MODES = {
-    '--agent-fish', '--soak', '--web-channel', '--channel', '--trip-web-land', '--trip-land', '--trip-web-farm', '--trip-farm', '--trip-fish', '--trip-race', '--trip-mobile', '--trip-web', '--trip', '--area',
+    '--agent-fish', '--soak', '--web-channel', '--channel', '--trip-web-land', '--trip-land', '--trip-web-farm', '--trip-farm', '--trip-fish', '--trip-race', '--trip-mobile', '--trip-mobile-natural', '--trip-web', '--trip', '--area',
     '--agent-cli', '--sale-replan', '--adaptive-home', '--autonomous-fresh-home', '--home-reserve', '--return-trip',
     '--contention', '--reconnect', '--adaptive', '--adaptive-weather', '--autonomous',
     '--autonomous-home', '--autonomous-rent', '--autonomous-village', '--budget', '--market',
@@ -5333,8 +5354,8 @@ if __name__ == "__main__":
                 frontier_trip_fish()
             elif selected_mode == "--trip-race":
                 frontier_trip_race()
-            elif selected_mode == "--trip-mobile":
-                frontier_trip_mobile()
+            elif selected_mode in ("--trip-mobile", "--trip-mobile-natural"):
+                frontier_trip_mobile(natural=selected_mode == "--trip-mobile-natural")
             elif selected_mode == "--trip-web":
                 frontier_trip_web()
             elif selected_mode == "--trip":
