@@ -1623,6 +1623,9 @@ class Agent:
                 # failed search itself. Expired products need no reservation.
                 if free == 1 and job["kind"] == "production" and job["venue_id"] != site:
                     reserved_until = min(remaining, reserved_until or 30)
+                # A failed walk is no reason to defer a local production claim.
+                if job["kind"] == "production" and job["venue_id"] == site:
+                    self.pickup_retry.pop(job["id"], None)
                 if job["id"] not in self.pickup_retry:
                     jobs.append((job["venue_id"] != site, remaining, job))
         for remote, _, job in sorted(jobs, key=lambda j: j[:2]):

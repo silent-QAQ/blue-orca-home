@@ -84,7 +84,7 @@ class GardenTest(unittest.TestCase):
         self.assertLessEqual(sum(map(abs,pos)), 284)
         self.agent.cell = lambda state,p: (False,None,False)
         self.assertIsNone(decide(pos))
-        self.agent.pickup_retry.clear()
+        self.assertIn('boat', self.agent.pickup_retry)
         self.assertEqual(decide((0,0), 'center')[:2],
                          ('production.claim', dict(venue_id='center', job_id='boat')))
 
