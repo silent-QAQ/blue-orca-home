@@ -442,6 +442,7 @@ class Agent:
         self.supply_after = 0
         self.trade_after = 0
         self.pickups = []
+        self.production_due = None
         self.pickup_retry = {}
         self.returned_lots = set()
         self.model_choice = model_choice
@@ -1339,19 +1340,47 @@ class Agent:
             return choice
         return None
 
+    def production_errand(self, state, here, job):
+        """Stay near the original tower, even after restarting outside its doors."""
+        if not self.autonomous or "work" not in self.scopes:
+            return None
+        if self.towers is None:
+            self.towers = self.client.game("game/travel")["towers"]
+        tower = next((t for t in self.towers if t["id"] == job["venue_id"]), None)
+        if not tower:
+            return None
+        distance = abs(here[0]-tower["x"]) + abs(here[1]-tower["y"])
+        if distance > 48:
+            return None
+        remaining = seconds_until(job["wake_at"], state["server_time"])
+        free = state["inventory_capacity"] - len(state["inventory"])
+        # Stone takes up to 60 seconds. Allow one second per step each way,
+        # plus time for the next server refresh. Never spend the last slot.
+        if free >= 2 and remaining > 60 + 2*48 + 15:
+            choice = self.collect(state, here, MATERIALS, max_steps=48-distance)
+            if choice[0]:
+                self.reason = "制造期间就近采集，保留成品空位"
+                return choice
+        if state["location"].get("tower_id") != tower["id"]:
+            step, _ = self.route(state, here, tower=tower, max_steps=64)
+            if step:
+                self.reason = "返回原塔等待制造完成"
+                return self.move(here, step)
+        return None
+
     def manufacture(self, state, bench, plans):
         """Use the server's expanded bill, including any intermediate goods already owned."""
         venue = plans["venue_id"]
         if not venue or venue != bench["venue_id"]:
             return None
         full = len(state["inventory"]) >= state["inventory_capacity"]
-        for job in plans["jobs"]:
-            if job["venue_id"] != venue:
-                continue
+        local = [j for j in plans["jobs"] if j["venue_id"] == venue]
+        for job in local:
             if job["status"] == "ready" and not full:
                 self.reason = f"领取制造成品 · {job['output_item']}"
                 return "production.claim", dict(venue_id=venue, job_id=job["id"]), None, 0.4
-            if job["status"] == "running":
+        for job in local:
+            if job["status"] == "running" and not full:
                 self.reason = f"等待制造计划完成 · {job['output_item']}"
                 return None, {}, None, max(1, min(15, seconds_until(job["finishes_at"], state["server_time"])))
         if plans["jobs"] or bench["jobs"] or not (prices := self.current_prices(state)):
@@ -1634,6 +1663,8 @@ class Agent:
             if (waiting := self.wait_for_commission(tasks)):
                 return waiting
             if self.autonomous:
+                self.production_due = next((j for j in tasks["tasks"] if j["kind"] == "production"
+                                            and j["status"] == "running" and j.get("wake_at")), None)
                 self.pickups = [j for j in tasks["tasks"] if
                                 (j["kind"] in ("market_pickup", "processing", "production") and j["status"] == "ready")
                                 or (j["kind"] == "commission" and j["status"] in ("done", "refunded"))]
@@ -1660,6 +1691,9 @@ class Agent:
                 return trade
         if self.autonomous and (pickup := self.recover_pickup(state, here, at_site, now)):
             return pickup
+        if (self.production_due and not self.pickups and not preparing and self.preference == "auto"
+                and (choice := self.production_errand(state, here, self.production_due))):
+            return choice
         if self.preference == "earn" and offer:
             return self.sell(offer)
         if self.preference == "home" and needs_home and not stocked:

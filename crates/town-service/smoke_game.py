@@ -720,6 +720,37 @@ def frontier_manufacturing():
             (status,),
         )
 
+    from town_agent import Agent, Client
+    sql("INSERT INTO inventory_batches(id,owner,item,quantity,source_key) "
+        "VALUES('automatic-wheat','alice','crop:1',2,'fixture')")
+    auto = act("alice", "production.start", dict(venue_id=tower, plan_id="bread_from_wheat", runs=1))["result"]["id"]
+    act("alice", "control.grant", {})
+    client = Client(url, token="agent:alice")
+    agent = Agent(client, client.game("game/control"), autonomous=True)
+    before = client.game("game/state")["location"]
+    agent.tick()
+    assert "就近采集" in agent.reason, agent.reason
+    assert client.game("game/state")["location"] != before
+    sql("UPDATE players SET x=5300,y=5300,last_move=0,view_epoch=view_epoch+1,"
+        "tower_ready_at=now()+interval '10 minutes' WHERE id='alice'")
+    sql(f"UPDATE frontier_production_jobs SET finishes_at=now()-interval '1 second' WHERE id='{auto}'")
+    stop()
+    start()
+    client = Client(url, token="agent:alice")
+    fresh = Agent(client, client.game("game/control"), autonomous=True)
+    fresh.tick()
+    walked = client.game("game/state")["location"]
+    assert (walked["x"], walked["y"]) != (300, 300) and not walked.get("tower_id"), fresh.reason
+    sql("UPDATE players SET tower_ready_at=DEFAULT WHERE id='alice'")
+    fresh.tick()
+    assert client.game("game/state")["location"]["tower_id"] == tower, fresh.reason
+    fresh.tick()
+    assert sql(f"SELECT claimed_at IS NOT NULL FROM frontier_production_jobs WHERE id='{auto}'") == 't', fresh.reason
+    act("alice", "control.take", {})
+    act("alice", "production.claim", dict(venue_id=tower, job_id=auto), 409)
+    for table, column in [("inventory_batches", "quantity"), ("material_log", "delta")]:
+        assert sql(f"SELECT sum({column}) FROM {table} WHERE owner='alice' AND item='bread'") == '1'
+    print("Automatic production: nearby errand, restart, pickup and duplicate rejection passed")
     preview = api(base + "production/preview/rune_ferry_from_raw/1")
     assert preview["output_item"] == "rune_ferry"
     assert preview["base_duration_ms"] == 88 * 60 * 1000

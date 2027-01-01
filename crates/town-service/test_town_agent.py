@@ -300,6 +300,30 @@ class GardenTest(unittest.TestCase):
         plans["jobs"][0]["venue_id"] = "center"
         self.assertEqual(self.agent.manufacture(self.state, bench, plans)[0], "production.claim")
 
+    def test_production_ready_behind_running(self):
+        bench = dict(venue_id="center", jobs=[])
+        running = dict(status="running", venue_id="center", output_item="bread",
+                       finishes_at="2026-12-28T16:30:00Z")
+        plans = dict(venue_id="center", jobs=[running, dict(running, status="ready", id="first")])
+        choice = self.agent.manufacture(self.state, bench, plans)
+        self.assertEqual(choice[:2], ("production.claim", dict(venue_id="center", job_id="first")))
+
+    def test_production_errand_limits(self):
+        job = dict(venue_id="center", wake_at="2026-12-28T16:30:00Z")
+        self.agent.cell = lambda s,p: (p != (19,0), dict(x=19,y=0,generation=1,item="wood",
+                                                       working=False) if p == (19,0) else None, False)
+        def plan(x):
+            return self.agent.production_errand(self.state, (x,0), job)
+        self.assertEqual(plan(18)[0], "work.gather")
+        self.assertIsNone(plan(49))
+        self.state["inventory_capacity"] = 1
+        self.assertEqual(plan(18)[1], dict(dx=-1, dy=0))
+        self.state["inventory_capacity"] = 2
+        job["wake_at"] = "2026-12-28T16:00:00Z"
+        self.assertEqual(plan(18)[1], dict(dx=-1, dy=0))
+        self.agent.scopes.clear()
+        self.assertIsNone(plan(18))
+
     def test_construction_wait_then_takeover(self):
         self.state["work"] = dict(type="home.assist", finish_at_ms=2000000000000)
         self.client.game.side_effect = [self.control, self.state, dict(control=dict(mode="human"))]
