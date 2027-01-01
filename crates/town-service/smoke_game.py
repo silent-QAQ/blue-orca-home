@@ -727,10 +727,29 @@ def frontier_manufacturing():
     act("alice", "control.grant", {})
     client = Client(url, token="agent:alice")
     agent = Agent(client, client.game("game/control"), autonomous=True)
-    before = client.game("game/state")["location"]
-    agent.tick()
-    assert "就近采集" in agent.reason, agent.reason
-    assert client.game("game/state")["location"] != before
+    def count_item(state, item):
+        return sum(b["quantity"] for b in state["inventory"] if b["item"] == item)
+
+    initial = client.game("game/state")
+    # Drive the real policy until it starts work, not just its first move.
+    for _ in range(49):
+        delay = agent.tick()
+        assert "就近采集" in agent.reason, agent.reason
+        snapshot = client.game("game/state")
+        if snapshot["work"]:
+            break
+        time.sleep(delay)
+    assert snapshot["work"]
+    item = sql("SELECT item FROM gather_nodes WHERE worker='alice'")
+    assert item in ("wood", "stone"), item
+    sql("UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+    gathered = client.game("game/state")
+    assert not gathered["work"]
+    gain = count_item(gathered, item) - count_item(initial, item)
+    assert gain > 0, (item, gain)
+    assert any(t["id"] == auto and t["status"] == "running" for t in client.game("game/tasks")["tasks"])
+    print("Collected during production:", item, gain)
+    sql("DELETE FROM inventory_batches WHERE owner='alice' AND item IN ('wood','stone')")
     sql("UPDATE players SET x=5300,y=5300,last_move=0,view_epoch=view_epoch+1,"
         "tower_ready_at=now()+interval '10 minutes' WHERE id='alice'")
     sql(f"UPDATE frontier_production_jobs SET finishes_at=now()-interval '1 second' WHERE id='{auto}'")
