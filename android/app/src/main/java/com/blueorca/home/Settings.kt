@@ -230,7 +230,7 @@ private fun GithubUpdateSettings() {
     }
 }
 
-private fun updateSize(bytes: Long): String = when {
+internal fun updateSize(bytes: Long): String = when {
     bytes < 1024 -> "$bytes B"
     bytes < 1024 * 1024 -> java.lang.String.format(java.util.Locale.ROOT, "%.1f KiB", bytes / 1024.0)
     else -> java.lang.String.format(java.util.Locale.ROOT, "%.2f MiB", bytes / 1048576.0)

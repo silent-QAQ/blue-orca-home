@@ -10,7 +10,6 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import java.util.concurrent.atomic.AtomicInteger
 import android.os.Build
 import androidx.core.content.FileProvider
 import org.json.JSONObject
@@ -54,6 +53,23 @@ internal object GithubUpdate {
     ).map { Route(it, "https://$it/") } + Route("api.gitproxy.dev", "https://api.gitproxy.dev/", stripScheme = true)
     val mirrorCount = routes.size - 1
     val sampleBudgetBytes = SAMPLE.toLong() * routes.size
+    // Official termux/termux-app v0.118.3 release sizes and github-debug_sha256sums.
+    private val pinned = listOf(
+        Triple("termux-app_v0.118.3+github-debug_universal.apk", 117775723L, "7600078440c3c34ef050bc009b00fc3215cb87ec4a449e01a696f74cf4249db2"),
+        Triple("termux-app_v0.118.3+github-debug_arm64-v8a.apk", 35106607L, "72fdb596045116bf5ba1b5bdf5b26fddb9acc0bd074ad9f2da9eb0ae85e83a4e"),
+        Triple("termux-app_v0.118.3+github-debug_armeabi-v7a.apk", 32250911L, "89416397b70f9ff67a0044e8abe6ef82487cd48fcf543e2d23e02688cc541cf0"),
+        Triple("termux-app_v0.118.3+github-debug_x86_64.apk", 35189933L, "3550e61f4d9eb49b712fd1bd9519dc37085a4d8eb597c57a340f0a64859b7144"),
+        Triple("termux-app_v0.118.3+github-debug_x86.apk", 34345191L, "b6a980ac2fbda1c61edc7be389ce69da9a90af8444d27164b5e20b7a22442570"),
+    )
+    fun latestTermuxFallback(abis: List<String>) = latestTermuxAsset("v0.118.3",
+        pinned.map { it.first to it.second }, pinned.joinToString("\n") { "${it.third}  ${it.first}" }, abis)
+
+    val routeNames = routes.map { it.name }
+    fun orderRoutes(rates: Map<String, Long>, preferred: String?, retryUnmeasured: Boolean): List<String> {
+        val ranked = routeNames.filter { (rates[it] ?: 0L) > 0L }.sortedByDescending { rates[it] }
+        return (listOfNotNull(preferred?.takeIf { it in routeNames }) + ranked + official.name +
+            (if (retryUnmeasured) routeNames else emptyList())).distinct()
+    }
 
     fun currentVersion(context: Context): Long {
         val info = context.packageManager.getPackageInfo(context.packageName, 0)
@@ -141,20 +157,22 @@ internal object GithubUpdate {
         } finally { c.disconnect() }
     }
 
-    private suspend fun ranked(url: String, size: Long, version: String, report: (UpdateState) -> Unit): List<Route> = coroutineScope {
-        val done = AtomicInteger()
-        report(UpdateState("正在测速 0/${routes.size}", version))
-        val results = routes.map { route ->
+    private suspend fun probe(url: String, size: Long, version: String, report: (UpdateState) -> Unit): Map<String, Long> = coroutineScope {
+        val results = mutableMapOf<String, Long>()
+        report(UpdateState("正在测速 0/${routes.size}", version, probing = true))
+        routes.map { route ->
             async(Dispatchers.IO) {
                 val speed = try { measure(route, url, size) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { 0L }
-                synchronized(done) { report(UpdateState("正在测速 ${done.incrementAndGet()}/${routes.size}", version)) }
-                route to speed
+                synchronized(results) {
+                    results[route.name] = speed
+                    report(UpdateState("正在测速 ${results.size}/${routes.size}", version,
+                        rates = results.toMap(), probing = true))
+                }
             }
         }.awaitAll()
-        // Some otherwise usable CDNs reject byte ranges. Always keep the official full GET.
-        (results.filter { it.second > 0 }.sortedByDescending { it.second }.map { it.first } + official).distinct()
+        results.toMap()
     }
 
     suspend fun downloadAndVerify(context: Context, update: GithubReleaseUpdate, accelerate: Boolean,
@@ -168,18 +186,21 @@ internal object GithubUpdate {
 
     internal suspend fun downloadApk(context: Context, url: String, size: Long, hash: String,
                                      version: String, fileName: String, accelerate: Boolean,
-                                     report: (UpdateState) -> Unit, verify: (File) -> Unit): File {
+                                     report: (UpdateState) -> Unit, preferred: String? = null, verify: (File) -> Unit): File {
         require(size in 1..MAX_APK && hash.matches(Regex("[0-9a-f]{64}"))) { "安装包校验信息无效" }
         require(fileName in setOf(APK_NAME, "termux-app.apk"))
         val dir = File(context.filesDir, "updates").apply { mkdirs() }
         require(dir.isDirectory && !dir.isSymbolicLinkCompat()) { "下载目录不可用" }
-        val candidates = if (accelerate) ranked(url, size, version, report) else listOf(official)
+        val rates = if (accelerate) probe(url, size, version, report) else emptyMap()
+        val candidates = if (accelerate) orderRoutes(rates, preferred, fileName == "termux-app.apk")
+            .map { name -> routes.first { it.name == name } } else listOf(official)
+        val failed = mutableListOf<String>()
         val temp = File.createTempFile("download-", ".part", dir)
         try {
             for ((index, route) in candidates.withIndex()) {
                 currentCoroutineContext().ensureActive()
-                val title = if (index == 0) "正在下载 · ${route.name}" else "线路失败，切换至 ${route.name}（${index+1}/${candidates.size}）"
-                val active = UpdateState(title, version, total = size)
+                val title = if (index == 0) "正在下载 · ${route.name}" else "上一线路失败，切换至 ${route.name}（${index+1}/${candidates.size}）"
+                val active = UpdateState(title, version, total = size, rates = rates, selected = route.name, failed = failed.toList())
                 report(active)
                 try {
                     download(route.address(url), temp, size) { bytes, speed ->
@@ -190,6 +211,8 @@ internal object GithubUpdate {
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
+                    failed.add(route.name)
+                    report(active.copy(failed = failed.toList()))
                     if (index == candidates.lastIndex) throw e
                     continue
                 }
@@ -218,13 +241,14 @@ internal object GithubUpdate {
         }) } catch (_: ActivityNotFoundException) { error("系统找不到 APK 安装器") }
     }
 
-    internal fun readText(url: String, limit: Int): String {
-        val c = open(url, limit.toLong())
+    internal fun readText(url: String, limit: Int, deadline: Long = 0L): String {
+        val c = open(url, limit.toLong(), deadline = deadline)
         try {
             val bytes = ByteArrayOutputStream()
             c.inputStream.use { input ->
                 val buffer = ByteArray(16 * 1024)
                 while (true) {
+                    if (deadline > 0 && SystemClock.elapsedRealtime() >= deadline) throw java.net.SocketTimeoutException()
                     val count = input.read(buffer)
                     if (count < 0) break
                     require(bytes.size() + count <= limit) { "GitHub 发布信息超过大小限制" }
@@ -245,7 +269,7 @@ internal object GithubUpdate {
             try {
                 c.instanceFollowRedirects = false
                 c.useCaches = false
-                val probeTimeout = if (sample > 0) {
+                val probeTimeout = if (deadline > 0L) {
                     val remaining = deadline - SystemClock.elapsedRealtime()
                     check(remaining > 0) { "测速超时" }
                     minOf(remaining, 2500L).toInt()
@@ -354,7 +378,9 @@ internal object GithubUpdate {
 
 internal data class UpdateState(
     val message: String = "", val version: String = "", val bytes: Long = 0, val total: Long = 0,
-    val rate: Long = 0, val busy: Boolean = true, val cancelling: Boolean = false, val apk: File? = null
+    val rate: Long = 0, val busy: Boolean = true, val cancelling: Boolean = false, val apk: File? = null,
+    val rates: Map<String, Long> = emptyMap(), val probing: Boolean = false,
+    val selected: String = "", val failed: List<String> = emptyList()
 )
 
 // Process owner: leaving Settings only detaches the observer, never the transfer or its file.

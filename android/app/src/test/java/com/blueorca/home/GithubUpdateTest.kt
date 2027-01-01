@@ -40,4 +40,22 @@ class GithubUpdateTest {
         val sum = "a".repeat(64)
         assertEquals(name, GithubUpdate.latestTermuxAsset("v0.118.3", listOf(name to 1000L), "$sum  $name", listOf("mips")).fileName)
     }
+
+    @Test fun offlineManifestUsesAbiOrderAndUniversalFallback() {
+        val apk = GithubUpdate.latestTermuxFallback(listOf("arm64-v8a", "armeabi-v7a"))
+        assertEquals(35106607L, apk.size)
+        assertEquals("72fdb596045116bf5ba1b5bdf5b26fddb9acc0bd074ad9f2da9eb0ae85e83a4e", apk.sha256)
+        assertTrue(GithubUpdate.latestTermuxFallback(emptyList()).fileName.endsWith("_universal.apk"))
+    }
+
+    @Test fun prefersFastestOrManualChoiceAndKeepsFallbacksUnique() {
+        val names = GithubUpdate.routeNames
+        val rates = mapOf(names[1] to 120L, names[2] to 900L, names[0] to 0L)
+        val auto = GithubUpdate.orderRoutes(rates, null, true)
+        assertEquals(listOf(names[2], names[1], names[0]), auto.take(3))
+        assertEquals(names.sorted(), auto.sorted())
+        assertEquals(names[3], GithubUpdate.orderRoutes(rates, names[3], true).first())
+        assertEquals(names, GithubUpdate.orderRoutes(emptyMap(), "unknown", true))
+        assertEquals(listOf(names[0]), GithubUpdate.orderRoutes(emptyMap(), null, false))
+    }
 }

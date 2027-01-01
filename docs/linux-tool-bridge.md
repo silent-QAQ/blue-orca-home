@@ -4,7 +4,7 @@ Android 可通过 Termux 调用一个 MCP stdio 服务，或直接加载一个�
 
 ## 手机首次配置
 
-1. 在「Linux 运行环境 → Termux」下载并安装 [Termux 官方 APK](https://github.com/termux/termux-app/releases)。下载沿用应用更新的 GitHub 加速开关，发布信息和 SHA-256 来自官方。首次打开 Termux 完成初始化。已从其他渠道安装时，Android 可能因签名不同拒绝覆盖。
+1. 在「Linux 运行环境 → Termux」下载并安装 [Termux 官方 APK](https://github.com/termux/termux-app/releases)。首次沿用应用更新的加速设置，可单独开关。开启后并行测速，自动选最快或手选优先线路，失败时自动换线重下。页面显示各线路速度、下载百分比和剩余时间。官方查询失败时使用内置 v0.118.3 清单，按官方大小、SHA-256 和包名校验。首次打开 Termux 完成初始化。已从其他渠道安装时，Android 可能因签名不同拒绝覆盖。
 2. 在 Termux 运行 `pkg install python coreutils` 和 `mkdir -p ~/.config ~/.termux`。修改 `~/.termux/termux.properties` 中的 `allow-external-apps = true` 并运行 `termux-reload-settings`。
 3. 在「工具桥接」点击「安装或更新内置桥接脚本」，按提示允许应用运行 Termux 命令，再点一次安装。它只写入 `~/.local/bin/orca-linux-bridge`、`~/.local/bin/orca-dsh.mjs` 和 `~/.local/bin/orca-bili.py`。此权限允许应用在 Termux 运行命令，白名单仅限制桥接请求，不能隔离插件自身代码。
 4. 按下面任一示例编辑 Termux 的 `~/.config/orca-linux-bridge.json`。点击「连接并列出工具」会启动服务或运行插件的初始化代码，只配置可信文件。点击工具名可手动试用。
