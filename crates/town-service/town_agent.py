@@ -288,7 +288,126 @@ class Journal:
                             (json.dumps(sorted(lots)), self.owner))
 
 
+class FieldTask:
+    """Bounded work-only trip, using public coordinates and inventory deltas."""
+    def __init__(self, coords, targets=None):
+        if any(not -5000 <= v < 5000 for v in coords):
+            raise ValueError('坐标超出世界范围')
+        self.goal = tuple(coords)
+        self.targets = targets
+        if targets is not None:
+            x,y,u,v = coords
+            if abs(x-u) >= 64 or abs(y-v) >= 64:
+                raise ValueError('区域最大 64×64 格')
+            self.rect = min(x,u), min(y,v), max(x,u), max(y,v)
+            if not targets or any(n <= 0 for n in targets.values()):
+                raise ValueError('请指定正数采集目标')
+        self.initial = self.world = self.status = None
+        self.steps = self.retries = 0
+        self.cast = None
+        self.caught_batches = set()
+        self.rejection_count = 0
+        self.last_rejection = None
+
+    def rejected(self, agent, kind, code, target):
+        # Cooldown is an expected delay, not a failed plan. The server may
+        # reject several consecutive moves while the same timer runs.
+        if code == 'COOLDOWN':
+            return
+        signature = (kind, code, target)
+        self.rejection_count = self.rejection_count + 1 if signature == self.last_rejection else 1
+        self.last_rejection = signature
+        if self.rejection_count >= 3:
+            self.end(agent, f'连续三次操作失败，停止专项任务：{kind} · {code} · {target}')
+
+    def accepted(self):
+        self.rejection_count = 0
+        self.last_rejection = None
+
+    def shore(self, agent, state, here):
+        def water(pos):
+            for dx, dy in DIRECTIONS:
+                spot = pos[0]+dx, pos[1]+dy
+                if not self.contains(spot) or spot in agent.failed:
+                    continue
+                chunk = agent.chunk_at(state, spot)
+                if chunk and spot not in chunk[3] and agent.tile_at(chunk[0], spot) in (3, 4):
+                    bank = agent.chunk_at(state, pos)
+                    if bank and agent.tile_at(bank[0], pos) not in (3, 4):
+                        return spot
+            return None
+        step, bank = agent.route(state, here, destination=water, limit=30000)
+        if bank is None:
+            return None, None
+        x, y = water(bank)
+        return step, dict(x=x, y=y, item='fish')
+
+    def contains(self, pos):
+        x,y,u,v = self.rect
+        return x <= pos[0] <= u and y <= pos[1] <= v
+
+    def end(self, agent, message, success=False):
+        self.status = 'done' if success else 'stopped'
+        agent.reason = message
+        return None, {}, None, 0
+
+    def plan(self, agent, state, here):
+        if self.status is not None:
+            return None, {}, None, 0
+        world = state['location']['world_id']
+        if self.world is None:
+            self.world = world
+            self.deadline = time.monotonic() + 8 * 3600
+        if world != self.world or 'work' not in agent.scopes:
+            return self.end(agent, '世界变化或没有劳动权限')
+        agent.failed = {k:v for k,v in agent.failed.items() if v > time.monotonic()}
+        if self.targets is None:
+            if here == self.goal:
+                return self.end(agent, f'已到达 {here}', True)
+            step, node = agent.route(state, here, destination=lambda p: p == self.goal, limit=30000)
+            progress = f'前往 {self.goal}'
+        else:
+            counts = {k:sum(b['quantity'] for b in state['inventory'] if b['item']==k) for k in self.targets}
+            if self.initial is None:
+                self.initial = counts
+            gains = {k:counts[k]-self.initial[k] for k in counts}
+            if 'fish' in counts:
+                if self.cast is not None:
+                    if not any(b['id']==self.cast and b['item']=='fish' for b in state['inventory']):
+                        return self.end(agent, '本次鱼获未确认入包，停止以免重复抛竿')
+                    self.caught_batches.add(self.cast)
+                    self.cast = None
+                gains['fish'] = len(self.caught_batches)
+            need = {k for k in counts if gains[k]<self.targets[k]}
+            progress = ' '.join(f'{k} {gains[k]}/{n}' for k,n in self.targets.items())
+            if not need:
+                return self.end(agent, '采集完成：' + progress, True)
+            materials = need - {'fish'}
+            step, node = (agent.route(state, here, materials, limit=30000, node_filter=self.contains)
+                          if materials else (None, None))
+            if node is None and 'fish' in need:
+                step, node = self.shore(agent, state, here)
+        if time.monotonic() >= self.deadline or self.steps >= 3000:
+            return self.end(agent, '已达到时间或行动上限：' + progress)
+        if node is None:
+            if self.retries < 2:
+                self.retries += 1
+                agent.reason = '刷新视野：' + progress
+                return None, {}, None, 2
+            return self.end(agent, '搜索范围内无可达目标：' + progress)
+        self.retries = 0
+        self.steps += 1
+        agent.reason = progress
+        if step:
+            return agent.move(here, step)
+        if node['item']=='fish':
+            return 'work.fish', dict(x=node['x'], y=node['y']), point(node), 0.25
+        return 'work.gather', {k:node[k] for k in ('x','y','generation')}, point(node), 0.25
+
+
 class Agent:
+    field_task = None
+
     def __init__(self, client, control, *, homestead=False, rent_max=None, village_plan=None,
                  adaptive=False, recruit=None, trust_founder=None, model_choice=None, autonomous=False,
                  journal=None):
@@ -418,7 +537,7 @@ class Agent:
         walkable = not blocked and pos not in walls and (not water or afloat and not obj and pos not in reserved)
         return walkable, obj, walkable and tile in (0, 1, 2, 6) and pos not in reserved and not (obj and obj["working"])
 
-    def route(self, state, start, desired=(), tower=None, destination=None, limit=8500, max_steps=None):
+    def route(self, state, start, desired=(), tower=None, destination=None, limit=8500, max_steps=None, node_filter=None):
         """Bounded breadth-first search; only reads chunks inside the current view."""
         queue = deque([(start, 0)])
         first = {start: None}
@@ -429,15 +548,17 @@ class Agent:
                 return first[here], None
             if destination and destination(here):
                 return first[here], here
-            if max_steps is not None and steps >= max_steps:
+            # Budget counts walking, not gathering from an adjacent tile.
+            at_limit = max_steps is not None and steps >= max_steps
+            if at_limit and not desired:
                 continue
             for dx, dy in DIRECTIONS:
                 there = x + dx, y + dy
                 walkable, node, _ = self.cell(state, there)
                 if (not tower and node and node["item"] in desired and not node["working"]
-                        and there not in self.failed):
+                        and there not in self.failed and (node_filter is None or node_filter(there))):
                     return first[here], node
-                if walkable and there not in first and there not in self.failed:
+                if not at_limit and walkable and there not in first and there not in self.failed:
                     first[there] = first[here] or (dx, dy)
                     queue.append((there, steps + 1))
         return None, None
@@ -574,6 +695,9 @@ class Agent:
             self.pending_action = None
             if self.journal:
                 self.journal.finish(self.returned_lots)
+            if self.field_task and error.code in ('BAG_FULL', 'INVENTORY_FULL'):
+                self.field_task.end(self, '背包已满，停止采集')
+                return 0
             rental_rejected = kind == "rental.sign" and error.code in RENT_REPLAN
             order_rejected = kind == "commission.accept" and error.code in ORDER_REPLAN
             pickup_rejected = kind == "commission.claim" and error.code in ORDER_REPLAN | {"INVENTORY_FULL"}
@@ -622,6 +746,10 @@ class Agent:
                 self.recruit_commit_stale = True
             self.chunks.clear()
             self.reason = f"重新观察：{error.code}"
+            if self.field_task:
+                self.field_task.rejected(self, kind, error.code, target)
+                if self.field_task.status:
+                    return 0
             return 10 if village_rejected else 2
         self.pending_action = None
         if self.journal:
@@ -645,12 +773,20 @@ class Agent:
                 state["resident_id"], self.recruit[1]))
             self.recruit_deadline = time.monotonic() + RECRUIT_WAIT
             self.recruit_commit_stale = False
+        if self.field_task:
+            self.field_task.accepted()
+        if self.field_task and kind == 'work.fish':
+            self.field_task.cast = result['result']['work_id']
+        if self.field_task and kind == 'work.gather':
+            self.chunks.clear()
         return delay
 
     def decide(self, state, here):
         if self.preference == "rest":
             self.reason = "采纳休息建议，保持续约并等待新的目标"
             return None, {}, None, 10
+        if self.field_task:
+            return self.field_task.plan(self, state, here)
         required = set()
         if self.village_plan or self.recruit or self.trust_founder:
             required.update(("organization", "work"))
@@ -883,27 +1019,47 @@ class Agent:
             if self.towers is None:
                 self.towers = self.client.game("game/travel")["towers"]
             for tower in sorted(self.towers, key=lambda t: abs(t["x"] - here[0]) + abs(t["y"] - here[1])):
-                if max(abs(tower["x"] - here[0]), abs(tower["y"] - here[1])) <= 85:
-                    step, _ = self.route(state, here, (), tower)
-                    if step:
-                        break
+                # A radius-85 square includes diagonal walks well beyond the
+                # default BFS budget. Expand only for a visible tower entrance.
+                dx, dy = tower["x"] - here[0], tower["y"] - here[1]
+                if max(abs(dx), abs(dy)) > 85:
+                    entrance = tuple(max(c - 15, min(c + 14, pos))
+                                     for c, pos in zip((tower["x"], tower["y"]), here))
+                    if self.chunk_at(state, entrance) is None:
+                        continue
+                budget = min(90000, max(8500, 2 * (abs(dx) + abs(dy) + 4) ** 2))
+                step, _ = self.route(state, here, (), tower, limit=budget)
+                if step:
+                    break
             if step:
                 self.reason = "带着可收购货物，沿可见路线返塔"
                 return self.move(here, step)
-        if full:
+        # A saleable load can occupy just two stacks, so waiting for every
+        # slot to fill may keep a remote resident gathering indefinitely.
+        loaded = (self.autonomous and sale_ready and not at_tower and not reserve
+                  and not state.get("home") and not state.get("residence")
+                  and state["wallet"]["available_coins"] < HOME_CASH_BUFFER
+                  and sum(b["quantity"] // 4 for b in materials) >= 5)
+        if full or loaded:
             ready = state["cooldowns"]["tower_ready_at"]
             if (self.adaptive and not at_tower and sale_ready and self.towers
                     and (not ready or seconds_until(ready, state["server_time"]) <= 0)):
                 tower = min(self.towers, key=lambda t: abs(t["x"] - here[0]) + abs(t["y"] - here[1]))
-                self.reason = "背包已满且无可达步行路线，传送回塔出售"
+                self.reason = "已备好可售货物且没有可达步行路线，传送回塔出售"
                 return "move.teleport", dict(mode="tower", target_id=tower["id"]), None, 0.7
+            if loaded and ready and self.towers:
+                self.reason = "货物已够返塔，等待传送冷却后出售"
+                return None, {}, None, max(.25, min(15, seconds_until(ready, state["server_time"])))
             self.reason = "背包已满，等待可用收购或调整库存"
             return None, {}, None, 15
         partial = {b["item"] for b in materials if b["quantity"] < 4}
-        choice = self.collect(state, here, partial or MATERIALS)
-        if choice[0] is None and partial:
-            return self.collect(state, here, MATERIALS)
-        return choice
+        if partial:
+            # Prefer completing a lot locally. If that resource is depleted,
+            # do not pass nearby alternatives on a long cross-map walk.
+            choice = self.collect(state, here, partial, max_steps=9 if self.autonomous else None)
+            if choice[0] is not None:
+                return choice
+        return self.collect(state, here, MATERIALS)
 
     def farm_product(self, item):
         return (item.startswith("crop:") or item in KITCHEN_ITEMS or item in ("egg", "milk")
@@ -1823,6 +1979,10 @@ def main():
     parser.add_argument("--account", required=True)
     parser.add_argument("--memory", help="本地决策日志路径，自主模式默认 ~/.blue-orca/town.sqlite3")
     policy = parser.add_mutually_exclusive_group()
+    policy.add_argument('--navigate', nargs=2, type=int, metavar=('X','Y'), help='步行到指定坐标')
+    policy.add_argument('--gather-area', nargs=4, type=int, metavar=('X1','Y1','X2','Y2'), help='采集区域的两个对角')
+    for resource_id in ('wood','stone','iron_ore','herb','fish'):
+        parser.add_argument('--' + resource_id.replace('_','-'), type=int, help='本次新增数量')
     policy.add_argument("--compose", choices=("f1", "f2", "b1", "f3", "f4", "roof"),
                         help="让模型在从未保存过的指定画布上创作一次后退出")
     policy.add_argument("--paint", metavar="JSON", help="按指定画布版本提交一次像素画稿后退出")
@@ -1838,6 +1998,12 @@ def main():
     parser.add_argument("--decision-model", help="模型名称")
     args = parser.parse_args()
     try:
+        targets = {k:getattr(args,k) for k in ('wood','stone','iron_ore','herb','fish') if getattr(args,k) is not None}
+        if targets and not args.gather_area:
+            parser.error('资源数量需要搭配 --gather-area')
+        task = FieldTask(args.gather_area, targets) if args.gather_area else FieldTask(args.navigate) if args.navigate else None
+        if task and (args.memory or args.rent_max is not None):
+            parser.error('专项劳动不使用经营日志或租房策略')
         draft = read_canvas(args.paint) if args.paint is not None else None
         village_plan = read_village_plan(args.village_plan) if args.village_plan else None
         if args.compose or args.decision_origin or args.decision_model:
@@ -1884,6 +2050,7 @@ def main():
                       village_plan=village_plan, adaptive=args.adaptive, autonomous=args.autonomous,
                       recruit=args.village_recruit,
                       trust_founder=args.trust_village_founder, model_choice=model_choice)
+        agent.field_task = task
         if args.compose or draft:
             result = agent.compose(args.compose, reconnect) if args.compose else agent.paint(draft, reconnect)
             if result is None:
@@ -1897,14 +2064,22 @@ def main():
             if agent.reason != last:
                 print(agent.reason, flush=True)
                 last = agent.reason
+            if task and task.status:
+                return 0 if task.status == 'done' else 2
             time.sleep(delay)
     except KeyboardInterrupt:
+        if task:
+            print("专项任务已中断，未确认完成。", flush=True)
+            return 130
         return 0
     except Failure as error:
         if (args.compose or draft) and error.code in ("CONTROL_LOST", "VERSION_CONFLICT"):
             print(f"画稿未获保存确认：{error.code}，请检查授权并重新读取画布。", flush=True)
             return 1
         if error.code == "CONTROL_LOST":
+            if task:
+                print("控制权已结束，专项任务未确认完成。请核对当前位置和背包后再安排。", flush=True)
+                return 2
             print("控制权已结束，Agent 停止执行。", flush=True)
             return 0
         if error.code == "AGENT_SESSION_ENDED":

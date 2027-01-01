@@ -174,14 +174,12 @@ impl<'a> Network<'a> {
             // A neighbour planted during construction. Release the reservation
             // instead of stranding a busy worker or interrupting that crop.
             self.plots.remove(&pos);
-            tx.execute(
-                "DELETE FROM farm_cells WHERE world_id=$1 AND x=$2 AND y=$3 AND job IS NOT NULL",
-                &[&self.world, &pos.0, &pos.1],
-            )
-            .await
-            .map_err(busy)?;
+            tx.execute("WITH lost AS (DELETE FROM farm_cells WHERE world_id=$1 AND x=$2 AND y=$3 AND job IS NOT NULL RETURNING owner,job)
+              UPDATE field_trips t SET status='paused',reason='WATER_CONFLICT',job=NULL FROM lost WHERE t.owner=lost.owner AND t.job=lost.job AND t.status='running'", &[&self.world,&pos.0,&pos.1]).await.map_err(busy)?;
             return event(tx, &owner, pos, "water_conflict", time).await;
         };
+        tx.execute("WITH finished AS (SELECT owner,job,CASE WHEN ditch THEN 'ditch' ELSE 'till' END AS op FROM farm_cells WHERE world_id=$1 AND x=$2 AND y=$3 AND job IS NOT NULL)
+          UPDATE field_trips t SET job=NULL,wake=now(),gains=jsonb_set(t.gains,ARRAY[f.op],to_jsonb(coalesce((t.gains->>f.op)::int,0)+1)) FROM finished f WHERE t.owner=f.owner AND t.job=f.job AND t.status='running'", &[&self.world,&pos.0,&pos.1]).await.map_err(busy)?;
         tx.execute(
             "UPDATE farm_cells SET job=NULL,finish_at=NULL WHERE world_id=$1 AND x=$2 AND y=$3",
             &[&self.world, &pos.0, &pos.1],

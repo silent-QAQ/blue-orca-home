@@ -35,7 +35,7 @@ class Accounts(http.BaseHTTPRequestHandler):
                     actor_kind=actor_kind,
                     client_id=user + "-" + actor_kind + "-session",
                     active_agent_client_id=(user + "-agent-session" if actor_kind == "human" and
-                                            (user == "alice" or "--autonomous-village" in sys.argv or "--contention" in sys.argv) else None),
+                                            (user == "alice" or "--autonomous-village" in sys.argv or "--contention" in sys.argv or "--return-trip" in sys.argv or "--soak" in sys.argv) else None),
                     expires_at=int(time.time()) + 900,
                     server_time=int(time.time()),
                 )
@@ -2807,6 +2807,89 @@ def frontier_return_trip():
     assert sold["wallet"]["available_coins"] == arrived["wallet"]["available_coins"] + income
     assert len(sold["inventory"]) == capacity - 1
     print("Return trip: controlled undersized batches and cooldown, market backoff, actual full bag teleport and sale passed")
+    # A distant resident with spare slots must still be able to cash out.
+    # Reuse Alice's active grant but reset the disposable full-bag fixture.
+    sql("DELETE FROM inventory_batches WHERE owner='alice'; "
+        "INSERT INTO inventory_batches(id,owner,item,quantity,source_key) VALUES "
+        "('remote-light-kit','alice','wood',20,'fixture'); "
+        "UPDATE players SET x=5300,y=5300,last_move=0,view_epoch=view_epoch+1 WHERE id='alice'")
+    remote = Agent(client, client.game('game/control'), autonomous=True)
+    load = client.game('game/state')
+    assert len(load['inventory']) == 1 < load['inventory_capacity']
+    assert remote.chunk_at(load,(14,14)) is None
+    assert load['cooldowns']['tower_ready_at']
+    assert remote.choose_goal(load,(300,300))[0] is None, remote.reason
+    assert '冷却' in remote.reason, remote.reason
+    # Use the real server's cooldown column, not a forged client decision.
+    sql("UPDATE players SET tower_ready_at=DEFAULT WHERE id='alice'")
+    remote.tick()
+    arrival = client.game('game/state')
+    assert arrival['location']['tower_id']=='tower_center' and arrival['inventory']==load['inventory'], remote.reason
+    assert arrival['cooldowns']['tower_ready_at']
+    preview = next(q for q in client.game('game/market')['previews'] if q['batch_id']=='remote-light-kit')
+    remote.tick()
+    final = client.game('game/state')
+    assert final['wallet']['available_coins'] == load['wallet']['available_coins'] + preview['income']
+    assert sum(b['quantity'] for b in final['inventory'] if b['item']=='wood') == 20-preview['quantity']
+    print('Remote light load: held for cooldown, teleported, sold at quoted price',flush=True)
+    # Reproduce the outer-ring loads observed in the three-resident soak.
+    for user, x, y, wood, stone in [('bob',168,47,54,14), ('eve',128,-47,32,36)]:
+        sql(f"UPDATE players SET x={5000+x},y={5000+y},last_move=0,view_epoch=view_epoch+1 WHERE id='{user}'; "
+            f"INSERT INTO inventory_batches(id,owner,item,quantity,source_key) VALUES "
+            f"('{user}-wood','{user}','wood',{wood},'fixture'),('{user}-stone','{user}','stone',{stone},'fixture')")
+        api(base+'action',user,dict(type='control.grant',args={},key=str(uuid.uuid4()),
+                                    expected_version=api(base+'state',user)['revision']))
+        walker = Client(url,token='agent:'+user)
+        policy = Agent(walker, walker.game('game/control'), autonomous=True)
+        initial = walker.game('game/state')
+        assert point(initial['location']) == (x,y)
+        visited = set()
+        for _ in range(300):
+            state = walker.game('game/state')
+            if state['location'].get('tower_id'):
+                break
+            pos = point(state['location'])
+            assert pos not in visited and state['work'] is None, (user,pos,policy.reason)
+            visited.add(pos)
+            if len(visited) == 41:
+                stop()
+                start()
+                resumed = walker.game('game/state')
+                assert point(resumed['location']) == pos
+                for field in ('inventory', 'wallet', 'cooldowns'):
+                    assert resumed[field] == state[field], (user, field)
+                # Discard all local path and quote caches as on a client restart.
+                policy = Agent(walker, walker.game('game/control'), autonomous=True)
+            policy.tick()
+            sql(f"UPDATE players SET last_move=0 WHERE id='{user}'")
+        else:
+            raise AssertionError((user,policy.reason))
+        assert state['location']['tower_id']=='tower_center' and state['cooldowns']==initial['cooldowns']
+        assert state['inventory']==initial['inventory']
+        policy.tick()
+        income = walker.game('game/state')['wallet']['available_coins']-initial['wallet']['available_coins']
+        assert income>0, (user,policy.reason)
+        assert len(visited) >= 41
+        def verify_sale():
+            current = walker.game('game/state')
+            assert current['wallet']['available_coins'] == initial['wallet']['available_coins'] + income
+            rows = sql(f"SELECT s.item,s.quantity,s.income,l.delta,m.delta FROM frontier_official_sales s "
+                       f"JOIN ledger l ON l.player=s.owner AND l.key=s.request_key "
+                       f"JOIN material_log m ON m.owner=s.owner AND m.operation=s.request_key AND m.item=s.item "
+                       f"WHERE s.owner='{user}'").splitlines()
+            assert len(rows) == 1, rows
+            item, units, price, credit, debit = rows[0].split('|')
+            assert int(price) == int(credit) == income and int(units) == -int(debit) > 0, rows
+            expected = {'wood':wood, 'stone':stone}
+            expected[item] -= int(units)
+            assert all(sum(b['quantity'] for b in current['inventory'] if b['item']==kind)==n
+                       for kind,n in expected.items()), (expected,current['inventory'])
+        verify_sale()
+        stop()
+        start()
+        verify_sale()
+        print(f'Outer ring {(x,y)}: {len(visited)} steps, income {income}, mid-route and post-sale restart verified',flush=True)
+
 
 
 def frontier_contention():
@@ -2876,7 +2959,8 @@ def frontier_autonomous(homestead=False):
         return api(base+"action", data=dict(type="control."+kind, args={},
                    expected_version=api(base+"state")["revision"], key=str(uuid.uuid4())))
 
-    fresh = "--adaptive-home" in sys.argv
+    autonomous_home = "--autonomous-fresh-home" in sys.argv
+    fresh = autonomous_home or "--adaptive-home" in sys.argv
     adaptive = fresh or (homestead and "--with-adaptive" in sys.argv)
     if adaptive:
         # Only the short threshold case adjusts the starting wallet.
@@ -2902,7 +2986,8 @@ def frontier_autonomous(homestead=False):
 
         client.game = record
     control("grant")
-    agent = Agent(client, client.game("game/control"), homestead=homestead and not adaptive, adaptive=adaptive)
+    agent = Agent(client, client.game("game/control"), homestead=homestead and not adaptive,
+                  adaptive=adaptive and not autonomous_home, autonomous=autonomous_home)
     starting_balance = api(base+"state")["wallet"]["available_coins"]
     # Use the generated tower approach. Accelerate only the disposable clocks.
     for _ in range(3000 if fresh else 850 if adaptive else 650 if homestead else 120):
@@ -2942,11 +3027,14 @@ def frontier_autonomous(homestead=False):
             assert balance < HOME_CASH_BUFFER and amount > 0
             assert delta == amount and after == balance + amount, (key, balance, amount, delta, after)
             balance = after
-        assert state["wallet"]["available_coins"] == balance >= HOME_CASH_BUFFER
+        assert state["wallet"]["available_coins"] == balance >= HOME_CASH_BUFFER, (
+            state["wallet"], balance, HOME_CASH_BUFFER, state["inventory"], len(sales),
+            sql("SELECT reason,sum(delta) FROM ledger WHERE player='alice' GROUP BY reason"))
         build_key = keys["home.build"]
         assert sql(f"SELECT item,sum(delta) FROM material_log WHERE owner='alice' AND operation='{build_key}' "
                    "GROUP BY item ORDER BY item") == "stone|-20\nwood|-40"
-        print(f"Adaptive home: {starting_balance} -> {balance}, {len(sales)} sales, construction and ledgers passed")
+        mode = 'Autonomous' if autonomous_home else 'Adaptive'
+        print(f"{mode} home: {actions.count('move.step')} steps, {starting_balance} -> {balance}, {len(sales)} sales, construction and ledgers passed")
     if homestead:
         assert state["home"]["level"] == 1 and state["home"]["size"] == 6
         if not adaptive:
@@ -3701,7 +3789,7 @@ def frontier_homestead():
     user = next(u for u,r in results.items() if r["ok"])
     other = "bob" if user=="alice" else "alice"
     assert results[other]["error"]["code"] == "NODE_CHANGED"
-    assert results[user]["result"]["duration_ms"] == 15000
+    assert results[user]["result"]["duration_ms"] == 45000
     command(user,"move.step",409,dx=0,dy=1)
     command(user,"move.teleport",409,mode="home")
     assert state_of(user)["work"]["item"]=="wood"
@@ -3728,12 +3816,16 @@ def frontier_homestead():
 
     nodes = [n for cx in (41,42) for n in chunk(user,cx,41)["decorations"]
              if 24<=n["x"]<=98 and abs(n["y"])==2 and n["generation"]==1]
+    worked = {"wood": 45000, "stone": 0}
     for item, target in (("wood",19),("stone",10)):
         todo = [n for n in nodes if n["item"]==item][:target]
         assert len(todo)==target
         for n in todo:
             sql(f"UPDATE players SET x={5000+n['x']},y={5000+n['y']//2} WHERE id='{user}'")
-            command(user,"work.gather",x=n["x"],y=n["y"],generation=1)
+            job = command(user,"work.gather",x=n["x"],y=n["y"],generation=1)
+            if item == "stone" and not worked[item]:
+                assert job["duration_ms"] == 60000
+            worked[item] += job["duration_ms"]
             sql(f"UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='{user}'")
             # Resolve the due job before changing its required standing position.
             s = state_of(user)
@@ -3746,8 +3838,8 @@ def frontier_homestead():
             assert command(user,"home.build",(409,),cx=124,cy=6)["error"]["code"]=="MATERIALS_REQUIRED"
             after = state_of(user)["inventory"]
             assert after == s["inventory"], (s["inventory"],after)
-    assert s["skills"]["logging"]["worked_ms"] == 300000
-    assert s["skills"]["quarrying"]["worked_ms"] == 150000
+    assert s["skills"]["logging"]["worked_ms"] == worked["wood"]
+    assert s["skills"]["quarrying"]["worked_ms"] == worked["stone"]
     assert sorted((b["item"],b["quantity"]) for b in s["inventory"]) == [("stone",20),("wood",20),("wood",20)]
     sql(f"UPDATE players SET x=5123,y=5003 WHERE id='{user}'")
     assert command(user,"home.build",(409,),cx=123,cy=3)["error"]["code"]=="PROTECTED"
@@ -4338,8 +4430,707 @@ def browser_test():
         print("Browser and WebSocket passed")
 
 
+def await_sql(query, expected):
+    for _ in range(120):
+        if sql(query) == expected:
+            return
+        time.sleep(.2)
+    raise AssertionError((query, expected, sql(query)))
+
+
+def prepare_channel():
+    base='/api/v2/game/'
+    sql("ALTER TABLE terrain_overlays DROP CONSTRAINT terrain_overlays_tile_check; INSERT INTO terrain_overlays SELECT 'bay',x,y,CASE WHEN x=5168 AND y=5300 THEN 3 ELSE 0 END FROM generate_series(5167,5174) x,generate_series(5299,5301) y; UPDATE players SET x=5171,y=5300,last_move=0 WHERE id='alice'")
+    def send(kind,**args):
+        body=dict(type=kind,key=str(uuid.uuid4()),expected_version=api(base+'state')['revision'],args=args)
+        return api(base+'action',data=body)['result']
+    send('farm.till',x=171,y=300)
+    finish="UPDATE farm_cells SET finish_at=now()-interval '1 second' WHERE job IS NOT NULL"
+    sql(finish)
+    assert not api(base+'state')['fields'][0]['wet']
+    return base,send,finish
+
+
+def frontier_soak():
+    # No time, inventory, terrain or position changes. Only synthetic logins.
+    from town_agent import Agent, Client, point, Failure, transient
+    from collections import Counter, deque
+    duration = int(os.environ.get('TOWN_SOAK_SECONDS','7200'))
+    if not 60 <= duration <= 86400:
+        raise ValueError('TOWN_SOAK_SECONDS must be 60..86400')
+    users = ('alice','bob','eve')
+    base = '/api/v2/game/'
+    records = {}
+    clients = {}
+    start_time = time.monotonic()
+    def log(user, event, **data):
+        print(json.dumps(dict(seconds=round(time.monotonic()-start_time,2), user=user, event=event, **data),ensure_ascii=False),flush=True)
+    def bind(user):
+        client = Client(url,token='agent:'+user)
+        send = client.game
+        r = records[user]
+        def call(path, body=None):
+            try:
+                reply = send(path,body)
+            except Failure as exc:
+                if path=='game/action':
+                    failure=(body['type'],exc.code)
+                    r['errors'][exc.code]+=1
+                    r['repeat']=r['repeat']+1 if r['last_error']==failure else 1
+                    r['last_error']=failure
+                    if r['repeat']==5: r['flags']['repeated_failure']+=1
+                    log(user,'rejected',action=body['type'],code=exc.code)
+                raise
+            if path=='game/action' and body['key'] not in r['keys']:
+                r['keys'].add(body['key'])
+                kind=body['type']
+                r['actions'][kind]+=1
+                if kind!='control.renew':
+                    r['last_error']=None
+                    r['repeat']=0
+                    if kind=='move.step':
+                        r['steps']+=1
+                        delta=(body['args']['dx'],body['args']['dy'])
+                        r['trail'].append(delta)
+                        trail=list(r['trail'])
+                        if len(trail)==10 and all(a[0]==-b[0] and a[1]==-b[1] for a,b in zip(trail,trail[1:])):
+                            r['flags']['oscillation']+=1
+                            r['trail'].clear()
+                        if r['steps']==100: r['flags']['long_walk']+=1
+                    else:
+                        r['steps']=0
+                        r['trail'].clear()
+                    log(user,'action',kind=kind,delta=delta if kind=='move.step' else None)
+            return reply
+        client.game=call
+        return Agent(client,client.game('game/control'),autonomous=True)
+    for u in users:
+        st=api(base+'state',u)
+        assert not st['inventory'] and not st['home'] and st['wallet']['available_coins']==200
+        api(base+'action',u,dict(type='control.grant',args={},key=str(uuid.uuid4()),expected_version=st['revision']))
+        records[u]=dict(actions=Counter(),flags=Counter(),errors=Counter(),keys=set(),last_error=None,repeat=0,steps=0,trail=deque(maxlen=10),low=200,last_progress=start_time,previous=None,next_tick=0,next_sample=0,recovered=None)
+        clients[u]=bind(u)
+    def sample(u):
+        st=api(base+'state',u)
+        r=records[u]
+        now=time.monotonic()
+        balance=st['wallet']['available_coins']
+        r['low']=min(balance,r['low'])
+        pos=point(st['location'])
+        items=Counter()
+        for b in st['inventory']: items[b['item']]+=b['quantity']
+        signature=(pos,balance,dict(items),bool(st['home']),len(st['fields']))
+        if r['previous']!=signature or st['work']:
+            r['last_progress']=now
+        elif now-r['last_progress']>=300:
+            r['flags']['idle_review']+=1
+            r['last_progress']=now
+        r['previous']=signature
+        log(u,'sample',position=pos,balance=balance,items=items,working=bool(st['work']),home=bool(st['home']),weather=st['weather']['current'],reason=clients[u].reason)
+        r['next_sample']=now+10
+    restarted=None
+    with cf.ThreadPoolExecutor(max_workers=3) as pool:
+        while time.monotonic()-start_time<duration:
+            now=time.monotonic()
+            if restarted is None and now-start_time>=duration/2:
+                log('server','restart')
+                stop()
+                start()
+                restarted=time.monotonic()
+                for r in records.values(): r['next_tick']=0
+                continue
+            pending={u:pool.submit(clients[u].tick) for u in users if records[u]['next_tick']<=now}
+            for u,future in pending.items():
+                r=records[u]
+                try:
+                    delay=future.result()
+                except (OSError,Failure) as err:
+                    if not transient(err): raise
+                    r['flags']['transient']+=1
+                    delay=2
+                else:
+                    if restarted is not None and r['recovered'] is None:
+                        r['recovered']=round(time.monotonic()-restarted,2)
+                        log(u,'reconnected',delay=r['recovered'])
+                r['next_tick']=time.monotonic()+max(.25,delay)
+            for u in users:
+                if now>=records[u]['next_sample']: sample(u)
+            time.sleep(.1)
+    for u,r in records.items():
+        sample(u)
+        # Compare each official sale against both journals in one database snapshot.
+        # A material debit can span rows; check the item and the total.
+        audit = sql(f"""
+            SELECT count(*), coalesce(sum(s.income),0),
+                   count(*) FILTER (WHERE s.income <= 0 OR s.quantity <= 0
+                       OR money.entries <> 1 OR money.credit IS DISTINCT FROM s.income
+                       OR goods.debit IS DISTINCT FROM -s.quantity
+                       OR goods.wrong_item <> 0)
+            FROM frontier_official_sales s
+            CROSS JOIN LATERAL (
+                SELECT count(*) AS entries, sum(delta) AS credit FROM ledger
+                WHERE player=s.owner AND key=s.request_key
+            ) money
+            CROSS JOIN LATERAL (
+                SELECT sum(delta) AS debit,
+                       count(*) FILTER (WHERE item IS DISTINCT FROM s.item OR delta >= 0) AS wrong_item
+                FROM material_log WHERE owner=s.owner AND operation=s.request_key
+            ) goods
+            WHERE s.owner='{u}'
+        """)
+        sale_count, sale_income, mismatches = map(int, audit.split('|'))
+        assert sale_count == r['actions']['market.sell'] and mismatches == 0, (u, audit, r['actions'])
+        log(u,'summary',verified_sales=sale_count,official_income=sale_income,actions=r['actions'],errors=r['errors'],flags=r['flags'],min_balance=r['low'],net=r['previous'][1]-200,reconnect=r['recovered'])
+    assert all(r['low']>=0 and r['recovered'] is not None and r['recovered']<=120 and sum(n for k,n in r['actions'].items() if k!='control.renew') for r in records.values())
+
+
+def frontier_channel():
+    base,send,finish=prepare_channel()
+    def start_channel(n):
+        return send('trip.start',area=[168,300,171,300],targets={'ditch':n},irrigate=[171,300])['trip']
+    t=start_channel(1)
+    await_sql("SELECT reason FROM field_trips WHERE owner='alice'",'CHANNEL_LIMIT')
+    assert sql('SELECT count(*) FROM farm_cells WHERE ditch')=='0'
+    send('trip.cancel',trip=t)
+    start_channel(2)
+    for x in (5169,5170):
+        await_sql("SELECT x FROM farm_cells WHERE job IS NOT NULL",str(x))
+        sql(finish)
+    await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
+    state=api(base+'state')
+    assert state['fields'][0]['wet'] and state['trip']['gains']=={'ditch':2}
+    print('Channel: rejected insufficient length before work, source-first route, wet destination passed')
+
+
+def frontier_trip_land():
+    base='/api/v2/game/'
+    sql("ALTER TABLE terrain_overlays DROP CONSTRAINT terrain_overlays_tile_check; INSERT INTO terrain_overlays SELECT 'bay',x,y,0 FROM generate_series(5168,5176) x,generate_series(5298,5302) y; UPDATE players SET x=5171,y=5300,last_move=0,deeds=2 WHERE id='alice'")
+    def send(kind, **args):
+        body=dict(type='trip.'+kind,key=str(uuid.uuid4()),expected_version=api(base+'state')['revision'],args=args)
+        return api(base+'action',data=body)['result']['trip']
+    jobs="SELECT count(*) FROM farm_cells WHERE owner='alice' AND job IS NOT NULL"
+    status="SELECT status FROM field_trips WHERE owner='alice'"
+    finish="UPDATE farm_cells SET finish_at=now()-interval '1 second' WHERE job IS NOT NULL"
+    t=send('start',area=[170,300,172,300],targets={'till':3})
+    await_sql(jobs,'1')
+    assert api(base+'state')['trip']['gains']=={}
+    send('pause',trip=t)
+    assert sql(jobs)=='0' and api(base+'state')['deeds']['reserved']==0
+    send('resume',trip=t)
+    await_sql(jobs,'1')
+    stop()
+    sql(finish)
+    start()
+    await_sql("SELECT gains->>'till' FROM field_trips",'1')
+    await_sql(jobs,'1')
+    sql(finish)
+    await_sql(status,'paused')
+    assert api(base+'state')['trip']['reason']=='NO_DEEDS'
+    assert api(base+'state')['trip']['gains']=={'till':2}
+    send('cancel',trip=t)
+    send('start',area=[170,301,171,301],targets={'ditch':2})
+    for i in (1,2):
+        await_sql(jobs,'1')
+        sql(finish)
+        await_sql("SELECT gains->>'ditch' FROM field_trips",str(i))
+    await_sql(status,'done')
+    assert sql("SELECT count(*) FROM farm_cells WHERE ditch AND job IS NULL")== '2'
+    print('Two fields, reservation release, restart, no deeds pause, two ditches passed')
+
+
+def prepare_trip_fields():
+    base='/api/v2/game/'
+    sql("ALTER TABLE terrain_overlays DROP CONSTRAINT terrain_overlays_tile_check; INSERT INTO terrain_overlays SELECT 'bay',x,y,0 FROM generate_series(5168,5176) x,generate_series(5298,5302) y; UPDATE players SET x=5171,y=5300,last_move=0")
+    def act(kind,args,user='alice'):
+        body=dict(type=kind,key=str(uuid.uuid4()),expected_version=api(base+'state',user)['revision'],args=args)
+        reply=api(base+'action',user,body)
+        assert api(base+'action',user,body)==reply
+        return reply
+    for x,user in [(170,'alice'),(171,'bob'),(172,'alice')]:
+        act('farm.till',dict(x=x,y=300),user)
+        sql("UPDATE farm_cells SET finish_at=now()-interval '1 second' WHERE job IS NOT NULL")
+        api(base+'state',user)
+    crop=api(base+'catalog')['crops'][1]
+    price=crop['seed_coins']
+    area=[170,300,172,300]
+    status="SELECT status FROM field_trips WHERE owner='alice'"
+    return act, crop, area, status
+
+
+def frontier_trip_farm():
+    base='/api/v2/game/'
+    act,crop,area,status=prepare_trip_fields()
+    price=crop['seed_coins']
+    plan=dict(area=area,targets={'sow':2},seed=dict(crop=1,price=price,version=crop['version'],wet=False))
+    act('trip.start',plan)
+    await_sql(status,'done')
+    assert api(base+'state')['wallet']['available_coins']==200-2*price
+    assert sql("SELECT count(*) FROM farm_cells WHERE owner='bob' AND plant IS NOT NULL")=='0'
+    sql("UPDATE farm_cells SET plant=jsonb_set(plant,'{last_ms}',to_jsonb((plant->>'last_ms')::bigint-86400000)) WHERE owner='alice'")
+    act('trip.start',dict(area=area,targets={'harvest':2}))
+    await_sql(status,'done')
+    state=api(base+'state')
+    assert state['trip']['gains']=={'harvest':2} and state['skills']['farming']['xp']==2
+    plan['seed']['price']+=1
+    act('trip.start',plan)
+    await_sql(status,'paused')
+    stop()
+    start()
+    assert api(base+'state')['trip']['reason']=='PRICE_CHANGED'
+    assert api(base+'state')['wallet']['available_coins']==200-2*price
+    print('Batch sow and harvest: two own fields, neighbour skipped, exact debit, stale price paused')
+
+
+def frontier_trip_fish():
+    base='/api/v2/game/'
+    def state(): return api(base+'state')
+    def send(kind, **args):
+        body=dict(type='trip.'+kind,key=str(uuid.uuid4()),expected_version=state()['revision'],args=args)
+        return api(base+'action',data=body)['result']['trip']
+    sql("UPDATE players SET x=4974,y=5000,last_move=0 WHERE id='alice'")
+    t=send('start',area=[-26,2,-26,2],targets={'fish':2})
+    active="SELECT count(*) FROM frontier_fishing_jobs WHERE worker='alice'"
+    status="SELECT status FROM field_trips WHERE owner='alice'"
+    await_sql(active,'1')
+    assert state()['location']['y']==1
+    send('pause',trip=t)
+    assert sql(active)=='0' and not state()['inventory']
+    sql("INSERT INTO inventory_batches(id,owner,item,quantity,source_key) SELECT 'fill-'||i,'alice','wood',20,'fixture' FROM generate_series(1,frontier_inventory_limit('alice')) i")
+    send('resume',trip=t)
+    await_sql(status,'full')
+    assert state()['trip']['reason']=='BAG_FULL'
+    assert sql(active)=='0'
+    sql("DELETE FROM inventory_batches WHERE owner='alice' AND source_key='fixture'")
+    send('resume',trip=t)
+    await_sql(active,'1')
+    stop()
+    finish="UPDATE frontier_fishing_jobs SET finish_at=now()-interval '1 second' WHERE worker='alice'"
+    sql(finish)
+    start()
+    await_sql("SELECT gains->>'fish' FROM field_trips WHERE owner='alice'",'1')
+    await_sql(active,'1')
+    sql(finish)
+    await_sql(status,'done')
+    assert state()['trip']['reason'] is None
+    assert state()['trip']['gains']=={'fish':2} and sql(active)=='0'
+    assert sql("SELECT sum(delta) FROM material_log WHERE owner='alice' AND item='fish'")=='2'
+    print('Fishing trip: shore, pause, full bag, restart, two catches, no extra cast passed')
+
+
+def frontier_trip_race():
+    base = '/api/v2/game/'
+    sql("UPDATE players SET x=5024,y=5001,last_move=0")
+    def submit(user):
+        revision = api(base+'state',user)['revision']
+        return api(base+'action',user,dict(type='trip.start',key=str(uuid.uuid4()),expected_version=revision,
+                    args=dict(area=[24,-2,42,2],targets={'wood':2})))
+    with cf.ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(submit,('alice','bob')))
+    await_sql("SELECT count(*) FROM gather_nodes WHERE worker IS NOT NULL",'2')
+    assert sql("SELECT count(DISTINCT (x,y)) FROM gather_nodes WHERE worker IS NOT NULL AND x BETWEEN 5024 AND 5042 AND y BETWEEN 4998 AND 5002")=='2'
+    sql("UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker IS NOT NULL")
+    await_sql("SELECT count(*) FROM field_trips WHERE status='done'",'2')
+    for user in ('alice','bob'):
+        assert api(base+'state',user)['trip']['gains']=={'wood':2}
+    assert sql("SELECT sum(delta) FROM material_log")=='4'
+    print('Concurrent offline trips settled two distinct nodes once each',flush=True)
+
+
+def frontier_trip_web_farm(land=False, channel=False):
+    from playwright.sync_api import sync_playwright
+    if channel:
+        _,_,finish=prepare_channel()
+    elif land:
+        sql("ALTER TABLE terrain_overlays DROP CONSTRAINT terrain_overlays_tile_check; INSERT INTO terrain_overlays SELECT 'bay',x,y,0 FROM generate_series(5168,5176) x,generate_series(5298,5302) y; UPDATE players SET x=5171,y=5300,last_move=0,deeds=2 WHERE id='alice'")
+    else:
+        _,crop,area,status=prepare_trip_fields()
+    def read(): return api('/api/v2/game/state')
+    with sync_playwright() as driver:
+        browser=driver.chromium.launch(channel='msedge',headless=True)
+        page=browser.new_page(viewport={'width':1360,'height':1050})
+        page.set_default_timeout(15000)
+        errors=[]
+        page.on('pageerror',lambda e: errors.append(str(e)))
+        page.route('**/auth/login',lambda r:r.fulfill(json={'access_token':'alice','refresh_token':'fixture'}))
+        def text(t): return page.get_by_text(t,exact=True)
+        def select_fields(dy=0):
+            text('设为选区起点').wait_for()
+            canvas=page.locator('#map')
+            canvas.scroll_into_view_if_needed()
+            box=canvas.bounding_box()
+            def move(dx):
+                page.mouse.move(box['x']+(30.5+dx)*box['width']/60,box['y']+(28+(16.5+dy)*16)*box['height']/540,steps=5)
+            move(-3 if channel else -1)
+            page.mouse.down()
+            move(0 if land or channel else 1)
+            page.mouse.up()
+            text('批量农务 · 仅本人田地').click()
+            page.get_by_label('最多处理格数',exact=True).fill('2')
+        try:
+            page.goto(url)
+            page.locator('input[type=email]').fill('alice@example.test')
+            page.locator('input[type=password]').fill('local-fixture')
+            page.locator('form button').click()
+            if channel:
+                select_fields()
+                page.get_by_role('combobox',name='引水目标').select_option(label='田地 171, 300')
+                prompts=[]
+                def water_dialog(dialog):
+                    prompts.append(dialog.message)
+                    if len(prompts)==1: dialog.dismiss()
+                    else: dialog.accept()
+                page.on('dialog',water_dialog)
+                text('智能引水').click()
+                assert not read()['trip'] and not read()['fields'][0]['wet']
+                text('智能引水').click()
+                text('暂停任务').wait_for()
+                page.get_by_text('智能引水至田地 (171, 300) · 通水即停',exact=False).wait_for()
+                assert len(prompts)==2 and prompts[0]==prompts[1] and '最多挖 2 格' in prompts[1]
+                assert read()['trip']['plan']==dict(area=[168,300,171,300],targets={'ditch':2},irrigate=[171,300])
+                assert not errors,errors
+                page.close()
+                for x in (5169,5170):
+                    await_sql("SELECT x FROM farm_cells WHERE job IS NOT NULL",str(x))
+                    sql(finish)
+                await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
+                final=read()
+                assert final['fields'][0]['wet'] and final['trip']['gains']=={'ditch':2}
+                print('Edge irrigation: drag, choose field, dismiss, confirm, offline source-first digging and wet field passed')
+                return
+            if land:
+                confirmations=[]
+                def approve(dialog):
+                    confirmations.append(dialog.message)
+                    dialog.accept()
+                page.on('dialog',approve)
+                select_fields()
+                text('批量开田').click()
+                text('暂停任务').wait_for()
+                assert read()['trip']['plan']==dict(area=[170,300,171,300],targets={'till':2})
+                select_fields(1)
+                text('排队挖渠').click()
+                text('取消整组任务').wait_for()
+                trip=read()['trip']
+                assert trip['queue'][0]['plan']==dict(area=[170,301,171,301],targets={'ditch':2}),trip
+                assert len(confirmations)==2 and '开田' in confirmations[0] and '挖渠' in confirmations[1]
+                assert not errors,errors
+                page.close()
+                for y in (300,301):
+                    for n in (1,2):
+                        await_sql(f"SELECT count(*) FROM farm_cells WHERE owner='alice' AND job IS NOT NULL AND y={5000+y}",'1')
+                        sql("UPDATE farm_cells SET finish_at=now()-interval '1 second' WHERE owner='alice' AND job IS NOT NULL")
+                        await_sql(f"SELECT count(*) FROM farm_cells WHERE owner='alice' AND job IS NULL AND y={5000+y} AND x BETWEEN 5170 AND 5171 AND ditch={'true' if y==301 else 'false'}",str(n))
+                await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
+                final=read()
+                assert final['trip']['gains']=={'ditch':2} and not final['trip']['queue']
+                assert final['deeds']['reserved']==0 and not final['work']
+                assert sql("SELECT count(*) FROM farm_cells WHERE owner='alice'")=='4'
+                print('Edge: two fields then two queued ditches offline, checked positions, confirmations, reservations and queue')
+                return
+            select_fields()
+            page.get_by_role('combobox',name='选择种子').select_option(str(crop['id']))
+            prompts=[]
+            def confirm(dialog):
+                prompts.append(dialog.message)
+                if len(prompts)==1: dialog.dismiss()
+                else: dialog.accept()
+            page.on('dialog',confirm)
+            text('批量播种').click()
+            cost=2*crop['seed_coins']
+            assert len(prompts)==1 and crop['name'] in prompts[0] and f'{cost} 鲸币' in prompts[0],prompts
+            before=read()
+            assert not before['trip'] and before['wallet']['available_coins']==200
+            text('批量播种').click()
+            await_sql(status,'done')
+            assert len(prompts)==2 and prompts[0]==prompts[1]
+            after=read()
+            assert after['trip']['plan']['area']==area and after['trip']['gains']=={'sow':2}
+            assert after['wallet']['available_coins']==200-cost
+            assert sql("SELECT count(*) FROM farm_cells WHERE owner='bob' AND plant IS NOT NULL")=='0'
+            sql("UPDATE farm_cells SET plant=jsonb_set(plant,'{last_ms}',to_jsonb((plant->>'last_ms')::bigint-86400000)) WHERE owner='alice'")
+            # Wait for automatic completion instead of racing another redraw.
+            page.get_by_text('已完成 · 播种',exact=False).wait_for()
+            page.get_by_text(f"{crop['name']} · 下单时 {crop['seed_coins']} 鲸币/格 · 原计划上限 {cost} 鲸币",exact=False).wait_for()
+            select_fields()
+            page.wait_for_timeout(13500)
+            assert page.get_by_label('最多处理格数',exact=True).input_value()=='2'
+            text('批量收获').click()
+            await_sql("SELECT gains->>'harvest' FROM field_trips WHERE owner='alice' AND status='done'",'2')
+            final=read()
+            assert final['wallet']['available_coins']==200-cost and final['skills']['farming']['xp']==2
+            assert sum(b['quantity'] for b in final['inventory'] if b['item']=='crop:1')==2,final['inventory']
+            assert not errors,errors
+            print(f'Edge farm: cancelled without charge, sowed two for {cost}, skipped neighbour, harvested two, XP +2')
+        except Exception:
+            print(errors,page.locator('body').inner_text()[:900],flush=True)
+            raise
+        finally:
+            browser.close()
+
+
+def frontier_trip_web():
+    for fishing in (False,True):
+        trip_page(fishing)
+
+
+def trip_page(fishing):
+    from playwright.sync_api import sync_playwright
+    x = 4974 if fishing else 5024
+    sql(f"UPDATE players SET x={x},y=5001,last_move=0 WHERE id='alice'")
+    with sync_playwright() as driver:
+        browser=driver.chromium.launch(channel='msedge',headless=True)
+        page=browser.new_page(viewport={'width':1360,'height':1050})
+        page.set_default_timeout(12000)
+        errors=[]
+        page.on('pageerror',lambda e: errors.append(str(e)))
+        page.route('**/auth/login',lambda r:r.fulfill(json={'access_token':'alice','refresh_token':'fixture'}))
+        try:
+            page.goto(url)
+            page.locator('input[type=email]').fill('alice@example.test')
+            page.locator('input[type=password]').fill('local-fixture')
+            page.locator('form button').click()
+            page.get_by_text('设为选区起点',exact=True).wait_for()
+            box=page.locator('#map').bounding_box()
+            def move(x,y):
+                page.mouse.move(box['x']+(30.5+x)*box['width']/60,box['y']+(28+(16.5+y)*16)*box['height']/540,steps=6)
+            if fishing:
+                # Reopen after offline settlement: use actual wood earned on the first page.
+                previous = api('/api/v2/game/state')
+                assert sum(b['quantity'] for b in previous['inventory'] if b['item']=='wood') == 2
+                page.get_by_text('设为选区起点',exact=True).click()
+                page.get_by_label('铁矿',exact=True).fill('7')
+                page.get_by_text('填入首宅缺口',exact=True).click()
+                for label, value in [('木材','38'), ('石材','20'), ('铁矿','7')]:
+                    assert page.get_by_label(label,exact=True).input_value() == value, label
+                current = api('/api/v2/game/state')
+                assert current['trip'] == previous['trip'] and current['inventory'] == previous['inventory']
+                print('Edge: offline wood credited, 38 wood and 20 stone needed, iron unchanged, no submission')
+                page.get_by_text('取消选区',exact=True).click()
+                page.locator('#map').scroll_into_view_if_needed()
+                box=page.locator('#map').bounding_box()
+                move(0,1)
+                page.mouse.down()
+                page.mouse.up()
+                page.get_by_text('钓鱼预览 · 已在相邻格，无需步行',exact=True).wait_for()
+                assert page.get_by_text('走到这里', exact=True).count() == 0
+                page.get_by_label('钓鱼目标（条）',exact=True).fill('2')
+                page.get_by_text('连续钓鱼',exact=True).click()
+                page.get_by_text('暂停任务',exact=True).wait_for()
+                plan=api('/api/v2/game/state')['trip']['plan']
+                assert plan==dict(area=[-26,2,-26,2],targets={'fish':2}),plan
+                assert not errors,errors
+                page.close()
+                for caught in (1,2):
+                    await_sql("SELECT count(*) FROM frontier_fishing_jobs WHERE worker='alice'",'1')
+                    sql("UPDATE frontier_fishing_jobs SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+                    await_sql("SELECT gains->>'fish' FROM field_trips WHERE owner='alice'",str(caught))
+                await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
+                inventory=api('/api/v2/game/state')['inventory']
+                assert sum(b['quantity'] for b in inventory if b['item']=='fish')==2
+                assert sql("SELECT sum(delta) FROM material_log WHERE owner='alice' AND item='fish'")=='2'
+                assert sql("SELECT count(*) FROM frontier_fishing_jobs WHERE worker='alice'")=='0'
+                print('Edge: selected water, set two fish, closed page, verified inventory and ledger')
+                return
+            move(-2,0)
+            page.mouse.down()
+            page.mouse.up()
+            page.get_by_text('步行预览 · 2 步',exact=False).wait_for()
+            before=api('/api/v2/game/state')
+            assert before['location']['x']==24 and not before['trip']
+            page.get_by_text('走到这里',exact=True).click()
+            await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
+            arrived=api('/api/v2/game/state')
+            assert (arrived['location']['x'],arrived['location']['y'])==(22,1)
+            page.get_by_text('已完成 · 步行',exact=False).wait_for()
+            box=page.locator('#map').bounding_box()
+            move(3,2)
+            page.mouse.down()
+            move(1,0)
+            page.mouse.up()
+            page.get_by_text('填入首宅缺口',exact=True).click()
+            summary = page.get_by_text('选区内空闲资源点：',exact=False).inner_text()
+            assert '木材 ' in summary and ' 处' in summary, summary
+            assert page.get_by_label('木材',exact=True).input_value() == '40'
+            stone_input = page.get_by_label('石材',exact=True)
+            assert stone_input.input_value() == '20'
+            assert not api('/api/v2/game/state')['trip']['queue']
+            # At least one material is absent in this small selection.
+            absent = next(label for label in ('石材','铁矿','香草') if label not in summary)
+            extra = page.get_by_label(absent, exact=True)
+            extra.fill('7')
+            warnings = []
+            def decline(dialog):
+                warnings.append(dialog.message)
+                dialog.dismiss()
+            page.once('dialog', decline)
+            page.get_by_text('开始区域采集',exact=True).click()
+            assert len(warnings)==1 and absent in warnings[0] and '仍要安排' in warnings[0], warnings
+            assert extra.input_value()=='7' and page.get_by_label('木材',exact=True).input_value()=='40'
+            assert api('/api/v2/game/state')['trip']['status']=='done'
+            extra.fill('0')
+            print('Edge missing resource: dismissed, selection and quantities retained, no new task')
+            stone_input.fill('0')
+            page.get_by_label('木材',exact=True).fill('2')
+            page.get_by_text('开始区域采集',exact=True).click()
+            page.get_by_text('暂停任务',exact=True).wait_for()
+            assert api('/api/v2/game/state')['trip']['plan']==dict(area=[23,1,25,3],targets={'wood':2})
+            page.get_by_text('暂停任务',exact=True).click()
+            page.get_by_text('继续任务',exact=True).wait_for()
+            page.get_by_text('已手动暂停，确认位置后可继续。',exact=True).wait_for()
+            page.get_by_text('排队走到这里',exact=True).click()
+            page.get_by_text('取消整组任务',exact=True).wait_for()
+            def paused_queue():
+                task = api('/api/v2/game/state')['trip']
+                assert task['status'] == 'paused' and task['plan']['targets'] == {'wood':2}, task
+                return [entry['trip'] for entry in task['queue']]
+            first, = paused_queue()
+            page.get_by_text('排队走到这里',exact=True).click()
+            page.get_by_text('上移',exact=True).wait_for()
+            original, second = paused_queue()
+            assert original == first and second != first
+            # Identical destinations must still be addressed by distinct queue IDs.
+            page.get_by_text('上移',exact=True).click()
+            for _ in range(50):
+                if paused_queue() == [second, first]:
+                    break
+                time.sleep(.1)
+            assert paused_queue() == [second, first]
+            page.get_by_text('下移',exact=True).click()
+            for _ in range(50):
+                if paused_queue() == [first, second]:
+                    break
+                time.sleep(.1)
+            assert paused_queue() == [first, second]
+            page.get_by_text('移除',exact=True).last.click()
+            page.get_by_text('上移',exact=True).wait_for(state='hidden')
+            assert paused_queue() == [first]
+            assert page.get_by_text('下移',exact=True).count() == 0
+            print('Edge: paused queue up/down and removal verified by ID')
+            page.get_by_text('移除',exact=True).click()
+            page.get_by_text('取消任务',exact=True).wait_for()
+            page.get_by_text('继续任务',exact=True).click()
+            page.get_by_text('暂停任务',exact=True).wait_for()
+            page.get_by_text('本次作业剩余',exact=False).wait_for()
+            assert not errors,errors
+            page.close()
+            await_sql("SELECT count(*) FROM gather_nodes WHERE worker='alice'",'1')
+            sql("UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+            await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
+            assert api('/api/v2/game/state')['trip']['gains']=={'wood':2}
+            print('Edge drag selection, pause/resume and offline settlement passed')
+        except Exception:
+            if not page.is_closed(): print(errors,page.locator('body').inner_text()[:700],flush=True)
+            raise
+        finally:
+            browser.close()
+
+
+def frontier_trip():
+    base = '/api/v2/game/'
+    def state(): return api(base+'state')
+    def send(kind, **args):
+        body = dict(type='trip.'+kind, args=args, key=str(uuid.uuid4()), expected_version=state()['revision'])
+        result = api(base+'action', data=body)
+        assert api(base+'action',data=body)==result
+        return result['result']['trip']
+    def wait(query, expected):
+        for _ in range(60):
+            if sql(query)==expected: return
+            time.sleep(.5)
+        raise AssertionError((query,state()['trip']))
+    sql("UPDATE players SET x=5022,y=5001,last_move=0 WHERE id='alice'")
+    status = "SELECT status FROM field_trips WHERE owner='alice'"
+    send('start',area=[23,1,23,1],targets={})
+    wait(status,'done')
+    assert state()['location']['x']==23
+    t=send('start',area=[24,2,24,2],targets={'wood':2})
+    active="SELECT count(*) FROM gather_nodes WHERE worker='alice'"
+    wait(active,'1')
+    send('pause',trip=t)
+    assert sql(active)=='0' and state()['trip']['status']=='paused'
+    def queue(x):
+        send('enqueue',trip=t,plan={'area':[x,1,x,1],'targets':{}})
+        return state()['trip']['queue'][-1]['trip']
+    first = queue(21)
+    second = queue(22)
+    send('up',trip=t,entry=second)
+    assert [q['trip'] for q in state()['trip']['queue']]==[second,first]
+    send('remove',trip=t,entry=first)
+    assert state()['trip']['status']=='paused' and sql(active)=='0'
+    send('resume',trip=t)
+    wait(active,'1')
+    stop()
+    sql("UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+    start()
+    wait(status,'done')
+    assert state()['location']['x']==22 and state()['trip']['trip']==second
+    assert state()['trip']['queue']==[] and state()['trip']['gains']=={} and sql("SELECT sum(delta) FROM material_log WHERE owner='alice'")=='2'
+    t=send('start',area=[24,2,24,2],targets={'wood':2})
+    wait(status,'unreachable')
+    queue(21)
+    send('cancel',trip=t)
+    assert state()['trip']['status']=='cancelled' and state()['trip']['queue']==[]
+    print('Offline navigation, gathering, pause, resume, restart, replay, depletion and cancellation passed')
+
+
+def frontier_agent_fish():
+    from town_agent import Agent, Client, FieldTask, Failure
+    base = '/api/v2/game/'
+    def human(kind):
+        api(base+'action', data=dict(type=kind, key=str(uuid.uuid4()), args={},
+                                    expected_version=api(base+'state')['revision']))
+    sql("UPDATE players SET x=4974,y=5000,last_move=0 WHERE id='alice'")
+    human('control.grant')
+    client=Client(url, token='agent:alice')
+    agent=Agent(client, client.game('game/control'))
+    agent.field_task=FieldTask((-26,2,-26,2), {'fish':2})
+    casts=set()
+    for _ in range(12):
+        agent.tick()
+        if agent.field_task.status: break
+        job=sql("SELECT work_id FROM frontier_fishing_jobs WHERE worker='alice'")
+        if job:
+            assert sql("SELECT x,y FROM frontier_fishing_jobs WHERE worker='alice'")=='4974|5002'
+            casts.add(job)
+            sql("UPDATE frontier_fishing_jobs SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+        sql("UPDATE players SET last_move=0 WHERE id='alice'")
+    assert agent.field_task.status=='done', agent.reason
+    assert len(casts)==2 and casts==agent.field_task.caught_batches
+    assert casts=={b['id'] for b in client.game('game/state')['inventory'] if b['item']=='fish'}
+    agent.field_task=FieldTask((-26,2,-26,2), {'fish':1})
+    human('control.take')
+    try: agent.tick()
+    except Failure as e: assert e.code=='CONTROL_LOST'
+    else: raise AssertionError('Agent continued after takeover')
+    assert sql("SELECT count(*) FROM frontier_fishing_jobs WHERE worker='alice'")=='0'
+    print('Agent shore navigation, area bounds, two matching fish batches and takeover passed')
+
+
+def frontier_area():
+    from town_agent import Agent, Client, FieldTask
+    base = '/api/v2/game/'
+    api(base+'action', data=dict(type='control.grant', key=str(uuid.uuid4()),
+        expected_version=api(base+'state')['revision'], args={}))
+    client = Client(url, token='agent:alice')
+    agent = Agent(client, client.game('game/control'))
+    for task in (FieldTask((23,1)), FieldTask((84,31,21,-32), {'wood':40, 'stone':20})):
+        agent.field_task = task
+        for i in range(600):
+            agent.tick()
+            if task.status:
+                break
+            assert not sql("SELECT 1 FROM gather_nodes WHERE worker='alice' AND NOT (x BETWEEN 5021 AND 5084 AND y BETWEEN 4968 AND 5031)")
+            sql("UPDATE players SET last_move=0 WHERE id='alice'; UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+        print(i, agent.reason, flush=True)
+        assert task.status == 'done'
+    state = client.game('game/state')
+    assert state['wallet']['available_coins'] == 200
+    assert {k:sum(b['quantity'] for b in state['inventory'] if b['item']==k) for k in task.targets} == task.targets
+
+
 FRONTIER_MODES = {
-    '--agent-cli', '--sale-replan', '--adaptive-home', '--home-reserve', '--return-trip',
+    '--agent-fish', '--soak', '--web-channel', '--channel', '--trip-web-land', '--trip-land', '--trip-web-farm', '--trip-farm', '--trip-fish', '--trip-race', '--trip-web', '--trip', '--area',
+    '--agent-cli', '--sale-replan', '--adaptive-home', '--autonomous-fresh-home', '--home-reserve', '--return-trip',
     '--contention', '--reconnect', '--adaptive', '--adaptive-weather', '--autonomous',
     '--autonomous-home', '--autonomous-rent', '--autonomous-village', '--budget', '--market',
     '--slots', '--orders', '--auction', '--expansion', '--canvas', '--canvas-only', '--rental',
@@ -4424,11 +5215,37 @@ if __name__ == "__main__":
                     tower_id="tower_center",appearance_version="default"))
             idle_tasks=api("/api/v2/game/tasks")
             assert idle_tasks["tasks"]==[] and idle_tasks["next_wake_at"] is None
-            if "--agent-cli" in sys.argv:
+            if selected_mode == "--agent-fish":
+                frontier_agent_fish()
+            elif selected_mode == "--soak":
+                frontier_soak()
+            elif selected_mode == "--web-channel":
+                frontier_trip_web_farm(channel=True)
+            elif selected_mode == "--channel":
+                frontier_channel()
+            elif selected_mode == "--trip-web-land":
+                frontier_trip_web_farm(land=True)
+            elif selected_mode == "--trip-land":
+                frontier_trip_land()
+            elif selected_mode == "--trip-web-farm":
+                frontier_trip_web_farm()
+            elif selected_mode == "--trip-farm":
+                frontier_trip_farm()
+            elif selected_mode == "--trip-fish":
+                frontier_trip_fish()
+            elif selected_mode == "--trip-race":
+                frontier_trip_race()
+            elif selected_mode == "--trip-web":
+                frontier_trip_web()
+            elif selected_mode == "--trip":
+                frontier_trip()
+            elif selected_mode == "--area":
+                frontier_area()
+            elif "--agent-cli" in sys.argv:
                 frontier_agent_cli()
             elif "--sale-replan" in sys.argv:
                 frontier_sale_replan()
-            elif "--adaptive-home" in sys.argv:
+            elif selected_mode in ("--adaptive-home", "--autonomous-fresh-home"):
                 frontier_autonomous(homestead=True)
             elif "--home-reserve" in sys.argv:
                 frontier_home_reserve()

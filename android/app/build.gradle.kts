@@ -36,11 +36,9 @@ android {
     }
     androidResources { noCompress += listOf("wav") }
     buildFeatures { compose = true; buildConfig = true }
-    defaultConfig { buildConfigField("boolean", "TOWN_PREVIEW", "false") }
     if (townPreview) buildTypes.getByName("debug") {
         applicationIdSuffix = ".townpreview"
         versionNameSuffix = "-town-preview"
-        buildConfigField("boolean", "TOWN_PREVIEW", "true")
     }
     val releaseStorePath = System.getenv("ORCA_KEYSTORE_PATH")
     if (!releaseStorePath.isNullOrBlank()) {
@@ -53,11 +51,9 @@ android {
         buildTypes.getByName("release").signingConfig = signingConfigs.getByName("stableRelease")
     }
     sourceSets.getByName("main") {
-        kotlin.directories.add(file(if (townPreview) "src/townPreview/kotlin" else "src/townPlaceholder/kotlin").path)
         kotlin.directories.add(bindingsDir.get().asFile.path)
         jniLibs.directories.add(nativeDir.get().asFile.path)
         jniLibs.directories.add(layout.buildDirectory.dir("generated/live2d").get().asFile.path)
-        assets.directories.add(workspace.resolve("assets/town").path)
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
@@ -150,7 +146,6 @@ tasks.withType<Test>().configureEach {
 }
 
 dependencies {
-    if (townPreview) implementation("com.squareup.okhttp3:okhttp:4.12.0")
     // Google Maven: AndroidX / Compose (Apache-2.0).
     implementation("androidx.activity:activity-compose:1.10.1")
     implementation("androidx.core:core-ktx")

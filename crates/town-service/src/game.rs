@@ -628,6 +628,9 @@ pub async fn game_router() -> std::result::Result<Router, Box<dyn std::error::Er
             (51_i32, include_str!("../migrations/game_051.sql")),
             (52_i32, include_str!("../migrations/game_052.sql")),
             (53_i32, include_str!("../migrations/game_053.sql")),
+            (54_i32, include_str!("../migrations/game_054.sql")),
+            (55_i32, include_str!("../migrations/game_055.sql")),
+            (56_i32, include_str!("../migrations/game_056.sql")),
         ] {
             if tx
                 .query_opt(

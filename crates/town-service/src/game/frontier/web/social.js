@@ -58,6 +58,7 @@ function startStreams() {
         lastRefresh = now();
         if (
           ["world", "inbox", "ledger", "bag"].includes(id) &&
+          (id !== "world" || !mapEditing()) &&
           !$("content").contains(document.activeElement) &&
           !$("content").querySelector("details[open]")
         ) {

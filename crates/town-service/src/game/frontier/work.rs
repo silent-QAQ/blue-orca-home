@@ -194,9 +194,10 @@ async fn gather(tx: &Transaction<'_>, p: &Actor<'_>, action: Action) -> Result<V
         return Err(conflict("BAG_FULL", "背包没有足够空间"));
     }
     let base = match item {
-        "iron_ore" => 30000,
-        "herb" => 10000,
-        _ => 15000,
+        "iron_ore" => 75_000,
+        "herb" => 30_000,
+        "stone" => 60_000,
+        _ => 45_000,
     };
     let meal = if matches!(item, "wood" | "stone" | "iron_ore") {
         super::food::bonus(tx, p.id, "bread", 10).await?
@@ -313,6 +314,7 @@ pub(super) async fn finish(tx: &Transaction<'_>, id: &str) -> Result<()> {
     )
     .await
     .map_err(busy)?;
+    tx.execute("UPDATE field_trips SET gains=jsonb_set(gains,ARRAY[$2::text],to_jsonb(coalesce((gains->>$2)::int,0)+$3::int)),job=NULL,wake=now() WHERE owner=$1 AND job=$4 AND status='running'", &[&id,&item,&amount,&key]).await.map_err(busy)?;
     if let Some(job) = profession(&item) {
         tx.execute("INSERT INTO gathering_skills(owner,profession,worked_ms) VALUES($1,$2,$3)
             ON CONFLICT(owner,profession) DO UPDATE SET worked_ms=gathering_skills.worked_ms+excluded.worked_ms",

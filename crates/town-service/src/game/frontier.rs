@@ -36,6 +36,7 @@ mod production;
 mod public_works;
 mod rental;
 mod tasks;
+mod trip;
 mod vehicle;
 mod village;
 mod village_facilities;
@@ -50,6 +51,7 @@ pub(super) fn schedule(game: Game) {
     orders::schedule(game.clone());
     rental::schedule(game.clone());
     village::schedule(game.clone());
+    trip::schedule(game.clone());
     work::schedule(game);
 }
 
@@ -382,7 +384,38 @@ async fn execute(g: &Game, p: Player, mut intent: Intent) -> Reply {
         Intent::Action(a) if a.kind == "market.sell" => Some("sell"),
         _ => None,
     };
+    if let Intent::Action(a) = &intent
+        && (a.kind.starts_with("move.")
+            || matches!(
+                a.kind.as_str(),
+                "control.grant"
+                    | "control.take"
+                    | "control.pause"
+                    | "control.revoke"
+                    | "work.gather"
+                    | "work.fish"
+                    | "work.stop"
+                    | "farm.till"
+                    | "farm.ditch"
+                    | "home.assist"
+                    | "village.project.assist"
+            ))
+    {
+        if a.kind == "work.stop" {
+            tx.execute(
+                "UPDATE field_trips SET status='paused',reason='MANUAL' WHERE owner=$1 AND status='running'",
+                &[&p.id],
+            )
+            .await
+            .map_err(busy)?;
+        } else {
+            trip::interrupt(&tx, &p.id).await?;
+        }
+    }
     let result = match intent {
+        Intent::Action(a) if a.kind.starts_with("trip.") && p.actor_kind == "human" => {
+            trip::apply(&tx, &p.id, a).await?
+        }
         Intent::Action(a) if community::handles(&a) => community::apply(&tx, &p, a).await?,
         Intent::Action(a) if a.kind == "inbox.read" => inbox::read(&tx, &p.id, a.args).await?,
         Intent::Join(j) => enter(&tx, &p, j, version).await?,
@@ -542,6 +575,15 @@ async fn state(State(g): State<Game>, h: HeaderMap) -> Reply {
     construction::describe(&tx, &p.id, &mut data).await?;
     public_works::describe(&tx, &p.id, &mut data).await?;
     market::describe(&tx, &p.id, &mut data, row.get(6)).await?;
+    data["trip"] = tx
+        .query_one(
+            "SELECT (SELECT to_jsonb(t)-'owner'-'job' FROM field_trips t WHERE owner=$1)",
+            &[&p.id],
+        )
+        .await
+        .map_err(busy)?
+        .get::<_, Option<Value>>(0)
+        .unwrap_or(Value::Null);
     canvas::describe(&mut data);
     if let Some(actions) = data["allowed_actions"].as_array_mut() {
         actions.retain(|a| {

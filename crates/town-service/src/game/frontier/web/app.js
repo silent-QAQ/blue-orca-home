@@ -19,6 +19,10 @@ const date = (t) =>
       ).toLocaleString()
     : "—";
 const names = {
+  till: "开田（格）",
+  ditch: "挖渠（格）",
+  sow: "播种（格）",
+  harvest: "收获（格）",
   wood: "木材",
   stone: "石材",
   iron_ore: "铁矿",

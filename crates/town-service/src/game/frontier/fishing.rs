@@ -98,6 +98,7 @@ pub(super) async fn finish(tx: &Transaction<'_>, who: &str) -> Result<()> {
             return Ok(());
         }
         if batch == 1 {
+            tx.execute("UPDATE field_trips SET gains=jsonb_set(gains,'{fish}',to_jsonb(coalesce((gains->>'fish')::int,0)+1)),job=NULL,wake=now() WHERE owner=$1 AND job=$2 AND status='running'", &[&who,&key]).await.map_err(busy)?;
             tx.execute("INSERT INTO material_log(owner,operation,batch,item,delta) VALUES($1,$2,$2,'fish',1)", &[&who,&key]).await.map_err(busy)?;
         }
         tx.execute("INSERT INTO gathering_skills(owner,profession,worked_ms) VALUES($1,'fishing',$2)

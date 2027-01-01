@@ -27,6 +27,60 @@ class GardenTest(unittest.TestCase):
                          catalog=[dict(kind="chicken_coop", feed="crop:2", wood=10, stone=5,
                                        item="egg", quantity=4, price=6)])
 
+    def test_partial_lot_prefers_local_without_ignoring_other_resources(self):
+        self.state['inventory'] = [dict(item='wood', quantity=2)]
+        nodes = {(0, 1): dict(item='stone', x=0, y=1, generation=5, working=False)}
+        self.agent.cell = lambda state, p: (p[1] == 0 and 0 <= p[0] <= 11 and p not in nodes,
+                                            nodes.get(p), False)
+        def decide():
+            return self.agent.earn_by_gathering(self.state, (0, 0), read_market=False)[:2]
+        wood = dict(item='wood', x=11, y=0, generation=6, working=False)
+        nodes[11, 0] = wood
+        self.assertEqual(decide(), ('work.gather', dict(x=0, y=1, generation=5)))
+        nodes[0, 1]['working'] = True
+        self.assertEqual(decide(), ('move.step', dict(dx=1, dy=0)))
+        nodes[0, 1]['working'] = False
+        del nodes[11, 0]
+        nodes[10, 0] = dict(wood, x=10)
+        self.assertEqual(decide(), ('move.step', dict(dx=1, dy=0)))
+
+    def test_remote_load_does_not_require_full_bag(self):
+        self.state.update(home=None, residence=None, inventory=[dict(item='wood',quantity=16),dict(item='stone',quantity=4)])
+        self.agent.chunk_at = Mock(return_value=None)
+        self.agent.collect = Mock(return_value=('work.gather', {}, (301,0), .25))
+        def decide(reserve=None):
+            return self.agent.earn_by_gathering(self.state, (300,0), read_market=False, reserve=reserve)
+        self.assertEqual(decide()[:2], ('move.teleport',dict(mode='tower',target_id='center')))
+        self.state['cooldowns']['tower_ready_at']='2026-12-28T15:59:05Z'
+        self.assertEqual(decide(), (None,{},None,5))
+        self.agent.collect.assert_not_called()
+        self.state['cooldowns']['tower_ready_at']=None
+        self.assertEqual(decide({'wood':40,'stone':20})[0], 'work.gather')
+        self.state['inventory'][1]['quantity']=3
+        self.assertEqual(decide()[0], 'work.gather')
+
+    def test_loaded_return_in_visible_outer_ring(self):
+        self.state['inventory'] = [dict(item='wood', quantity=20)]
+        self.agent.chunk_at = Mock(return_value=object())
+        self.agent.cell = lambda state, p: (True, None, False)
+        for here in [(95, 0), (75, 75)]:
+            kind, args, dest, delay = self.agent.earn_by_gathering(self.state, here, read_market=False)
+            self.assertEqual(kind, 'move.step')
+            self.assertLess(sum(map(abs, dest)), sum(map(abs, here)))
+        self.agent.chunk_at.assert_called_once_with(self.state, (14, 0))
+
+    def test_gather_at_exact_walking_limit(self):
+        node = dict(x=3, y=0, item='wood', working=False, generation=7)
+        self.agent.cell = lambda state, p: (p[1] == 0 and 0 <= p[0] < 3,
+                                            node if p == (3, 0) else None, False)
+        def gather(x, budget):
+            return self.agent.collect(self.state, (x, 0), ('wood',), max_steps=budget)
+        self.assertIsNone(gather(0, 1)[0])
+        self.assertEqual(gather(0, 2)[:2], ('move.step', dict(dx=1, dy=0)))
+        self.assertEqual(gather(2, 0)[:2], ('work.gather', dict(x=3, y=0, generation=7)))
+        node['working'] = True
+        self.assertIsNone(gather(2, 0)[0])
+
     def test_prepare_feed_materials_and_build(self):
         self.agent.herd = self.herd
         self.agent.herd_refresh = 100

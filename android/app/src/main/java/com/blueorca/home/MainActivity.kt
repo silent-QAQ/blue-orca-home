@@ -151,14 +151,7 @@ private fun AppPages(home: HomeRuntime, status: CoreStatus.Ready, linux: () -> L
                 open(AppPage.Models)
                 modelEntry = purpose
             }
-            AppPage.Social -> if (BuildConfig.TOWN_PREVIEW) SocialPage() else {
-                Column(Modifier.fillMaxSize().padding(16.dp)) {
-                    ChatCard {
-                        Text("AI 小镇", style = MaterialTheme.typography.titleLarge)
-                        Text("AI 小镇正在开发中，暂未开放。")
-                    }
-                }
-            }
+            AppPage.Social -> SocialPage()
             AppPage.Community -> CommunityPage(home, ::open)
             AppPage.Models -> ModelCenter(path, modelEntry) { open(AppPage.Connections) }
             AppPage.Connections -> Connections(path, ::back)
