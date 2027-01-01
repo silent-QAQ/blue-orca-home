@@ -4921,6 +4921,51 @@ def frontier_trip_web_farm(land=False, channel=False):
             browser.close()
 
 
+def frontier_trip_mobile():
+    """Exercise the complete web map using a mobile viewport and touch events."""
+    from playwright.sync_api import sync_playwright
+    x = 5024
+    sql(f"UPDATE players SET x={x},y=5001,last_move=0 WHERE id='alice'")
+    with sync_playwright() as driver:
+        browser=driver.chromium.launch(channel='msedge',headless=True)
+        page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
+        page.set_default_timeout(12000)
+        errors=[]
+        page.on('pageerror',lambda e: errors.append(str(e)))
+        page.route('**/auth/login',lambda r:r.fulfill(json={'access_token':'alice','refresh_token':'fixture'}))
+        try:
+            page.goto(url)
+            page.locator('input[type=email]').fill('alice@example.test')
+            page.locator('input[type=password]').fill('local-fixture')
+            page.locator('form button').click()
+            page.get_by_text('设为选区起点',exact=True).wait_for()
+            page.get_by_text('开启手指框选',exact=True).tap()
+            box=page.locator('#map').bounding_box()
+            assert 0 < box['width'] <= 390, box
+            c=page.context.new_cdp_session(page)
+            for n in range(11):
+                x,y=-2+n*.6,-3+n*.7
+                c.send('Input.dispatchTouchEvent',{'type':'touchMove' if n else 'touchStart','touchPoints':[{'x':box['x']+(30.5+x)*box['width']/60,'y':box['y']+(28+(16.5+y)*16)*box['height']/540}]})
+                page.wait_for_timeout(25)
+            c.send('Input.dispatchTouchEvent',{'type':'touchEnd','touchPoints':[]})
+            page.get_by_text('退出手指框选，恢复滚动',exact=True).tap()
+            page.get_by_label('木材',exact=True).fill('2')
+            page.get_by_text('开始区域采集',exact=True).tap()
+            page.get_by_text('暂停任务',exact=True).wait_for()
+            plan=api('/api/v2/game/state')['trip']['plan']
+            assert plan==dict(area=[22,-2,28,5],targets={'wood':2}),plan
+            assert not errors,errors
+            page.close()
+            await_sql("SELECT count(*) FROM gather_nodes WHERE worker='alice'",'1')
+            sql("UPDATE gather_nodes SET finish_at=now()-interval '1 second' WHERE worker='alice'")
+            await_sql("SELECT status FROM field_trips WHERE owner='alice'",'done')
+            inventory=api('/api/v2/game/state')['inventory']
+            assert sum(b['quantity'] for b in inventory if b['item']=='wood')==2
+            assert sql("SELECT sum(delta) FROM material_log WHERE owner='alice' AND item='wood'")=='2'
+            print('mobile touch selection, close, inventory and ledger passed')
+        finally:
+            browser.close()
+
 def frontier_trip_web():
     for fishing in (False,True):
         trip_page(fishing)
@@ -5182,7 +5227,7 @@ def frontier_area():
 
 
 FRONTIER_MODES = {
-    '--agent-fish', '--soak', '--web-channel', '--channel', '--trip-web-land', '--trip-land', '--trip-web-farm', '--trip-farm', '--trip-fish', '--trip-race', '--trip-web', '--trip', '--area',
+    '--agent-fish', '--soak', '--web-channel', '--channel', '--trip-web-land', '--trip-land', '--trip-web-farm', '--trip-farm', '--trip-fish', '--trip-race', '--trip-mobile', '--trip-web', '--trip', '--area',
     '--agent-cli', '--sale-replan', '--adaptive-home', '--autonomous-fresh-home', '--home-reserve', '--return-trip',
     '--contention', '--reconnect', '--adaptive', '--adaptive-weather', '--autonomous',
     '--autonomous-home', '--autonomous-rent', '--autonomous-village', '--budget', '--market',
@@ -5288,6 +5333,8 @@ if __name__ == "__main__":
                 frontier_trip_fish()
             elif selected_mode == "--trip-race":
                 frontier_trip_race()
+            elif selected_mode == "--trip-mobile":
+                frontier_trip_mobile()
             elif selected_mode == "--trip-web":
                 frontier_trip_web()
             elif selected_mode == "--trip":
