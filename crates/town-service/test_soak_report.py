@@ -148,3 +148,14 @@ class LoadedReviewTests(unittest.TestCase):
 
     def test_inventory_drop_splits_loaded_window(self):
         self.assertEqual(self.review(dict(e,items={'wood':19}) if e['seconds']==350 else e for e in self.rows()),[])
+
+
+class ConcurrentLogTests(unittest.TestCase):
+    def test_adjacent_records_and_incomplete_tail(self):
+        first = dict(sample(0), reason='literal }{ in text')
+        second = dict(sample(1), user='bob')
+        lines = ['  ' + json.dumps(first) + json.dumps(second) + '  {',
+                 'not json', '{}', json.dumps(sample(10, balance=202))]
+        residents = report(lines)['residents']
+        self.assertEqual(residents['alice']['net_coins'], 2)
+        self.assertEqual(residents['bob']['last_s'], 1)

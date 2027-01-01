@@ -121,15 +121,25 @@ def restart_gains(events, restart, max_gap=25):
     return result
 
 
+def event_stream(lines):
+    """Read adjacent JSON objects without guessing where a damaged object ends."""
+    decoder = json.JSONDecoder()
+    for line in lines:
+        rest = line.strip()
+        while rest:
+            try:
+                event, end = decoder.raw_decode(rest)
+            except ValueError:
+                break
+            yield event
+            rest = rest[end:].lstrip()
+
+
 def report(lines):
     residents = {}
     restart = None
-    for line in lines:
-        try:
-            event = json.loads(line)
-        except ValueError:
-            continue
-        if not isinstance(event, dict) or 'seconds' not in event:
+    for event in event_stream(lines):
+        if not isinstance(event, dict) or not {'seconds', 'user', 'event'} <= event.keys():
             continue
         who, at, kind = event['user'], event['seconds'], event['event']
         if kind == 'restart':
