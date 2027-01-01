@@ -106,7 +106,10 @@ pub(super) async fn apply(tx: &Transaction<'_>, id: &str, a: Action) -> Result<V
             .ok_or_else(|| invalid("缺少任务编号"))?
             .to_owned()
     };
-    if matches!(a.kind.as_str(), "trip.enqueue" | "trip.remove" | "trip.up" | "trip.down") {
+    if matches!(
+        a.kind.as_str(),
+        "trip.enqueue" | "trip.remove" | "trip.up" | "trip.down"
+    ) {
         let current = tx.query_opt("SELECT queue FROM field_trips WHERE owner=$1 AND trip=$2 AND world=$3 AND expires>now() AND status IN ('running','paused','full','unreachable') FOR UPDATE", &[&id,&trip,&world]).await.map_err(busy)?.ok_or_else(|| conflict("TRIP_CHANGED","请刷新当前任务"))?;
         let mut value: Value = current.get(0);
         let queue = value.as_array_mut().ok_or_else(|| invalid("队列异常"))?;
