@@ -44,6 +44,30 @@ class GardenTest(unittest.TestCase):
         nodes[10, 0] = dict(wood, x=10)
         self.assertEqual(decide(), ('move.step', dict(dx=1, dy=0)))
 
+    def test_distant_workshop_pickup_during_cooldown(self):
+        self.agent.pickups = [dict(kind='production', id='boat', venue_id='center',
+                                   status='ready', details={})]
+        self.agent.towers.append(dict(id='near', x=310, y=0))
+        self.state['cooldowns']['tower_ready_at'] = '2026-12-28T17:59:00Z'
+        def decide(pos, site=None):
+            self.state['location'].update(x=pos[0], y=pos[1], tower_id=site)
+            return self.agent.recover_pickup(self.state, pos, site, 1)
+        self.agent.cell = lambda state,p: (p[0] != 299 or p[1] == 3, None, False)
+        pos = (300,0)
+        visited = set()
+        for _ in range(22):
+            self.assertNotIn(pos, visited)
+            visited.add(pos)
+            result = decide(pos)
+            self.assertEqual(result[0], 'move.step')
+            pos = result[2]
+        self.assertLessEqual(sum(map(abs,pos)), 284)
+        self.agent.cell = lambda state,p: (False,None,False)
+        self.assertIsNone(decide(pos))
+        self.agent.pickup_retry.clear()
+        self.assertEqual(decide((0,0), 'center')[:2],
+                         ('production.claim', dict(venue_id='center', job_id='boat')))
+
     def test_return_segment_around_wall_and_dead_end(self):
         tower = self.agent.towers[0]
         self.agent.cell = lambda state,p: (p[0] != 299 or p[1] == 3, None, False)

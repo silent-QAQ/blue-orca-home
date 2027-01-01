@@ -1597,9 +1597,15 @@ class Agent:
                 if state["location"].get("tower_id") or not ready or seconds_until(ready, state["server_time"]) <= 0:
                     self.reason = "返回原交易塔领取待取物品"
                     return "move.teleport", dict(mode="tower", target_id=venue), None, 0.7
-                if max(abs(tower["x"]-here[0]), abs(tower["y"]-here[1])) > 150:
+                distance = max(abs(tower['x']-here[0]), abs(tower['y']-here[1]))
+                if distance > 150 and job['kind'] == 'production':
+                    # A ready product is tied to its original workshop. Walk
+                    # through currently visible terrain while teleport cools.
+                    step = self.return_segment(state, here, tower)
+                elif distance > 150:
                     continue
-                step, _ = self.route(state, here, tower=tower, limit=36000)
+                else:
+                    step, _ = self.route(state, here, tower=tower, limit=36000)
             else:
                 cells = self.visible_points(state, here, "market_cells", lambda cell: cell["venue_id"] == venue)
                 if not cells:
