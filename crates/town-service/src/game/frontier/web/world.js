@@ -7,7 +7,7 @@ const cache = new Map(),
   chunkAt = (x) => Math.floor((x + 5000) / 120);
 function mapEditing() {
   const map = $('map');
-  return !!map && !!(map.dataset.dragging || tripCorner ||
+  return !!map && !!(map.dataset.dragging || map.dataset.touchArea || tripCorner ||
     $('content').querySelector('input:focus,select:focus,textarea:focus,[data-edited],details[open]'));
 }
 function clearWorld() {
@@ -300,7 +300,7 @@ function inspectTile(p, chunks) {
     button(p, '刷新进度', () => {cache.clear(); return openPage('world');});
   }
   if (active ? trip.queue.length < 9 : !state.work) {
-    line(p, '鼠标拖选区域，或设起点后点另一角。');
+    line(p, '拖选区域，或设起点后点另一角。触屏拖选请先开启手指框选。');
     if (water) {
       const label = el(p,'label','钓鱼目标（条）');
       const count = el(label,'input');
@@ -499,6 +499,66 @@ document.addEventListener("keydown", (e) => {
     guard(() => step(...v));
   }
 });
+function bindMapGestures(canvas, p, s, n, inspect) {
+  const l = s.location;
+  let touchArea = false;
+  canvas.style.touchAction = 'pan-y pinch-zoom';
+  if ((!s.work || s.trip) && (navigator.maxTouchPoints || matchMedia('(any-pointer: coarse)').matches)) {
+    const toggle = button(p, '开启手指框选', () => {
+      if (drag || n !== view) return;
+      touchArea = !touchArea;
+      if (touchArea) canvas.dataset.touchArea = 'true';
+      else delete canvas.dataset.touchArea;
+      canvas.style.touchAction = touchArea ? 'none' : 'pan-y pinch-zoom';
+      toggle.setAttribute('aria-pressed', String(touchArea));
+      toggle.textContent = touchArea ? '退出手指框选，恢复滚动' : '开启手指框选';
+    });
+    toggle.setAttribute('aria-pressed', 'false');
+    canvas.before(toggle);
+  }
+  function tile(e) {
+    const r = canvas.getBoundingClientRect();
+    const x = Math.floor((e.clientX-r.left)*60/r.width);
+    const y = Math.floor(((e.clientY-r.top)*540/r.height-28)/16);
+    if (x<0 || x>=60 || y<0 || y>=32) return null;
+    return {x:l.x+x-30,y:l.y+y-16};
+  }
+  let drag;
+  canvas.onpointerdown = e => {
+    const start = tile(e);
+    if (!start || n!==view || e.button!==0 || !e.isPrimary) return;
+    canvas.setPointerCapture(e.pointerId);
+    canvas.dataset.dragging='true';
+    drag = {id:e.pointerId,start,old:selected,corner:tripCorner,
+      area:e.pointerType!=='touch' || touchArea};
+  };
+  canvas.onpointermove = e => {
+    if (drag?.id!==e.pointerId || n!==view || !drag.area || (s.work && !s.trip)) return;
+    const end = tile(e);
+    if (!end || (end.x===drag.start.x && end.y===drag.start.y && !drag.moved)) return;
+    drag.moved = true;
+    tripCorner = drag.start;
+    selected = end;
+  };
+  canvas.onpointercancel = canvas.onlostpointercapture = e => {
+    if (drag?.id!==e.pointerId || n!==view) return;
+    delete canvas.dataset.dragging;
+    selected=drag.old;
+    tripCorner=drag.corner;
+    drag=null;
+  };
+  canvas.onpointerup = e => {
+    if (drag?.id!==e.pointerId || n!==view) return;
+    delete canvas.dataset.dragging;
+    const end = tile(e);
+    // A fast drag may deliver the final cell only on pointerup.
+    if (end && drag.area && (!s.work || s.trip) &&
+        (end.x!==drag.start.x || end.y!==drag.start.y)) tripCorner=drag.start;
+    selected = end || (drag.moved ? selected : drag.old);
+    drag = null;
+    inspect();
+  };
+}
 async function world(p, _page, previousMap) {
   const s = state,
     l = s.location,
@@ -575,47 +635,7 @@ async function world(p, _page, previousMap) {
   )
     selected = { x: l.x, y: l.y };
   inspectTile(panel, chunks);
-  function tile(e) {
-    const r = canvas.getBoundingClientRect();
-    const x = Math.floor((e.clientX-r.left)*60/r.width);
-    const y = Math.floor(((e.clientY-r.top)*540/r.height-28)/16);
-    if (x<0 || x>=60 || y<0 || y>=32) return null;
-    return {x:l.x+x-30,y:l.y+y-16};
-  }
-  let drag;
-  canvas.onpointerdown = e => {
-    const start = tile(e);
-    if (!start || n!==view || e.button!==0 || !e.isPrimary) return;
-    canvas.setPointerCapture(e.pointerId);
-    canvas.dataset.dragging='true';
-    drag = {id:e.pointerId,start,old:selected,corner:tripCorner};
-  };
-  canvas.onpointermove = e => {
-    if (drag?.id!==e.pointerId || n!==view || e.pointerType==='touch' || (s.work && !s.trip)) return;
-    const end = tile(e);
-    if (!end || (end.x===drag.start.x && end.y===drag.start.y && !drag.moved)) return;
-    drag.moved = true;
-    tripCorner = drag.start;
-    selected = end;
-  };
-  canvas.onpointercancel = canvas.onlostpointercapture = e => {
-    if (drag?.id!==e.pointerId || n!==view) return;
-    delete canvas.dataset.dragging;
-    selected=drag.old;
-    tripCorner=drag.corner;
-    drag=null;
-  };
-  canvas.onpointerup = e => {
-    if (drag?.id!==e.pointerId || n!==view) return;
-    delete canvas.dataset.dragging;
-    const end = tile(e);
-    // A fast drag may deliver the final cell only on pointerup.
-    if (end && e.pointerType!=='touch' && (!s.work || s.trip) &&
-        (end.x!==drag.start.x || end.y!==drag.start.y)) tripCorner=drag.start;
-    selected = end || (drag.moved ? selected : drag.old);
-    drag = null;
-    inspectTile(panel,chunks);
-  };
+  bindMapGestures(canvas, p, s, n, () => inspectTile(panel, chunks));
   if (s.trip?.status==='running') {
     setTimeout(function refreshTrip() {
       if (n!==view || !p.isConnected) return;
