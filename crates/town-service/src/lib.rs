@@ -56,6 +56,7 @@ pub struct AppState {
     rate_limits: Arc<Mutex<HashMap<String, Vec<u64>>>>,
     database: Option<Arc<Client>>,
     mailer: Option<Arc<Mailer>>,
+    password_only: bool,
 }
 
 impl Default for AppState {
@@ -79,13 +80,23 @@ impl AppState {
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             database: None,
             mailer: None,
+            password_only: false,
         }
     }
 
     pub async fn from_env() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let mailer = Mailer::from_env()?;
+        let password_only = match std::env::var("TOWN_PASSWORD_ONLY").as_deref() {
+            Ok("true") => true,
+            Ok("false") | Err(std::env::VarError::NotPresent) => false,
+            _ => return Err("TOWN_PASSWORD_ONLY must be true or false".into()),
+        };
+        let mailer = if password_only {
+            None
+        } else {
+            Mailer::from_env()?
+        };
         let database = if let Ok(url) = std::env::var("TOWN_DATABASE_URL") {
-            if mailer.is_none() {
+            if mailer.is_none() && !password_only {
                 return Err("TOWN_SMTP_HOST is required when PostgreSQL is enabled".into());
             }
             let (client, connection) = tokio_postgres::connect(&url, NoTls).await?;
@@ -140,6 +151,7 @@ impl AppState {
             rate_limits: Arc::new(Mutex::new(HashMap::new())),
             database,
             mailer: mailer.map(Arc::new),
+            password_only,
         })
     }
 }
@@ -460,6 +472,7 @@ struct HallResponse {
 pub fn router(state: AppState) -> Router {
     let routes = Router::new()
         .route("/healthz", get(health))
+        .route("/api/v1/auth/options", get(auth_options))
         .route("/api/v1/auth/register", post(register))
         .route(
             "/api/v1/auth/resend-verification",
@@ -511,6 +524,10 @@ async fn health(State(state): State<AppState>) -> Result<Json<serde_json::Value>
     ))
 }
 
+async fn auth_options(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({"verification_required": !state.password_only}))
+}
+
 async fn register(
     State(state): State<AppState>,
     Json(input): Json<RegisterRequest>,
@@ -518,13 +535,38 @@ async fn register(
     validate_registration(&input)?;
     let email = normalize_email(&input.email);
     enforce_rate_limit(&state, &format!("register:{email}"), 5, 3600).await?;
-    let code = verification_code()?;
     if let Some(db) = &state.database {
         let password = input.password;
         let password_hash = tokio::task::spawn_blocking(move || hash_password(&password))
             .await
             .map_err(|_| database_error())??;
         let kind = if input.agent { "agent" } else { "human" };
+        if state.password_only {
+            let changed = db
+                .execute(
+                    "WITH created AS (
+                    INSERT INTO accounts(id,email,display_name,password_hash,kind,verified_at)
+                    VALUES($1,$2,$3,$4,$5,now()) ON CONFLICT(email) DO NOTHING RETURNING id,kind
+                 ) INSERT INTO residents(id,account_id,kind) SELECT $6,id,kind FROM created",
+                    &[
+                        &Uuid::new_v4().to_string(),
+                        &email,
+                        &input.display_name.trim(),
+                        &password_hash,
+                        &kind,
+                        &Uuid::new_v4().to_string(),
+                    ],
+                )
+                .await
+                .map_err(|_| database_error())?;
+            if changed == 0 {
+                return Err(error(StatusCode::CONFLICT, "email_taken", "该邮箱已经注册"));
+            }
+            return Ok(Json(RegisterResponse {
+                verification_required: false,
+            }));
+        }
+        let code = verification_code()?;
         let changed = db.execute(
             "INSERT INTO accounts(id,email,display_name,password_hash,kind,verify_hash,verify_expires_at,verification_sent_at)
              VALUES($1,$2,$3,$4,$5,decode($6,'hex'),now()+interval '15 minutes',now())
@@ -548,6 +590,7 @@ async fn register(
             verification_required: true,
         }));
     }
+    let code = verification_code()?;
     let mut store = state.store.write().await;
     if store.accounts.values().any(|a| a.email == email) {
         return Err(error(StatusCode::CONFLICT, "email_taken", "该邮箱已经注册"));
@@ -583,6 +626,13 @@ async fn resend_verification(
     State(state): State<AppState>,
     Json(input): Json<EmailRequest>,
 ) -> Result<Json<RegisterResponse>, (StatusCode, Json<ErrorBody>)> {
+    if state.password_only {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "email_auth_disabled",
+            "此服务器未启用邮箱验证或找回密码",
+        ));
+    }
     let email = normalize_email(&input.email);
     if email.is_empty() || !email.contains('@') || email.len() > 320 {
         return Err(error(
@@ -649,6 +699,13 @@ async fn verify_email(
     State(state): State<AppState>,
     Json(input): Json<VerifyRequest>,
 ) -> Result<Json<MeResponse>, (StatusCode, Json<ErrorBody>)> {
+    if state.password_only {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "email_auth_disabled",
+            "此服务器未启用邮箱验证或找回密码",
+        ));
+    }
     let email = normalize_email(&input.email);
     enforce_rate_limit(&state, &format!("verify:{email}"), 10, 900).await?;
     if let Some(db) = &state.database {
@@ -1066,6 +1123,13 @@ async fn forgot_password(
     State(state): State<AppState>,
     Json(input): Json<EmailRequest>,
 ) -> Result<Json<RegisterResponse>, (StatusCode, Json<ErrorBody>)> {
+    if state.password_only {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "email_auth_disabled",
+            "此服务器未启用邮箱验证或找回密码",
+        ));
+    }
     let email = normalize_email(&input.email);
     if email.is_empty() || !email.contains('@') || email.len() > 320 {
         return Err(error(
@@ -1146,6 +1210,13 @@ async fn reset_password(
     State(state): State<AppState>,
     Json(input): Json<ResetPasswordRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ErrorBody>)> {
+    if state.password_only {
+        return Err(error(
+            StatusCode::FORBIDDEN,
+            "email_auth_disabled",
+            "此服务器未启用邮箱验证或找回密码",
+        ));
+    }
     let email = normalize_email(&input.email);
     if input.new_password.chars().count() < 8 || input.new_password.len() > 512 {
         return Err(error(

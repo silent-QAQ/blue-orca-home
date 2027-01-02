@@ -295,6 +295,7 @@ function reset() {
   for (const id of ["tabs", "account", "notice"]) $(id).replaceChildren();
   authPage();
 }
+let emailVerification = true;
 function authPage(mode = "login", email = "") {
   const labels = {
     login: "登录",
@@ -336,6 +337,12 @@ function authPage(mode = "login", email = "") {
         await enter();
         return;
       }
+      if (mode === "register" && r.verification_required === false) {
+        emailVerification = false;
+        authPage("login", args.email);
+        notice("注册成功，请登录");
+        return;
+      }
       notice(
         mode === "reset-password" || mode === "verify-email"
           ? "已完成，请登录"
@@ -352,8 +359,20 @@ function authPage(mode = "login", email = "") {
     }, b);
   };
   const nav = bar(box);
-  for (const [k, t] of Object.entries(labels))
-    if (k !== mode) button(nav, t, () => authPage(k, mail.value));
+  const showNav = () => {
+    nav.replaceChildren();
+    for (const [k, t] of Object.entries(labels))
+      if (k !== mode && (emailVerification || k === "login" || k === "register"))
+        button(nav, t, () => authPage(k, mail.value));
+  };
+  showNav();
+  api("auth/options").then((options) => {
+    if (!nav.isConnected) return;
+    emailVerification = options.verification_required !== false;
+    if (!emailVerification && !["login", "register"].includes(mode))
+      authPage("login", mail.value);
+    else showNav();
+  }).catch(() => {});
 }
 async function enter() {
   $("account").replaceChildren();
