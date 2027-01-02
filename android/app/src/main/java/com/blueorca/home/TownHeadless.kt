@@ -172,7 +172,7 @@ private suspend fun runAutonomous(context: Context, origin: String, key: String,
         withContext(Dispatchers.IO + NonCancellable) {
             if (process.isAlive) {
                 // Let Python unwind and revoke its current session before terminating.
-                runCatching { android.system.Os.kill(process.pid().toInt(), android.system.OsConstants.SIGINT) }
+                runCatching { process.destroy() }
                 withTimeoutOrNull(10_000) { while (process.isAlive) delay(100) }
                 if (process.isAlive) process.destroyForcibly()
             }
