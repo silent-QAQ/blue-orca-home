@@ -16,6 +16,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.CancellationException
 import org.json.JSONObject
 
 @Composable
@@ -25,7 +26,9 @@ internal fun PhoneControlSettings() {
     var shortcut by remember { mutableStateOf(prefs.getBoolean("volume_voice", false)) }
     val service = PhoneAssistantService.connected
     var task by remember { mutableStateOf("") }
-    var target by remember { mutableStateOf<JSONObject?>(null) }
+    var target by remember(service) { mutableStateOf<JSONObject?>(null) }
+    var targetAttempt by remember { mutableIntStateOf(0) }
+    var targetLoading by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
     val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {
         error = if (it) "已授权，请再次点开启接管。" else "接管期间需要显示通知。"
@@ -65,13 +68,22 @@ internal fun PhoneControlSettings() {
             Text("接管中 · 可从通知栏随时停止")
             Button(onClick = { service.stopControl() }) { Text("停止接管") }
         } else if (service != null) {
-            LaunchedEffect(service) {
+            LaunchedEffect(service, targetAttempt) {
+                target = null
+                targetLoading = true
+                error = ""
                 try {
                     target = mediaRequest((context.applicationContext as OrcaApplication).home.path,
                         chatRequest("capture_target", "purpose" to "vision"))
-                } catch (e: Exception) { error = chatError(e) + "，请在模型中心配置视觉识图。" }
+                } catch (e: CancellationException) { throw e }
+                catch (e: Exception) { error = chatError(e) + "，请在模型中心配置视觉识图。" }
+                finally { targetLoading = false }
             }
-            Text("切到目标应用后点「识别此屏」。截图和任务会发给下方模型，截图不存入媒体库。每次点击都需要你确认，最多 5 分钟。", color = chatMuted)
+            Text("切到目标应用后点「识别此屏」。截图和任务会发给下方模型，截图不存入媒体库。核对十字标记后可确认点击，也可跳过。单次最多 5 分钟、12 次点击。", color = chatMuted)
+            if (target == null) {
+                if (targetLoading) Text("正在检查视觉识图配置…", color = chatMuted)
+                else OutlinedButton(onClick = { targetAttempt++ }) { Text("重新检查识图配置") }
+            }
             target?.let { dest ->
                 Text("视觉识图：${dest.string("provider")} · ${dest.string("model")}")
                 OutlinedTextField(task, { task = it.take(500) }, Modifier.fillMaxWidth(), maxLines = 4,

@@ -6,6 +6,7 @@ import android.app.*
 import android.content.*
 import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.widget.Toast
@@ -43,6 +44,7 @@ class PhoneAssistantService : AccessibilityService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val manager get() = requireNotNull(getSystemService(NotificationManager::class.java))
     private var chord = VolumeChord()
+    private var deadline = 0L
     private var job: Job? = null
     private var agent: ScreenAgent? = null
     internal var controlling by mutableStateOf(false)
@@ -114,15 +116,19 @@ class PhoneAssistantService : AccessibilityService() {
         }.isSuccess
     }
 
-    internal fun authorized() = controlling && connected === this && unlocked() &&
-        manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+    private fun allowed() = controlling && connected === this && unlocked() &&
+        manager.areNotificationsEnabled() && (manager.getNotificationChannel(CHANNEL)?.importance ?: NotificationManager.IMPORTANCE_NONE) != NotificationManager.IMPORTANCE_NONE
+
+    internal fun authorized() = allowed() && SystemClock.elapsedRealtime() < deadline &&
+        manager.activeNotifications.any { it.id == NOTIFICATION }
 
     internal fun startControl(task: String, target: JSONObject) {
         if (Build.VERSION.SDK_INT < 30 || controlling || connected !== this || task.isBlank()) return
         try {
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "手机接管", NotificationManager.IMPORTANCE_LOW))
             controlling = true
-            check(authorized()) { "请解锁并允许手机接管通知。" }
+            deadline = SystemClock.elapsedRealtime() + PhoneControlLimits.SESSION_MS
+            check(allowed()) { "请解锁并允许手机接管通知。" }
             val stop = PendingIntent.getBroadcast(this, 704, Intent(this, StopPhoneAssistant::class.java), PendingIntent.FLAG_IMMUTABLE)
             manager.notify(NOTIFICATION, Notification.Builder(this, CHANNEL)
                 .setContentTitle("大肥鱼之家 · 手机接管中").setSmallIcon(R.drawable.orca)
@@ -135,9 +141,9 @@ class PhoneAssistantService : AccessibilityService() {
             agent = session
             session.show()
             job = scope.launch {
-                repeat(300) {
+                while (SystemClock.elapsedRealtime() < deadline) {
                     delay(1000)
-                    if (!authorized() || manager.activeNotifications.none { it.id == NOTIFICATION }) {
+                    if (!allowed() || manager.activeNotifications.none { it.id == NOTIFICATION }) {
                         stopControl()
                         return@launch
                     }
@@ -150,6 +156,7 @@ class PhoneAssistantService : AccessibilityService() {
     internal fun stopControl(message: String = "已停止接管") {
         if (!controlling) return
         controlling = false
+        deadline = 0L
         job?.cancel()
         job = null
         agent?.close()
