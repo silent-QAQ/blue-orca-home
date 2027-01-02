@@ -25,11 +25,11 @@ internal object EmbeddedLinux {
         "PATH" to "${prefix.path}/bin:/system/bin:/system/xbin", "SSL_CERT_DIR" to "/system/etc/security/cacerts"
     )
 
-    private suspend fun download(url: String, hash: String, archive: File, step: String) {
+    suspend fun download(url: String, hash: String, archive: File, step: String, max: Int = 5000000) {
         val connection = URL(url).openConnection() as HttpsURLConnection
         connection.connectTimeout = 12000
         connection.readTimeout = 15000
-        connection.instanceFollowRedirects = false
+        connection.instanceFollowRedirects = max > 5000000
         val digest = MessageDigest.getInstance("SHA-256")
         try {
             check(connection.responseCode == 200) { "$step · HTTP ${connection.responseCode}" }
@@ -42,10 +42,10 @@ internal object EmbeddedLinux {
                         val read = input.read(buf)
                         if (read < 0) break
                         count += read
-                        check(count <= 5000000) { "资源超出大小限制" }
+                        check(count <= max) { "资源超出大小限制" }
                         digest.update(buf, 0, read)
                         out.write(buf, 0, read)
-                        status.value = "$step · ${count / 1024} KiB"
+                        if (max > 5000000) Distro.status.value = "$step · ${count / 1048576} MiB" else status.value = "$step · ${count / 1024} KiB"
                     }
                 }
             }

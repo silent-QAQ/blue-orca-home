@@ -26,7 +26,7 @@ import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 
 internal enum class LinuxTab(val label: String) {
-    Terminal("命令行"), Termux("外部 Termux"), Bridge("工具桥接"), QQ("QQ"), SnowLuma("SnowLuma"), Other("其他应用")
+    Terminal("命令行"), DistroManager("发行版"), Termux("外部 Termux"), Bridge("工具桥接"), QQ("QQ"), SnowLuma("SnowLuma"), Other("其他应用")
 }
 
 /**
@@ -98,6 +98,17 @@ internal class TerminalSessions(private val context: Context) : TerminalSessionC
         activeId = session.mHandle
     }
 
+    fun createDistro(id: String) {
+        val dir = Distro.root(context,id)
+        val cmd = Distro.command(context,dir,listOf("/bin/bash", "--login"))
+        val session = TerminalSession(cmd.first(), context.filesDir.path, cmd.toTypedArray(),
+            Distro.env(context).map { "${it.key}=${it.value}" }.toTypedArray(),
+            if (Performance.current == Budget.Small) 500 else 2000, this)
+        session.mSessionName = "${Distro.titles[id]} ${nextNumber++}"
+        items += session
+        select(session)
+    }
+
     fun select(session: TerminalSession) {
         activeId = session.mHandle
     }
@@ -157,6 +168,7 @@ internal fun LinuxEnvironmentPage(workspace: LinuxWorkspace, visible: Boolean) {
         }
         Spacer(Modifier.height(8.dp))
         when (workspace.tab) {
+            LinuxTab.DistroManager -> DistroPane(workspace)
             LinuxTab.Terminal -> TerminalPane(workspace.sessions)
             LinuxTab.Termux -> TermuxPane()
             LinuxTab.Bridge -> TermuxBridgePane(visible)

@@ -72,6 +72,15 @@ ORCA_TEST_GREET="$HOME/plugins/greet.ts" python3 tools/test_linux_bridge.py -v
 
 进入 Linux → 命令行，选择「初始化内置环境」。原生 Python 随应用安装，首次下载标准库（Chaquopy Maven Central 3.11.17-0）和 Git 工具源码（GitHub Dulwich 0.22.8、urllib3 2.6.3）。校验及本机自检通过后新建会话。原有会话仍用原 PATH。基础 Shell 无需下载。
 
-可试 `python --version`、`python -c "import sqlite3, ssl"`、`mkdir demo && cd demo && git init && git status`。git 使用 Dulwich 命令语法，运行 `git` 可查看子命令。这里没有完整发行版、pkg、Node.js 或预装的 bili-agent。完整 B 站工具请按上文使用外部 Termux。
+可试 `python --version`、`python -c "import sqlite3, ssl"`、`mkdir demo && cd demo && git init && git status`。git 使用 Dulwich 命令语法，运行 `git` 可查看子命令。基础会话不含发行版软件包；进入「发行版」可另装完整工具。
 
 工作目录为 `$HOME`，环境在 `$PREFIX`。工具桥接选择「内置 Python」，按照页面示例配置可信的 MCP stdio 程序，再连接并选择是否授权给聊天。脚本具有应用自身的文件权限。切换环境会断开工具授权。长任务运行时请保留会话。
+
+
+## 内置发行版（实验性）
+
+初始化基础 Python 后进入 Linux → 发行版，选择 Debian 13 或 Ubuntu 24.04 LTS。x86 32 位仅提供 Debian。镜像来自 termux/proot-distro 发行页，首次安装需联网。系统和工具分两步安装，建议预留 4 GiB。PRoot 与应用共享权限，不是安全隔离容器。
+
+打开 Bash 后用 apt 管理软件。pkg 是 apt 的兼容入口，支持 install、uninstall、update、upgrade、search、files 等，不使用 Termux 软件仓库。点击安装工具后用 `node -v`、`npm -v`、`git --version`、`bili --help` 检查。安装失败可在 Bash 检查软件源、DNS 及 `dpkg --configure -a`，再重试。依赖由发行版仓库和 PyPI 提供，不保证所有架构都有预编译轮子。
+
+在工具桥接页选对应发行版的 B 站助手并连接；在同一系统的 Bash 使用 `bili auth login`。聊天授权仅本次运行有效。原生包来自 packages.termux.dev 的 proot、libtalloc、libandroid-shmem，版本及摘要见 tools/proot-pins.json，构建配方见 https://github.com/termux/termux-packages 。

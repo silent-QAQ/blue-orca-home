@@ -50,7 +50,7 @@ def android() -> tuple[Path, str, str]:
     with ZipFile(source) as apk:
         names = set(apk.namelist())
         for abi in ("arm64-v8a", "x86_64", "x86"):
-            for name in ("liborca_python.so", "libpython3.11.so", "liborca_py__ssl.so", "liborca_py__sqlite3.so"):
+            for name in ("liborca_proot.so", "liborca_loader.so", "libtalloc.so", "liborca_python.so", "libpython3.11.so", "liborca_py__ssl.so", "liborca_py__sqlite3.so"):
                 apk.getinfo(f"lib/{abi}/{name}")
             lib = apk.getinfo(f"lib/{abi}/libbo_core.so")
             print(f"{abi} libbo_core.so {lib.file_size} bytes")

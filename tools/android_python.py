@@ -1,5 +1,7 @@
 """Package Android CPython from pinned Chaquopy Maven artifacts."""
 import hashlib
+import tarfile
+import json
 import io
 from pathlib import Path
 import subprocess
@@ -30,6 +32,30 @@ def package(data, abi, out):
             (out / name).write_bytes(archive.read(item))
 
 
+def runtime(abi, out):
+    pins = json.loads(Path('tools/proot-pins.json').read_text())[abi]
+    for path, digest in pins:
+        with urllib.request.urlopen('https://packages.termux.dev/apt/termux-main/' + path, timeout=60) as response:
+            data = response.read()
+        if hashlib.sha256(data).hexdigest() != digest:
+            raise ValueError('unexpected Termux package: ' + path)
+        offset = data.index(b'data.tar.xz/') + 60
+        with tarfile.open(fileobj=io.BytesIO(data[offset:]), mode='r:xz') as tar:
+            for entry in tar:
+                if not entry.isfile():
+                    continue
+                name = Path(entry.name).name
+                target = {'proot': 'liborca_proot.so', 'loader': 'liborca_loader.so',
+                          'libandroid-shmem.so': 'libandroid-shmem.so'}.get(name)
+                if name.startswith('libtalloc.so.'):
+                    target = 'libtalloc.so'
+                if target:
+                    (out / target).write_bytes(tar.extractfile(entry).read())
+    for name in ['liborca_proot.so', 'liborca_loader.so', 'libandroid-shmem.so', 'libtalloc.so']:
+        if not (out / name).read_bytes().startswith(b'\x7fELF'):
+            raise ValueError(name)
+
+
 if __name__ == '__main__':
     host, = (Path(sys.argv[1]) / 'toolchains/llvm/prebuilt').glob('*/bin')
     clang = host / ('clang.exe' if sys.platform == 'win32' else 'clang')
@@ -38,6 +64,7 @@ if __name__ == '__main__':
         url = f'https://repo.maven.apache.org/maven2/com/chaquo/python/target/3.11.17-0/target-3.11.17-0-{abi}.zip'
         with urllib.request.urlopen(url, timeout=90) as response:
             package(response.read(), abi, out)
+        runtime(abi, out)
         subprocess.run([clang, f'--target={target}-linux-android26', '-fPIE', '-pie', '-O2',
                         '-Wl,-z,max-page-size=16384', 'android/app/src/main/cpp/python_main.c',
                         '-ldl', '-o', out / 'liborca_python.so'], check=True)

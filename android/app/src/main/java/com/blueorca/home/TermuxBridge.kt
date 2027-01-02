@@ -35,7 +35,7 @@ print('桥接已安装，请配置工具后连接。')"""
 internal object LinuxTools {
     lateinit var app: OrcaApplication
     // Approval lasts only for this app process and this exact configuration.
-    data class Connection(val raw: String, val embedded: Boolean)
+    data class Connection(val raw: String, val embedded: Boolean, val distro: String?)
     val catalog = kotlinx.coroutines.flow.MutableStateFlow<Connection?>(null)
     fun request(raw: String): String? = runCatching {
         val saved = catalog.value ?: return null
@@ -47,7 +47,7 @@ internal object LinuxTools {
         val tools = data.getJSONArray("tools")
         if (req.getString("method") != "call_tool" || req.getString("revision") != data.getString("revision") ||
             (0 until tools.length()).none { tools.getJSONObject(it).getString("name") == req.getString("name") }) return null
-        runBlocking { if (saved.embedded) embeddedBridge(app, raw) else runTermuxBridge(app, raw) }.takeIf { catalog.value === saved }
+        runBlocking { if (saved.embedded) embeddedBridge(app, raw, saved.distro) else runTermuxBridge(app, raw) }.takeIf { catalog.value === saved }
     }.getOrNull()
 }
 
@@ -57,6 +57,7 @@ internal fun TermuxBridgePane(visible: Boolean) {
     val scope = rememberCoroutineScope()
     val active by LinuxTools.catalog.collectAsState()
     var embedded by remember { mutableStateOf(active?.embedded ?: EmbeddedLinux.ready(context)) }
+    var distro by remember { mutableStateOf(active?.distro) }
     var discovered by remember { mutableStateOf(active?.raw) }
     var tool by remember { mutableStateOf("") }
     var args by remember { mutableStateOf("{}") }
@@ -86,7 +87,7 @@ internal fun TermuxBridgePane(visible: Boolean) {
                     require(args.toByteArray().size <= 16_384) { "参数不能超过 16 KiB" }
                     request.put("name", tool.trim()).put("args", JSONObject(args))
                 }
-                val output = if (embedded) embeddedBridge(context.applicationContext, request.toString())
+                val output = if (embedded) embeddedBridge(context.applicationContext, request.toString(), distro)
                     else runTermuxBridge(context.applicationContext, request.toString(), method == "install")
                 result = output
                 if (method == "list_tools") {
@@ -112,22 +113,25 @@ internal fun TermuxBridgePane(visible: Boolean) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ChatCard {
             Text("Linux 工具桥接", style = MaterialTheme.typography.titleLarge)
-            ChatChoice("工具环境", if (embedded) "local" else "external",
-                listOf("local" to "内置 Python", "external" to "外部 Termux"), ready) { selected ->
+            ChatChoice("工具环境", distro ?: (if (embedded) "local" else "external"),
+                listOf("local" to "内置 Python", "external" to "外部 Termux") + Distro.titles.filterKeys { Distro.supported(it) }.map { it.key to "${it.value} · B 站助手" }, ready) { selected ->
                 LinuxTools.catalog.value = null
                 discovered = null
-                embedded = selected == "local"
+                embedded = selected != "external"
+                distro = selected.takeIf { it in Distro.titles }
                 result = ""
                 tool = ""
                 args = "{}"
             }
-            if (embedded) {
+            if (distro != null) {
+                Text("先在发行版页面安装系统和工具，再连接。可在对应 Bash 使用 bili auth login 登录。")
+            } else if (embedded) {
                 Text("先在命令行页初始化。仅配置可信 MCP 服务，服务以大肥鱼的应用权限运行。")
                 Text("在 ~/.config/orca-linux-bridge.json 设置 argv 和 allow。下方示例需要先在主目录放置 server.py。")
                 androidx.compose.foundation.text.selection.SelectionContainer {
                     Text("""{"argv":["${EmbeddedLinux.root(context)}/bin/python","${EmbeddedLinux.home(context)}/server.py"],"allow":["search"]}""")
                 }
-                Text("完整 B 站助手与 Node.js 插件请使用外部 Termux。")
+                Text("内置 B 站助手请切换至对应发行版。")
             } else {
                 Text("在 Termux 中安装 python、coreutils；使用 DeepSeek Harness 插件还需 nodejs-lts。将 ~/.termux/termux.properties 中的 allow-external-apps 设为 true 后执行 termux-reload-settings。")
                 OutlinedButton(onClick = { launch("install") }, enabled = ready) { Text("安装或更新内置桥接脚本") }
@@ -157,7 +161,7 @@ internal fun TermuxBridgePane(visible: Boolean) {
             }
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Text("聊天和 Agent 可调用以上工具", Modifier.weight(1f))
-                Switch(active != null, { LinuxTools.catalog.value = if (it) discovered?.let { raw -> LinuxTools.Connection(raw, embedded) } else null }, enabled = ready && discovered != null)
+                Switch(active != null, { LinuxTools.catalog.value = if (it) discovered?.let { raw -> LinuxTools.Connection(raw, embedded, distro) } else null }, enabled = ready && discovered != null)
             }
             Text("仅本次应用运行、主界面在前台时有效。模型支持简单参数工具，复杂参数可手动调用。工具说明和执行结果会发送给模型。设置中的工具权限关闭时不可用；按需确认会展示参数，完全允许时自动执行，B 站 bili_run 仍需逐次确认。")
             OutlinedTextField(tool, { tool = it.take(128) }, Modifier.fillMaxWidth(), label = { Text("工具名称") }, singleLine = true)
@@ -205,12 +209,23 @@ private suspend fun runTermuxBridge(app: Context, request: String, install: Bool
     }
 }
 
-private suspend fun embeddedBridge(app: Context, request: String): String = withContext(Dispatchers.IO) {
-    check(EmbeddedLinux.ready(app)) { "请先在命令行页初始化内置环境" }
-    val bin = EmbeddedLinux.root(app).resolve("bin")
-    val cmd = ProcessBuilder(bin.resolve("python").path, "-P", bin.resolve("orca-linux-bridge.py").path)
-        .directory(EmbeddedLinux.home(app)).redirectError(java.io.File("/dev/null"))
-    cmd.environment().apply { clear(); putAll(EmbeddedLinux.env(app)) }
+private suspend fun embeddedBridge(app: Context, request: String, distro: String?): String = withContext(Dispatchers.IO) {
+    val cmd = if (distro != null) {
+        check(Distro.tools(app,distro)) { "请先完成发行版工具安装" }
+        ProcessBuilder(Distro.command(app,Distro.root(app,distro),
+            listOf("/opt/bili/bin/python", "-I", "/usr/local/bin/orca-bili.py"))).apply {
+            environment().apply { clear(); putAll(Distro.env(app)) }
+            directory(app.filesDir)
+        }
+    } else {
+        check(EmbeddedLinux.ready(app)) { "请先在命令行页初始化内置环境" }
+        val bin = EmbeddedLinux.root(app).resolve("bin")
+        ProcessBuilder(bin.resolve("python").path, "-P", bin.resolve("orca-linux-bridge.py").path).apply {
+            directory(EmbeddedLinux.home(app))
+            environment().apply { clear(); putAll(EmbeddedLinux.env(app)) }
+        }
+    }
+    cmd.redirectError(java.io.File("/dev/null"))
     val child = cmd.start()
     try {
         withTimeout(35000) {
@@ -233,8 +248,8 @@ private suspend fun embeddedBridge(app: Context, request: String): String = with
                 try {
                     while (!response.isCompleted) delay(50)
                     response.await()
-                } finally { if (child.isAlive) child.destroyForcibly() }
+                } finally { if (child.isAlive && (distro == null || !response.isCompleted || response.isCancelled)) child.destroyForcibly() }
             }
         }
-    } finally { if (child.isAlive) child.destroyForcibly() }
+    } catch (e: Throwable) { child.destroyForcibly(); throw e }
 }

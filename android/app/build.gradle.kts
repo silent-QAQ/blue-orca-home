@@ -65,7 +65,7 @@ android {
 
 val bridgeAssets = tasks.register<Sync>("bridgeAssets") {
     from(workspace.resolve("crates/town-service")) { include("town_agent.py") }
-    from(workspace.resolve("tools")) { include("orca-linux-bridge.py", "orca-dsh.mjs", "orca-bili.py") }
+    from(workspace.resolve("tools")) { include("orca-distro.py", "orca-linux-bridge.py", "orca-dsh.mjs", "orca-bili.py") }
     into(layout.buildDirectory.dir("generated/bridgeAssets"))
 }
 android.sourceSets.getByName("main").assets.directories.add(layout.buildDirectory.dir("generated/bridgeAssets").get().asFile.path)
@@ -135,7 +135,7 @@ val pythonLibraries = tasks.register<Exec>("pythonLibraries") {
     workingDir(workspace)
     val out = layout.buildDirectory.dir("generated/python").get().asFile
     val ndk = android.ndkPath ?: sdk.get().dir("ndk/$ndkRevision").asFile.path
-    inputs.files(workspace.resolve("tools/android_python.py"), file("src/main/cpp/python_main.c"))
+    inputs.files(workspace.resolve("tools/proot-pins.json"), workspace.resolve("tools/android_python.py"), file("src/main/cpp/python_main.c"))
     inputs.property("ndk", ndkRevision)
     outputs.dir(out)
     commandLine("python", "tools/android_python.py", ndk, out)
