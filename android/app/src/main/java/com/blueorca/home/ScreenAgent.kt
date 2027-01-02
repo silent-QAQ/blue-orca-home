@@ -98,6 +98,7 @@ internal class ScreenAgent(private val service: PhoneAssistantService, private v
     private var lastCaptureRequest: Long? = null
     private var owner: String? = null
     private val completed = mutableListOf<String>()
+    private var submittedTaps = 0
 
     fun show() {
         marker.visibility = View.INVISIBLE
@@ -109,7 +110,8 @@ internal class ScreenAgent(private val service: PhoneAssistantService, private v
             if (automatic) {
                 running?.cancel()
                 running = null
-                ready("已暂停 · 请检查当前页面")
+                if (submittedTaps >= PhoneControlLimits.MAX_TAPS) service.stopControl("点击次数已达上限，本次接管结束。")
+                else ready("已暂停 · 请检查当前页面")
             } else {
                 clearProposal()
                 ready("已跳过 · 可重新识别屏幕")
@@ -245,7 +247,7 @@ internal class ScreenAgent(private val service: PhoneAssistantService, private v
 
     private fun recordClick(pending: Proposal): Boolean {
         completed.add(pending.step.label)
-        if (completed.size < PhoneControlLimits.MAX_TAPS) return true
+        if (submittedTaps < PhoneControlLimits.MAX_TAPS) return true
         service.stopControl("已完成 12 次点击，本次接管结束。")
         return false
     }
@@ -254,7 +256,7 @@ internal class ScreenAgent(private val service: PhoneAssistantService, private v
         var previous: Proposal? = null
         while (currentCoroutineContext().isActive) {
             val pending = inspect(previous) ?: return
-            label.text = "自动点击 ${completed.size + 1}/${PhoneControlLimits.MAX_TAPS} · ${pending.step.label}"
+            label.text = "自动点击 ${submittedTaps + 1}/${PhoneControlLimits.MAX_TAPS} · ${pending.step.label}"
             delay(650)
             confirm(pending)
             if (!recordClick(pending)) return
@@ -340,11 +342,13 @@ internal class ScreenAgent(private val service: PhoneAssistantService, private v
             if (window() != previous.window) throw RetryInspection("目标窗口已变化，未点击。")
             ensureFresh(pending)
             currentCoroutineContext().ensureActive()
+            check(submittedTaps < PhoneControlLimits.MAX_TAPS) { "点击次数已达上限，本次接管结束。" }
             val done = CompletableDeferred<Boolean>()
             val sent = service.dispatchGesture(gesture, object : AccessibilityService.GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription) { done.complete(true) }
                 override fun onCancelled(gestureDescription: GestureDescription) { done.complete(false) }
             }, null)
+            if (sent) submittedTaps++
             check(sent && withTimeoutOrNull(2500) { done.await() } == true) { "点击未确认，已停止接管。" }
         } finally { panel.visibility = View.VISIBLE }
     }
