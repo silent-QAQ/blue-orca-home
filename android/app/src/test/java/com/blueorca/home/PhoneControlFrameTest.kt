@@ -34,4 +34,19 @@ class PhoneControlFrameTest {
         updated.fill(-1, 0, width * 8)
         assertTrue(hasClickFeedback(original, updated, 200, 200))
     }
+
+    @Test fun launchUsesOnlyUnambiguousTaskAppsInOrder() {
+        val maps = LauncherItem("高德地图", "com.autonavi.minimap", "Map")
+        val photos = LauncherItem("相册", "example.photos", "Album")
+        val apps = listOf(photos, maps, LauncherItem("设置", "com.android.settings", "Settings"))
+        assertEquals(listOf(maps, photos), taskLaunchers(apps, "打开高德地图，再打开相册"))
+        assertTrue(taskLaunchers(apps, "打开设置").isEmpty())
+        assertTrue(taskLaunchers(apps + photos.copy(pkg = "other.photos"), "打开相册").isEmpty())
+    }
+
+    @Test fun launchStepCannotCarryArbitraryIntentParameters() {
+        val raw = """{"action":"open_app","app":"example.photos","label":"打开相册"}"""
+        assertEquals(PhoneStep("打开相册", app = "example.photos"), parsePhoneStep(raw))
+        assertNull(parsePhoneStep(raw.replace("}", """, "uri":"example://test"}""")))
+    }
 }

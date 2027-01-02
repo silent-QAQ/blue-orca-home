@@ -107,13 +107,22 @@ class PhoneAssistantService : AccessibilityService() {
     }
 
     internal fun launchApp(component: ComponentName): Boolean {
-        if (connected!==this || controlling || !unlocked() || component.packageName==packageName) return false
+        if (controlling) return false
+        return launchValidated(component)
+    }
+
+    internal fun launchForTask(component: ComponentName): Boolean =
+        automatic && authorized() && launchValidated(component)
+
+    private fun launchValidated(component: ComponentName): Boolean {
+        if (connected!==this || !unlocked() || component.packageName==packageName) return false
         return runCatching {
             val intent=Intent.makeMainActivity(component).addFlags(Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED)
             val launcher=Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER).setPackage(component.packageName)
             check(packageManager.queryIntentActivities(launcher,0).any { it.activityInfo.name==component.className })
             val info=packageManager.getActivityInfo(component,0)
             check(info.exported && info.enabled && info.applicationInfo.enabled)
+            if (controlling) check(automatic && authorized())
             startActivity(intent)
         }.isSuccess
     }
@@ -124,6 +133,14 @@ class PhoneAssistantService : AccessibilityService() {
     internal fun authorized() = allowed() && SystemClock.elapsedRealtime() < deadline &&
         manager.activeNotifications.any { it.id == NOTIFICATION }
 
+    private var notification: Notification.Builder? = null
+
+    internal fun reportProgress(message: String) {
+        check(authorized()) { "接管授权已结束" }
+        val builder = requireNotNull(notification)
+        manager.notify(NOTIFICATION, builder.setContentText(message).build())
+    }
+
     internal fun startControl(task: String, target: JSONObject, auto: Boolean = false) {
         if (Build.VERSION.SDK_INT < 30 || controlling || connected !== this || task.isBlank()) return
         try {
@@ -133,12 +150,14 @@ class PhoneAssistantService : AccessibilityService() {
             deadline = SystemClock.elapsedRealtime() + PhoneControlLimits.SESSION_MS
             check(allowed()) { "请解锁并允许手机接管通知。" }
             val stop = PendingIntent.getBroadcast(this, 704, Intent(this, StopPhoneAssistant::class.java), PendingIntent.FLAG_IMMUTABLE)
-            manager.notify(NOTIFICATION, Notification.Builder(this, CHANNEL)
-                .setContentTitle("大肥鱼之家 · 手机接管中").setSmallIcon(R.drawable.orca)
+            val builder = Notification.Builder(this, CHANNEL).setOnlyAlertOnce(true)
+                .setContentTitle(if (auto) "大肥鱼之家 · 跨应用接管中" else "大肥鱼之家 · 手机接管中").setSmallIcon(R.drawable.orca)
                 .setContentText(if (auto) "允许自动点击 · 点此停止接管" else "按需识别屏幕，确认后点击 · 点此停止接管")
                 .setOngoing(true).setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(stop).setDeleteIntent(stop)
-                .addAction(Notification.Action.Builder(null, "停止接管", stop).build()).build())
+                .addAction(Notification.Action.Builder(null, "停止接管", stop).build())
+            notification = builder
+            manager.notify(NOTIFICATION, builder.build())
             result = ""
             val session = ScreenAgent(this, task, target, auto)
             agent = session
@@ -165,6 +184,7 @@ class PhoneAssistantService : AccessibilityService() {
         job = null
         agent?.close()
         agent = null
+        notification = null
         manager.cancel(NOTIFICATION)
         result = message
         Toast.makeText(this, message, Toast.LENGTH_SHORT).show()

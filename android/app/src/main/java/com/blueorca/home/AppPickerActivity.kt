@@ -46,13 +46,36 @@ internal fun launcherMatches(all: List<LauncherItem>, query: String, exact: Bool
 }
 
 @Suppress("DEPRECATION")
-private fun Context.launchers(): List<LauncherItem> = packageManager.queryIntentActivities(
+internal fun Context.launchers(): List<LauncherItem> = packageManager.queryIntentActivities(
     Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER),0).mapNotNull { result ->
     val info=result.activityInfo ?: return@mapNotNull null
     if (info.packageName==packageName || !info.enabled || !info.exported || !info.applicationInfo.enabled) return@mapNotNull null
     val label=runCatching { result.loadLabel(packageManager).toString().lineSequence().first().take(80) }.getOrDefault(info.packageName)
     LauncherItem(label,info.packageName,info.name)
 }.distinctBy { it.pkg to it.activity }.sortedBy { it.label.searchKey() }
+
+internal fun taskLaunchers(apps: List<LauncherItem>, task: String): List<LauncherItem> {
+    val text = task.searchKey()
+    val names = apps.flatMap { listOf(it.label.searchKey(), it.pkg.lowercase()) } + aliases.keys
+    val matches = names.distinct().filter { name ->
+        name.isNotBlank() && (name in text) &&
+            (name.any { it.code > 127 } || Regex("(?<![a-z0-9._])${Regex.escape(name)}(?![a-z0-9._])").containsMatchIn(task.lowercase()))
+    }
+        .sortedWith(compareBy<String> { text.indexOf(it) }.thenByDescending { it.length })
+    val chosen = mutableListOf<LauncherItem>()
+    var end = 0
+    for (name in matches) {
+        val start = text.indexOf(name)
+        if (start < end) continue
+        val candidates = launcherMatches(apps, name, true)
+        if (candidates.isEmpty()) continue
+        val item = candidates.singleOrNull() ?: return emptyList()
+        if (item.pkg !in setOf("android", "com.android.settings", "com.android.systemui", "com.android.packageinstaller") &&
+            !item.pkg.endsWith(".permissioncontroller") && chosen.none { it.pkg == item.pkg }) chosen.add(item)
+        end = start + name.length
+    }
+    return chosen.take(6)
+}
 
 class AppPickerActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
