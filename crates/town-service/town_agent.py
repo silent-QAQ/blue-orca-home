@@ -8,6 +8,8 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import sys
+import tempfile
 import time
 from urllib.error import HTTPError
 from urllib.parse import quote, urlsplit
@@ -243,7 +245,9 @@ def seconds_until(end, now):
 
 class Journal:
     """Separate local game journal; never reads chat or stores credentials or message bodies."""
-    def __init__(self, filename, origin):
+    def __init__(self, filename, origin, memory_view=None):
+        self.memory_view = Path(memory_view) if memory_view else None
+        self.memory_file = filename
         path = Path(filename).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
@@ -300,6 +304,8 @@ class Journal:
         # Never resubmit an old decision across process/lease boundaries.
         self.owner = owner
         self.finish(lots, confirmed)
+        if not confirmed:
+            self.publish()
         return lots
 
     def begin(self, body, target):
@@ -315,6 +321,26 @@ class Journal:
                                 (self.owner, *confirmed))
             self.db.execute("UPDATE decisions SET pending=NULL,returned=? WHERE owner=?",
                             (json.dumps(sorted(lots)), self.owner))
+        if confirmed:
+            self.publish()
+
+    def publish(self):
+        if self.memory_view is None:
+            return
+        origin, resident, world = json.loads(self.owner)
+        entries = [dict(index=key, action=action, timestamp=at + "Z", resident=resident,
+                        world=world, origin=origin) for key, action, at in self.db.execute(
+            "SELECT id,action,at FROM town_memory WHERE owner=? ORDER BY rowid DESC LIMIT 100", (self.owner,))]
+        # The viewer can never mutate the journal. Publish a complete replacement.
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", delete=False,
+                                          dir=self.memory_view.parent) as f:
+            name = f.name
+            try:
+                json.dump(entries, f, ensure_ascii=False)
+                f.close()
+                os.replace(name, self.memory_view)
+            finally:
+                Path(name).unlink(missing_ok=True)
 
 
 class FieldTask:
@@ -2102,6 +2128,8 @@ def main():
     parser.add_argument("--game", required=True)
     parser.add_argument("--account")
     parser.add_argument("--read-memory", nargs=2, metavar=("RESIDENT", "WORLD"), help="只读查看最近的游戏记忆摘要，不需 Agent 密钥")
+    parser.add_argument("--key-stdin", action="store_true", help="从标准输入读取密钥")
+    parser.add_argument("--memory-view", help="发布只读查看用的最近操作快照")
     parser.add_argument("--memory-index", help="配合 --read-memory 查看某个完整记录")
     parser.add_argument("--memory", help="本地决策日志路径，自主模式默认 ~/.blue-orca/town.sqlite3")
     policy = parser.add_mutually_exclusive_group()
@@ -2160,7 +2188,14 @@ def main():
         if not name.strip() or len(name.strip()) > 32 or not sponsor.strip() or any(ord(c) < 32 or 127 <= ord(c) <= 159 for c in name):
             parser.error("请填写有效的村名和出资居民")
         args.village_recruit = (name.strip(), sponsor.strip())
-    key = os.environ.get("TOWN_AGENT_KEY")
+    if args.memory_view and not (args.memory or args.autonomous):
+        parser.error("--memory-view 需要启用游戏日志")
+    if args.key_stdin:
+        key = sys.stdin.readline(4097).strip()
+        if not key or len(key) > 4096:
+            parser.error("无效的 Agent 密钥")
+    else:
+        key = os.environ.get("TOWN_AGENT_KEY")
     if not key and (credentials := os.environ.get("CREDENTIALS_DIRECTORY")):
         try:
             key = (Path(credentials) / "agent-key").read_text(encoding="utf-8").strip()
@@ -2182,7 +2217,7 @@ def main():
             time.sleep(3)
         memory = args.memory or ("~/.blue-orca/town.sqlite3" if args.autonomous else None)
         agent = Agent(client, view, homestead=args.homestead, rent_max=args.rent_max,
-                      journal=Journal(memory, client.origin) if memory else None,
+                      journal=Journal(memory, client.origin, args.memory_view) if memory else None,
                       village_plan=village_plan, adaptive=args.adaptive, autonomous=args.autonomous,
                       recruit=args.village_recruit,
                       trust_founder=args.trust_village_founder, model_choice=model_choice)

@@ -11,6 +11,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URL
 import java.time.Instant
@@ -133,6 +134,52 @@ private suspend fun appendTownMemory(context: Context, origin: String, resident:
         .put("item", item).put("action", "work.gather").put("index", id).put("timestamp", Instant.now().toString()).toString() + "\n")
 }
 
+private fun autonomousDirectory(context: Context, origin: String) = context.noBackupFilesDir
+    .resolve("town-autonomous").resolve(UUID.nameUUIDFromBytes(origin.toByteArray()).toString())
+
+private suspend fun runAutonomous(context: Context, origin: String, key: String, update: (String) -> Unit) {
+    val directory = autonomousDirectory(context, origin)
+    val process = withContext(Dispatchers.IO + NonCancellable) {
+        check(directory.mkdirs() || directory.isDirectory)
+        val script = directory.resolve("town_agent.py")
+        context.assets.open("town_agent.py").use { input -> script.outputStream().use { input.copyTo(it) } }
+        ProcessBuilder(EmbeddedLinux.root(context).resolve("bin/python").path, "-u", script.path,
+            "--game", origin, "--account", origin, "--autonomous", "--key-stdin",
+            "--memory", directory.resolve("journal.sqlite3").path,
+            "--memory-view", directory.resolve("view.json").path)
+            .directory(directory).redirectErrorStream(true).apply {
+                environment().apply { clear(); putAll(EmbeddedLinux.env(context)); put("HOME", directory.path) }
+            }.start()
+    }
+    try {
+        withContext(Dispatchers.IO) { process.outputStream.bufferedWriter().use { it.write(key + "\n") } }
+        withContext(Dispatchers.IO) {
+            process.inputStream.bufferedReader().use { input ->
+                while (true) {
+                    ensureActive()
+                    if (!input.ready()) {
+                        if (!process.isAlive) break
+                        delay(200)
+                        continue
+                    }
+                    val text = input.readLine() ?: break
+                    withContext(Dispatchers.Main) { update(text.take(200)) }
+                }
+            }
+            check(process.waitFor() == 0)
+        }
+    } finally {
+        withContext(Dispatchers.IO + NonCancellable) {
+            if (process.isAlive) {
+                // Let Python unwind and revoke its current session before terminating.
+                runCatching { android.system.Os.kill(process.pid().toInt(), android.system.OsConstants.SIGINT) }
+                withTimeoutOrNull(10_000) { while (process.isAlive) delay(100) }
+                if (process.isAlive) process.destroyForcibly()
+            }
+        }
+    }
+}
+
 internal class TownRunner {
     var status by mutableStateOf("")
     var job by mutableStateOf<Job?>(null)
@@ -145,12 +192,22 @@ internal fun TownHeadlessPane(origin: String, runner: TownRunner, scope: Corouti
     val context = LocalContext.current
     var secret by remember { mutableStateOf("") }
     var item by remember { mutableStateOf("wood") }
+    var autonomous by remember { mutableStateOf(false) }
+    val installing by EmbeddedLinux.busy.collectAsState()
+    val installStatus by EmbeddedLinux.status.collectAsState()
+    val ready = EmbeddedLinux.ready(context)
     var details by remember { mutableStateOf<JSONObject?>(null) }
     var rows by remember { mutableStateOf(emptyList<JSONObject>()) }
     suspend fun reload() {
         rows = withContext(Dispatchers.IO) {
             val log = townLog(context)
-            if (!log.isFile) emptyList() else log.useLines { lines ->
+            val view = autonomousDirectory(context, origin).resolve("view.json")
+            val snapshot = runCatching {
+                if (!view.isFile || view.length() > 262144) emptyList() else JSONArray(view.readText()).let { records ->
+                    (0 until records.length()).map { records.getJSONObject(it) }.filter { it.optString("origin") == origin }
+                }
+            }.getOrDefault(emptyList())
+            val nearby = if (!log.isFile) emptyList() else log.useLines { lines ->
                 val latest = ArrayDeque<JSONObject>()
                 lines.forEach { line ->
                     val entry = runCatching { JSONObject(line) }.getOrNull()
@@ -161,27 +218,46 @@ internal fun TownHeadlessPane(origin: String, runner: TownRunner, scope: Corouti
                 }
                 latest.toList().asReversed()
             }
+            (nearby + snapshot).sortedByDescending { it.optString("timestamp") }.take(100)
         }
     }
-    LaunchedEffect(origin, runner.revision) { reload() }
+    LaunchedEffect(origin) { EmbeddedLinux.refresh(context) }
+    LaunchedEffect(origin, runner.revision, runner.job) {
+        reload()
+        while (runner.job != null) { delay(2500); reload() }
+    }
     val items = mapOf("wood" to "木材", "stone" to "石头", "herb" to "草药", "iron_ore" to "铁矿")
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("小镇无头采集", style = MaterialTheme.typography.titleLarge)
+        Text("小镇无头 Agent", style = MaterialTheme.typography.titleLarge)
         Text("在小镇网页创建专用 Agent 密钥，授予采集权限。启动后需在同账号网页授权。切换到小镇网页时继续运行；离开社交页会停止客户端；已提交的采集由服务器结算。")
         OutlinedTextField(secret, { secret = it }, label = { Text("小镇 Agent 密钥") }, modifier = Modifier.fillMaxWidth(),
             singleLine = true, visualTransformation = PasswordVisualTransformation(), enabled = runner.job == null)
         Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            FilterChip(!autonomous, { autonomous = false }, { Text("相邻采集") }, enabled = runner.job == null)
+            FilterChip(autonomous, { autonomous = true }, { Text("自主经营") }, enabled = runner.job == null)
+        }
+        if (autonomous && !ready) {
+            TextButton(enabled = !installing, onClick = { EmbeddedLinux.install(context.applicationContext) }) { Text("初始化内置 Python") }
+            if (installStatus.isNotBlank()) Text(installStatus)
+        }
+        if (autonomous) Text("自主经营会按小镇授权的权限和预算执行；请先在网页核对授权。")
+        if (!autonomous) Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
             items.forEach { (id, label) -> FilterChip(selected = item == id, onClick = { item = id }, label = { Text(label) }, enabled = runner.job == null) }
         }
         Row {
-            Button(enabled = secret.isNotBlank() && runner.job == null, onClick = {
+            Button(enabled = secret.isNotBlank() && runner.job == null && (!autonomous || ready), onClick = {
                 val credential = secret.trim()
                 val chosen = item
+                val automatic = autonomous
                 secret = ""
                 runner.job = scope.launch {
                     try {
-                        val client = TownHeadlessClient(origin)
                         runner.status = "正在连接"
+                        if (automatic) {
+                            runAutonomous(context.applicationContext, origin, credential) { runner.status = it }
+                            return@launch
+                        }
+                        val client = TownHeadlessClient(origin)
                         client.login(credential)
                         client.collect(chosen, { runner.status = it }) { resident, world, id ->
                             appendTownMemory(context, origin, resident, world, chosen, id)
@@ -197,13 +273,13 @@ internal fun TownHeadlessPane(origin: String, runner: TownRunner, scope: Corouti
         if (runner.status.isNotEmpty()) Text(runner.status)
         HorizontalDivider()
         Text("小镇记忆摘要", style = MaterialTheme.typography.titleMedium)
-        Text("仅显示此服务器最近 100 条本机采集提交。不会读取聊天内容或写入聊天记忆。")
+        Text("仅显示此服务器最近 100 条本机游戏记录。不会读取聊天内容或写入聊天记忆。")
         rows.groupBy { it.optString("timestamp").take(10) }.forEach { (day, records) ->
-            val counts = records.groupingBy { items[it.optString("item")] ?: "资源" }.eachCount()
+            val counts = records.groupingBy { items[it.optString("item")] ?: it.optString("action") }.eachCount()
             Text("$day · " + counts.entries.joinToString("、") { "${it.key} ${it.value} 次" })
             records.forEach { row -> TextButton(onClick = { details = row }) { Text("查看记录 ${row.optString("index").take(8)}") } }
         }
-        if (rows.isEmpty()) Text("暂无小镇采集记录")
+        if (rows.isEmpty()) Text("暂无小镇游戏记录")
         TextButton(onClick = openChatMemory) { Text("打开聊天记忆（独立页面）") }
     }
     details?.let { entry ->

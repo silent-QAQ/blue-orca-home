@@ -64,6 +64,7 @@ android {
 }
 
 val bridgeAssets = tasks.register<Sync>("bridgeAssets") {
+    from(workspace.resolve("crates/town-service")) { include("town_agent.py") }
     from(workspace.resolve("tools")) { include("orca-linux-bridge.py", "orca-dsh.mjs", "orca-bili.py") }
     into(layout.buildDirectory.dir("generated/bridgeAssets"))
 }
