@@ -25,6 +25,7 @@ internal fun PhoneControlSettings() {
     val prefs = context.livePrefs()
     var shortcut by remember { mutableStateOf(prefs.getBoolean("volume_voice", false)) }
     val service = PhoneAssistantService.connected
+    var automatic by remember(service) { mutableStateOf(false) }
     var task by remember { mutableStateOf("") }
     var target by remember(service) { mutableStateOf<JSONObject?>(null) }
     var targetAttempt by remember { mutableIntStateOf(0) }
@@ -65,7 +66,7 @@ internal fun PhoneControlSettings() {
         Text("手机接管 · 视觉 Agent", fontWeight = FontWeight.Bold)
         if (Build.VERSION.SDK_INT < 30) Text("无障碍截图需要 Android 11 或更高版本。")
         else if (service?.controlling == true) {
-            Text("接管中 · 可从通知栏随时停止")
+            Text(if (service.automatic) "自动接管中 · 可从通知栏随时停止" else "接管中 · 可从通知栏随时停止")
             Button(onClick = { service.stopControl() }) { Text("停止接管") }
         } else if (service != null) {
             LaunchedEffect(service, targetAttempt) {
@@ -79,7 +80,7 @@ internal fun PhoneControlSettings() {
                 catch (e: Exception) { error = chatError(e) + "，请在模型中心配置视觉识图。" }
                 finally { targetLoading = false }
             }
-            Text("切到目标应用后点「识别此屏」。截图和任务会发给下方模型，截图不存入媒体库。核对十字标记后可确认点击，也可跳过。单次最多 5 分钟、12 次点击。", color = chatMuted)
+            Text("截图和任务会发给下方模型，截图不存入媒体库。单次限一个应用、5 分钟、12 次点击。", color = chatMuted)
             if (target == null) {
                 if (targetLoading) Text("正在检查视觉识图配置…", color = chatMuted)
                 else OutlinedButton(onClick = { targetAttempt++ }) { Text("重新检查识图配置") }
@@ -88,12 +89,17 @@ internal fun PhoneControlSettings() {
                 Text("视觉识图：${dest.string("provider")} · ${dest.string("model")}")
                 OutlinedTextField(task, { task = it.take(500) }, Modifier.fillMaxWidth(), maxLines = 4,
                     label = { Text("希望 Agent 做什么？") }, placeholder = { Text("例如：在相册中打开收藏夹") })
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text("允许 Agent 自动点击", Modifier.weight(1f))
+                    Switch(automatic, { automatic = it })
+                }
+                Text(if (automatic) "切到目标应用后点「开始自动操作」。Agent 会连续识屏和点击，无需逐次确认。遇到异常或画面未变化时暂停。" else "切到目标应用后点「识别此屏」，核对十字标记后确认或跳过。", color = chatMuted)
                 Button(enabled = task.isNotBlank(), onClick = {
                     error = ""
                     if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
                         android.content.pm.PackageManager.PERMISSION_GRANTED) notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                    else service.startControl(task.trim(), dest)
-                }) { Text("开启手机接管") }
+                    else service.startControl(task.trim(), dest, automatic)
+                }) { Text(if (automatic) "开启自动接管" else "开启手机接管") }
             }
             if (service.result.isNotBlank()) Text(service.result)
         }

@@ -47,6 +47,8 @@ class PhoneAssistantService : AccessibilityService() {
     private var deadline = 0L
     private var job: Job? = null
     private var agent: ScreenAgent? = null
+    internal var automatic by mutableStateOf(false)
+        private set
     internal var controlling by mutableStateOf(false)
         private set
     internal var result by mutableStateOf("")
@@ -122,22 +124,23 @@ class PhoneAssistantService : AccessibilityService() {
     internal fun authorized() = allowed() && SystemClock.elapsedRealtime() < deadline &&
         manager.activeNotifications.any { it.id == NOTIFICATION }
 
-    internal fun startControl(task: String, target: JSONObject) {
+    internal fun startControl(task: String, target: JSONObject, auto: Boolean = false) {
         if (Build.VERSION.SDK_INT < 30 || controlling || connected !== this || task.isBlank()) return
         try {
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "手机接管", NotificationManager.IMPORTANCE_LOW))
+            automatic = auto
             controlling = true
             deadline = SystemClock.elapsedRealtime() + PhoneControlLimits.SESSION_MS
             check(allowed()) { "请解锁并允许手机接管通知。" }
             val stop = PendingIntent.getBroadcast(this, 704, Intent(this, StopPhoneAssistant::class.java), PendingIntent.FLAG_IMMUTABLE)
             manager.notify(NOTIFICATION, Notification.Builder(this, CHANNEL)
                 .setContentTitle("大肥鱼之家 · 手机接管中").setSmallIcon(R.drawable.orca)
-                .setContentText("按需识别屏幕，确认后点击 · 点此停止接管")
+                .setContentText(if (auto) "允许自动点击 · 点此停止接管" else "按需识别屏幕，确认后点击 · 点此停止接管")
                 .setOngoing(true).setVisibility(Notification.VISIBILITY_PRIVATE)
                 .setContentIntent(stop).setDeleteIntent(stop)
                 .addAction(Notification.Action.Builder(null, "停止接管", stop).build()).build())
             result = ""
-            val session = ScreenAgent(this, task, target)
+            val session = ScreenAgent(this, task, target, auto)
             agent = session
             session.show()
             job = scope.launch {
@@ -156,6 +159,7 @@ class PhoneAssistantService : AccessibilityService() {
     internal fun stopControl(message: String = "已停止接管") {
         if (!controlling) return
         controlling = false
+        automatic = false
         deadline = 0L
         job?.cancel()
         job = null

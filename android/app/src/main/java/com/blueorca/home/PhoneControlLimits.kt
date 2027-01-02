@@ -20,14 +20,29 @@ internal fun sameTapFrame(previous: IntArray, current: IntArray, x: Int, y: Int)
     val row = y * height / 1000
     var changes = 0
     for (i in current.indices) {
-        val old = previous[i]
-        val fresh = current[i]
-        val difference = abs((old shr 16 and 255) - (fresh shr 16 and 255)) +
-            abs((old shr 8 and 255) - (fresh shr 8 and 255)) + abs((old and 255) - (fresh and 255))
-        if (difference > 96) {
+        if (pixelChanged(previous[i], current[i])) {
             if (abs(i % width - column) <= 2 && abs(i / width - row) <= 2) return false
             if (++changes >= current.size / 20) return false
         }
     }
     return true
+}
+
+private fun pixelChanged(old: Int, fresh: Int): Boolean =
+    abs((old shr 16 and 255) - (fresh shr 16 and 255)) +
+        abs((old shr 8 and 255) - (fresh shr 8 and 255)) + abs((old and 255) - (fresh and 255)) > 96
+
+internal fun hasClickFeedback(previous: IntArray, current: IntArray, x: Int, y: Int): Boolean {
+    val width = PhoneControlLimits.SAMPLE_WIDTH
+    val height = PhoneControlLimits.SAMPLE_HEIGHT
+    if (previous.size != width * height || current.size != previous.size) return false
+    val column = x * width / 1000
+    val row = y * height / 1000
+    var changed = 0
+    for (i in current.indices) {
+        if (!pixelChanged(previous[i], current[i])) continue
+        if (abs(i % width - column) <= 2 && abs(i / width - row) <= 2) return true
+        if (++changed >= current.size / 20) return true
+    }
+    return false
 }
