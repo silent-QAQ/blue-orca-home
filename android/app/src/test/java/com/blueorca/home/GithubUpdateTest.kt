@@ -6,6 +6,14 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 class GithubUpdateTest {
+    @Test fun acceptsUpdatesUpToNineHundredMiB() {
+        val cap = 900L * 1024 * 1024
+        assertTrue(GithubUpdate.validUpdateSize(cap))
+        assertTrue(GithubUpdate.validUpdateSize(300L * 1024 * 1024))
+        assertTrue(!GithubUpdate.validUpdateSize(cap + 1))
+        assertTrue(!GithubUpdate.validUpdateSize(0))
+    }
+
     @Test
     fun parsesOnlyMonotonicBuildTags() {
         assertEquals(10L, GithubUpdate.parseBuildCode("v0.1.0-build10"))

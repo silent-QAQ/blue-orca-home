@@ -39,8 +39,9 @@ internal data class GithubApkArtifact(
 internal object GithubUpdate {
     private const val API = "https://api.github.com/repos/silent-QAQ/blue-orca-home/releases/latest"
     private const val APK_NAME = "blue-orca-home-android.apk"
-    private const val MAX_APK_MIB = 256L
+    private const val MAX_APK_MIB = 900L
     private const val MAX_APK = MAX_APK_MIB * 1024 * 1024
+    internal fun validUpdateSize(bytes: Long) = bytes in 1..MAX_APK
     private const val REPO = "https://github.com/silent-QAQ/blue-orca-home/releases/"
     private const val SAMPLE = 256 * 1024
     private const val PROBE_MS = 5000L
@@ -105,7 +106,7 @@ internal object GithubUpdate {
 
     private fun release(tag: String, size: Long, hash: String, url: String): GithubReleaseUpdate {
         require(url == releaseUrl(tag)) { "发布包地址与 GitHub 版本不匹配" }
-        require(size in 1..MAX_APK) { "APK 大小无效或超过 $MAX_APK_MIB MiB" }
+        require(validUpdateSize(size)) { "APK 大小无效或超过 $MAX_APK_MIB MiB" }
         require(hash.matches(Regex("[0-9A-Fa-f]{64}"))) { "未收到有效的 SHA-256" }
         return GithubReleaseUpdate(tag, requireNotNull(parseBuildCode(tag)), tag.removePrefix("v").substringBefore("-build"),
             size, hash.lowercase(), url)
@@ -124,7 +125,7 @@ internal object GithubUpdate {
         val names = supportedAbis.filter { it in setOf("arm64-v8a", "armeabi-v7a", "x86_64", "x86") }
             .map { "termux-app_${tag}+github-debug_${it}.apk" } + "termux-app_${tag}+github-debug_universal.apk"
         val byName = files.toMap()
-        val selected = names.firstNotNullOfOrNull { name -> byName[name]?.takeIf { it in 1..MAX_APK }?.let { name to it } }
+        val selected = names.firstNotNullOfOrNull { name -> byName[name]?.takeIf { it in 1..(256L * 1024 * 1024) }?.let { name to it } }
             ?: error("Termux 发布没有适合此设备的 APK")
         val escaped = Regex.escape(selected.first)
         val match = Regex("(?m)^([0-9a-fA-F]{64})\\s+\\*?$escaped\\r?$").find(checksums)
@@ -187,7 +188,7 @@ internal object GithubUpdate {
     internal suspend fun downloadApk(context: Context, url: String, size: Long, hash: String,
                                      version: String, fileName: String, accelerate: Boolean,
                                      report: (UpdateState) -> Unit, preferred: String? = null, verify: (File) -> Unit): File {
-        require(size in 1..MAX_APK && hash.matches(Regex("[0-9a-f]{64}"))) { "安装包校验信息无效" }
+        require(validUpdateSize(size) && hash.matches(Regex("[0-9a-f]{64}"))) { "安装包校验信息无效" }
         require(fileName in setOf(APK_NAME, "termux-app.apk"))
         val dir = File(context.filesDir, "updates").apply { mkdirs() }
         require(dir.isDirectory && !dir.isSymbolicLinkCompat()) { "下载目录不可用" }
