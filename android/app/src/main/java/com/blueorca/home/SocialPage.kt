@@ -37,12 +37,16 @@ internal fun townOrigin(raw: String): String? = runCatching {
 
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
-internal fun SocialPage() {
+internal fun SocialPage(openChatMemory: () -> Unit) {
     val context = LocalContext.current
     val prefs = remember(context) { context.getSharedPreferences("town_session", Context.MODE_PRIVATE) }
     var origin by rememberSaveable { mutableStateOf(townOrigin(prefs.getString("web_origin", "").orEmpty())) }
     var address by rememberSaveable { mutableStateOf(origin ?: prefs.getString("base", "").orEmpty()) }
     var editing by rememberSaveable { mutableStateOf(origin == null) }
+    val runner = remember(origin) { TownRunner() }
+    val runnerScope = rememberCoroutineScope()
+    DisposableEffect(runner) { onDispose { runner.stop() } }
+    var headless by rememberSaveable { mutableStateOf(false) }
     var page by remember { mutableStateOf<WebView?>(null) }
     var loading by remember { mutableStateOf(false) }
     var failure by remember { mutableStateOf(false) }
@@ -53,7 +57,15 @@ internal fun SocialPage() {
         callback?.onReceiveValue(uri?.takeIf { it.scheme == "content" }?.let { arrayOf(it) })
     }
     BackHandler(enabled = editing && origin != null) { editing = false }
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 8.dp)) {
+        Row {
+            TextButton(onClick = { headless = false }) { Text(if (runner.job != null) "小镇网页 · Agent 运行中" else "小镇网页") }
+            TextButton(onClick = { headless = true }, enabled = origin != null) { Text("内置 Agent") }
+        }
+        if (headless && origin != null) {
+            key(origin) { TownHeadlessPane(requireNotNull(origin), runner, runnerScope, openChatMemory) }
+            return@Column
+        }
         if (editing) {
             Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("鲸鲸小镇", style = MaterialTheme.typography.titleLarge)

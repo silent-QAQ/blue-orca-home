@@ -151,7 +151,7 @@ private fun AppPages(home: HomeRuntime, status: CoreStatus.Ready, linux: () -> L
                 open(AppPage.Models)
                 modelEntry = purpose
             }
-            AppPage.Social -> SocialPage()
+            AppPage.Social -> SocialPage { open(AppPage.Memory) }
             AppPage.Community -> CommunityPage(home, ::open)
             AppPage.Models -> ModelCenter(path, modelEntry) { open(AppPage.Connections) }
             AppPage.Connections -> Connections(path, ::back)
@@ -207,8 +207,12 @@ private fun SidebarLayout(selected: AppPage, open: (AppPage) -> Unit, content: @
         // Expanding a narrow screen is temporary. Keep its dock and page width unchanged.
         var drawerOpen by rememberSaveable(wide) { mutableStateOf(false) }
         val overlay = !wide && drawerOpen
-        val dock = if (wide) choice ?: SidebarMode.Expanded
-            else if (choice == SidebarMode.Hidden) SidebarMode.Hidden else SidebarMode.Icons
+        val dock = when {
+            selected == AppPage.Social && choice == SidebarMode.Hidden -> SidebarMode.Icons
+            wide -> choice ?: SidebarMode.Expanded
+            choice == SidebarMode.Hidden -> SidebarMode.Hidden
+            else -> SidebarMode.Icons
+        }
         fun dismiss() { drawerOpen = false }
         fun change(next: SidebarMode) {
             if (next == SidebarMode.Expanded && !wide) {

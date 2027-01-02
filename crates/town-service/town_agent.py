@@ -242,7 +242,7 @@ def seconds_until(end, now):
 
 
 class Journal:
-    """Only keep opaque receipts and returned lots, never credentials or message bodies."""
+    """Separate local game journal; never reads chat or stores credentials or message bodies."""
     def __init__(self, filename, origin):
         path = Path(filename).expanduser()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -251,6 +251,29 @@ class Journal:
         self.owner = None
         self.db.execute("""CREATE TABLE IF NOT EXISTS decisions (
             owner TEXT PRIMARY KEY, pending TEXT, returned TEXT NOT NULL DEFAULT '[]')""")
+        self.db.execute("""CREATE TABLE IF NOT EXISTS town_memory (
+            owner TEXT NOT NULL, id TEXT NOT NULL, action TEXT NOT NULL,
+            at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(owner,id))""")
+
+    @staticmethod
+    def recall(filename, owner, index=None):
+        # URI mode=ro prevents accidental creation or writes from any consumer.
+        uri = Path(filename).expanduser().resolve().as_uri() + "?mode=ro"
+        from contextlib import closing
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            if index is not None:
+                row = db.execute("SELECT id, action, at FROM town_memory WHERE owner=? AND id=?",
+                                 (owner, str(UUID(index)))).fetchone()
+                return dict(zip(("index", "action", "at"), row)) if row else None
+            out = {}
+            rows = db.execute("SELECT id,action,at FROM town_memory WHERE owner=? ORDER BY rowid DESC LIMIT 100",
+                              (owner,))
+            for key, action, at in rows:
+                day = out.setdefault(at[:10], {"counts": {}, "indexes": []})
+                day["counts"][action] = day["counts"].get(action, 0) + 1
+                day["indexes"].append(key)
+            return out
+
 
     def resume(self, client, state):
         owner = json.dumps([self.origin, state["resident_id"], state["location"]["world_id"]])
@@ -261,29 +284,35 @@ class Journal:
         pending, returned = self.db.execute(
             "SELECT pending,returned FROM decisions WHERE owner=?", (owner,)).fetchone()
         lots = set(json.loads(returned))
+        confirmed = None
         if pending:
-            key, is_return = json.loads(pending)
+            key, is_return, *action = json.loads(pending)
             try:
                 receipt = client.game("game/receipts/" + str(UUID(key)))
             except Failure as error:
                 if error.code != "RECEIPT_UNKNOWN":
                     raise
             else:
+                if action:
+                    confirmed = (key, action[0])
                 if is_return:
                     lots.add(receipt["result"]["batch_id"])
         # Never resubmit an old decision across process/lease boundaries.
         self.owner = owner
-        self.finish(lots)
+        self.finish(lots, confirmed)
         return lots
 
     def begin(self, body, target):
         is_return = body["type"] == "market.claim" and target in ("expired", "cancelled")
         with self.db:
             self.db.execute("UPDATE decisions SET pending=? WHERE owner=?",
-                            (json.dumps([body["key"], is_return]), self.owner))
+                            (json.dumps([body["key"], is_return, body["type"]]), self.owner))
 
-    def finish(self, lots):
+    def finish(self, lots, confirmed=None):
         with self.db:
+            if confirmed:
+                self.db.execute("INSERT OR IGNORE INTO town_memory(owner,id,action) VALUES(?,?,?)",
+                                (self.owner, *confirmed))
             self.db.execute("UPDATE decisions SET pending=NULL,returned=? WHERE owner=?",
                             (json.dumps(sorted(lots)), self.owner))
 
@@ -763,7 +792,7 @@ class Agent:
         if kind == "market.claim" and target in ("expired", "cancelled"):
             self.returned_lots.add(result["result"]["batch_id"])
         if self.journal:
-            self.journal.finish(self.returned_lots)
+            self.journal.finish(self.returned_lots, (body["key"], kind))
         if kind.startswith("farm."):
             self.chunks.clear()
         if kind.startswith("livestock."):
@@ -2071,7 +2100,9 @@ def read_village_plan(filename):
 def main():
     parser = argparse.ArgumentParser(description="AI 小镇无头经营 Agent")
     parser.add_argument("--game", required=True)
-    parser.add_argument("--account", required=True)
+    parser.add_argument("--account")
+    parser.add_argument("--read-memory", nargs=2, metavar=("RESIDENT", "WORLD"), help="只读查看最近的游戏记忆摘要，不需 Agent 密钥")
+    parser.add_argument("--memory-index", help="配合 --read-memory 查看某个完整记录")
     parser.add_argument("--memory", help="本地决策日志路径，自主模式默认 ~/.blue-orca/town.sqlite3")
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument('--navigate', nargs=2, type=int, metavar=('X','Y'), help='步行到指定坐标')
@@ -2092,6 +2123,16 @@ def main():
     parser.add_argument("--decision-origin", help="可选的模型服务源地址，使用 /v1/chat/completions")
     parser.add_argument("--decision-model", help="模型名称")
     args = parser.parse_args()
+    if args.read_memory:
+        try:
+            owner = json.dumps([Client.check_origin(args.game), *args.read_memory])
+            print(json.dumps(Journal.recall(args.memory or "~/.blue-orca/town.sqlite3", owner,
+                                            args.memory_index), ensure_ascii=False))
+        except (OSError, ValueError, sqlite3.Error) as error:
+            parser.error(f"无法读取小镇记忆：{error}")
+        return
+    if args.memory_index or not args.account:
+        parser.error("运行 Agent 需要 --account；--memory-index 仅用于读取记忆")
     try:
         targets = {k:getattr(args,k) for k in ('wood','stone','iron_ore','herb','fish') if getattr(args,k) is not None}
         if targets and not args.gather_area:

@@ -86,8 +86,12 @@ internal fun ChatHome(
                     selected = it
                     open(AppPage.Chat)
                 }
-                AppPage.Memory -> if (current != null) key(current) { ChatMemory(store, current, { open(AppPage.Personas) }, { open(AppPage.Preferences) }) }
-                    else Text("请先新建会话。")
+                AppPage.Memory -> {
+                    TextButton(onClick = { open(AppPage.Social) }) { Text("查看独立的小镇记忆") }
+                    if (current != null) key(current) {
+                        ChatMemory(store, current, { open(AppPage.Personas) }, { open(AppPage.Preferences) })
+                    } else Text("请先新建会话。")
+                }
                 AppPage.Chat -> if (thread == null) {
                     if (home.visible) FishBackground(Modifier.weight(1f).fillMaxWidth(), dimmed = false)
                     Button(onClick = { open(AppPage.Sessions) }, modifier = Modifier.fillMaxWidth()) { Text("新建或恢复会话") }
