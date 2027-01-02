@@ -34,6 +34,7 @@ android {
         versionName = providers.gradleProperty("orcaVersionName").orElse("0.2.0-beta.11").get()
         ndk { abiFilters += abis }
     }
+    packaging.jniLibs.useLegacyPackaging = true
     androidResources { noCompress += listOf("wav") }
     buildFeatures { compose = true; buildConfig = true }
     if (townPreview) buildTypes.getByName("debug") {
@@ -52,6 +53,7 @@ android {
     }
     sourceSets.getByName("main") {
         kotlin.directories.add(bindingsDir.get().asFile.path)
+        jniLibs.directories.add(layout.buildDirectory.dir("generated/python").get().asFile.path)
         jniLibs.directories.add(nativeDir.get().asFile.path)
         jniLibs.directories.add(layout.buildDirectory.dir("generated/live2d").get().asFile.path)
     }
@@ -128,7 +130,17 @@ val live2dLibraries = abis.map { abi ->
     }
 }
 
-tasks.named("preBuild") { dependsOn(generateBindings, live2dLibraries, bridgeAssets) }
+val pythonLibraries = tasks.register<Exec>("pythonLibraries") {
+    workingDir(workspace)
+    val out = layout.buildDirectory.dir("generated/python").get().asFile
+    val ndk = android.ndkPath ?: sdk.get().dir("ndk/$ndkRevision").asFile.path
+    inputs.files(workspace.resolve("tools/android_python.py"), file("src/main/cpp/python_main.c"))
+    inputs.property("ndk", ndkRevision)
+    outputs.dir(out)
+    commandLine("python", "tools/android_python.py", ndk, out)
+}
+
+tasks.named("preBuild") { dependsOn(pythonLibraries, generateBindings, live2dLibraries, bridgeAssets) }
 
 val buildHost = tasks.register<Exec>("buildHost") {
     workingDir(workspace)

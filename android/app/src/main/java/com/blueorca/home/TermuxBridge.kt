@@ -35,18 +35,19 @@ print('桥接已安装，请配置工具后连接。')"""
 internal object LinuxTools {
     lateinit var app: OrcaApplication
     // Approval lasts only for this app process and this exact configuration.
-    val catalog = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
+    data class Connection(val raw: String, val embedded: Boolean)
+    val catalog = kotlinx.coroutines.flow.MutableStateFlow<Connection?>(null)
     fun request(raw: String): String? = runCatching {
         val saved = catalog.value ?: return null
-        if (!app.home.visible ||
+        if (!app.home.visible || !saved.embedded &&
             ContextCompat.checkSelfPermission(app, RUN_PERMISSION) != PackageManager.PERMISSION_GRANTED) return null
         val req = JSONObject(raw)
-        if (req.getString("method") == "list_tools") return saved
-        val data = JSONObject(saved)
+        if (req.getString("method") == "list_tools") return saved.raw
+        val data = JSONObject(saved.raw)
         val tools = data.getJSONArray("tools")
         if (req.getString("method") != "call_tool" || req.getString("revision") != data.getString("revision") ||
             (0 until tools.length()).none { tools.getJSONObject(it).getString("name") == req.getString("name") }) return null
-        runBlocking { runTermuxBridge(app, raw) }.takeIf { catalog.value === saved }
+        runBlocking { if (saved.embedded) embeddedBridge(app, raw) else runTermuxBridge(app, raw) }.takeIf { catalog.value === saved }
     }.getOrNull()
 }
 
@@ -55,7 +56,8 @@ internal fun TermuxBridgePane(visible: Boolean) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val active by LinuxTools.catalog.collectAsState()
-    var discovered by remember { mutableStateOf(LinuxTools.catalog.value) }
+    var embedded by remember { mutableStateOf(active?.embedded ?: EmbeddedLinux.ready(context)) }
+    var discovered by remember { mutableStateOf(active?.raw) }
     var tool by remember { mutableStateOf("") }
     var args by remember { mutableStateOf("{}") }
     var result by remember { mutableStateOf("") }
@@ -64,12 +66,12 @@ internal fun TermuxBridgePane(visible: Boolean) {
         result = if (granted) "已授权，请再次点击刚才的操作。" else "未授权。请确认已安装并打开过 Termux，在应用权限中允许运行命令。"
     }
     fun launch(method: String) {
-        if (ContextCompat.checkSelfPermission(context, RUN_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
+        if (!embedded && ContextCompat.checkSelfPermission(context, RUN_PERMISSION) != PackageManager.PERMISSION_GRANTED) {
             permission.launch(RUN_PERMISSION)
             return
         }
         job = scope.launch task@{
-            result = "正在等待 Termux…"
+            result = "正在等待工具响应…"
             try {
                 if (method != "call_tool") {
                     LinuxTools.catalog.value = null
@@ -84,7 +86,8 @@ internal fun TermuxBridgePane(visible: Boolean) {
                     require(args.toByteArray().size <= 16_384) { "参数不能超过 16 KiB" }
                     request.put("name", tool.trim()).put("args", JSONObject(args))
                 }
-                val output = runTermuxBridge(context.applicationContext, request.toString(), method == "install")
+                val output = if (embedded) embeddedBridge(context.applicationContext, request.toString())
+                    else runTermuxBridge(context.applicationContext, request.toString(), method == "install")
                 result = output
                 if (method == "list_tools") {
                     val data = JSONObject(output).optJSONObject("result") ?: return@task
@@ -99,7 +102,7 @@ internal fun TermuxBridgePane(visible: Boolean) {
                     discovered = data.toString()
                     result = "连接成功，选择工具可手动试用。"
                 }
-            } catch (_: TimeoutCancellationException) { result = "Termux 未及时返回。请检查外部命令设置和桥接程序。" }
+            } catch (_: TimeoutCancellationException) { result = "工具未及时返回，请检查桥接配置。" }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { result = e.message ?: "桥接调用失败" }
             finally { job = null }
@@ -109,22 +112,40 @@ internal fun TermuxBridgePane(visible: Boolean) {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         ChatCard {
             Text("Linux 工具桥接", style = MaterialTheme.typography.titleLarge)
-            Text("在 Termux 中安装 python、coreutils；使用 DeepSeek Harness 插件还需 nodejs-lts。将 ~/.termux/termux.properties 中的 allow-external-apps 设为 true 后执行 termux-reload-settings。")
-            OutlinedButton(onClick = { launch("install") }, enabled = ready) { Text("安装或更新内置桥接脚本") }
-            Text("在 ~/.config/orca-linux-bridge.json 配置 MCP 服务或 Harness 工具插件。连接时会以 Termux 的权限加载插件，请只配置可信文件。")
-            androidx.compose.foundation.text.selection.SelectionContainer {
-                Text("""Harness 示例：
-{"plugins":[{"path":"~/plugins/greet.ts"}],"allow":["greet"]}
-MCP 示例：
-{"argv":["/绝对路径/服务","--stdio"],"allow":["search"]}
-B 站完整命令（先执行 python -m pip install bili-agent==1.4.0 typer==0.24.1）：
-{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp"],"allow":["bili_catalog","bili_run","bili_job"]}""")
+            ChatChoice("工具环境", if (embedded) "local" else "external",
+                listOf("local" to "内置 Python", "external" to "外部 Termux"), ready) { selected ->
+                LinuxTools.catalog.value = null
+                discovered = null
+                embedded = selected == "local"
+                result = ""
+                tool = ""
+                args = "{}"
             }
-            Text("B 站工具支持扫码登录、视频阅读、消息、评论私信、动态、投稿和数据查询。先查命令目录，再提交任务并查询进度。任务在 Termux 中继续运行，停止等待不会撤销发布。登录二维码和视频画面路径属于 Termux，需在 Termux 中打开。")
-            TextButton(onClick = {
-                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/silent-QAQ/blue-orca-home/blob/main/docs/linux-tool-bridge.md"))) }
-                    .onFailure { result = "无法打开浏览器" }
-            }) { Text("查看安装指南") }
+            if (embedded) {
+                Text("先在命令行页初始化。仅配置可信 MCP 服务，服务以大肥鱼的应用权限运行。")
+                Text("在 ~/.config/orca-linux-bridge.json 设置 argv 和 allow。下方示例需要先在主目录放置 server.py。")
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text("""{"argv":["${EmbeddedLinux.root(context)}/bin/python","${EmbeddedLinux.home(context)}/server.py"],"allow":["search"]}""")
+                }
+                Text("完整 B 站助手与 Node.js 插件请使用外部 Termux。")
+            } else {
+                Text("在 Termux 中安装 python、coreutils；使用 DeepSeek Harness 插件还需 nodejs-lts。将 ~/.termux/termux.properties 中的 allow-external-apps 设为 true 后执行 termux-reload-settings。")
+                OutlinedButton(onClick = { launch("install") }, enabled = ready) { Text("安装或更新内置桥接脚本") }
+                Text("在 ~/.config/orca-linux-bridge.json 配置 MCP 服务或 Harness 工具插件。连接时会以 Termux 的权限加载插件，请只配置可信文件。")
+                androidx.compose.foundation.text.selection.SelectionContainer {
+                    Text("""Harness 示例：
+{"plugins":[{"path":"~/plugins/greet.ts"}],"allow":["greet"]}
+    MCP 示例：
+{"argv":["/绝对路径/服务","--stdio"],"allow":["search"]}
+    B 站完整命令（先执行 python -m pip install bili-agent==1.4.0 typer==0.24.1）：
+{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp"],"allow":["bili_catalog","bili_run","bili_job"]}""")
+                }
+                Text("B 站工具支持扫码登录、视频阅读、消息、评论私信、动态、投稿和数据查询。先查命令目录，再提交任务并查询进度。任务在 Termux 中继续运行，停止等待不会撤销发布。登录二维码和视频画面路径属于 Termux，需在 Termux 中打开。")
+                TextButton(onClick = {
+                    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, android.net.Uri.parse("https://github.com/silent-QAQ/blue-orca-home/blob/main/docs/linux-tool-bridge.md"))) }
+                        .onFailure { result = "无法打开浏览器" }
+                }) { Text("查看安装指南") }
+            }
             OutlinedButton(onClick = { launch("list_tools") }, enabled = ready) { Text("连接并列出工具") }
             discovered?.let { raw ->
                 val items = JSONObject(raw).getJSONArray("tools")
@@ -136,7 +157,7 @@ B 站完整命令（先执行 python -m pip install bili-agent==1.4.0 typer==0.2
             }
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Text("聊天和 Agent 可调用以上工具", Modifier.weight(1f))
-                Switch(active != null, { LinuxTools.catalog.value = if (it) discovered else null }, enabled = ready && discovered != null)
+                Switch(active != null, { LinuxTools.catalog.value = if (it) discovered?.let { raw -> LinuxTools.Connection(raw, embedded) } else null }, enabled = ready && discovered != null)
             }
             Text("仅本次应用运行、主界面在前台时有效。模型支持简单参数工具，复杂参数可手动调用。工具说明和执行结果会发送给模型。设置中的工具权限关闭时不可用；按需确认会展示参数，完全允许时自动执行，B 站 bili_run 仍需逐次确认。")
             OutlinedTextField(tool, { tool = it.take(128) }, Modifier.fillMaxWidth(), label = { Text("工具名称") }, singleLine = true)
@@ -182,4 +203,38 @@ private suspend fun runTermuxBridge(app: Context, request: String, install: Bool
         pending?.cancel()
         app.unregisterReceiver(receiver)
     }
+}
+
+private suspend fun embeddedBridge(app: Context, request: String): String = withContext(Dispatchers.IO) {
+    check(EmbeddedLinux.ready(app)) { "请先在命令行页初始化内置环境" }
+    val bin = EmbeddedLinux.root(app).resolve("bin")
+    val cmd = ProcessBuilder(bin.resolve("python").path, "-P", bin.resolve("orca-linux-bridge.py").path)
+        .directory(EmbeddedLinux.home(app)).redirectError(java.io.File("/dev/null"))
+    cmd.environment().apply { clear(); putAll(EmbeddedLinux.env(app)) }
+    val child = cmd.start()
+    try {
+        withTimeout(35000) {
+            coroutineScope {
+                val response = async(Dispatchers.IO) {
+                    child.outputStream.bufferedWriter().use { it.write(request); it.newLine() }
+                    val output = child.inputStream.bufferedReader().use { input ->
+                        val text = StringBuilder()
+                        while (true) {
+                            val ch = input.read()
+                            if (ch == -1 || ch == 10) break
+                            check(text.length < 65536) { "工具返回过长" }
+                            text.append(ch.toChar())
+                        }
+                        text.toString()
+                    }
+                    check(output.isNotBlank()) { "内置桥接未返回结果" }
+                    output
+                }
+                try {
+                    while (!response.isCompleted) delay(50)
+                    response.await()
+                } finally { if (child.isAlive) child.destroyForcibly() }
+            }
+        }
+    } finally { if (child.isAlive) child.destroyForcibly() }
 }

@@ -94,7 +94,8 @@ internal fun TermuxPane() {
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
         ChatCard {
-            Text("Termux", style = MaterialTheme.typography.titleLarge)
+            Text("外部 Termux · 可选兼容模式", style = MaterialTheme.typography.titleLarge)
+            Text("仅完整软件包管理和外部插件需要单独安装。内置环境请在命令行页初始化。")
             Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
                 Text("自动测速选源", Modifier.weight(1f))
                 Switch(accelerate, { accelerate = it; prefs.edit().putBoolean("termux_accelerate", it).apply() }, enabled = !state.busy)

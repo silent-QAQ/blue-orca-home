@@ -67,3 +67,11 @@ printf '%s\n' '{"method":"list_tools"}' | timeout -k 2s 30s python3 tools/orca-l
 printf '%s\n' '{"method":"call_tool","name":"greet","args":{"name":"Ada"}}' | timeout -k 2s 30s python3 tools/orca-linux-bridge.py
 ORCA_TEST_GREET="$HOME/plugins/greet.ts" python3 tools/test_linux_bridge.py -v
 ~~~
+
+## Android 内置命令行
+
+进入 Linux → 命令行，选择「初始化内置环境」。原生 Python 随应用安装，首次下载标准库（Chaquopy Maven Central 3.11.17-0）和 Git 工具源码（GitHub Dulwich 0.22.8、urllib3 2.6.3）。校验及本机自检通过后新建会话。原有会话仍用原 PATH。基础 Shell 无需下载。
+
+可试 `python --version`、`python -c "import sqlite3, ssl"`、`mkdir demo && cd demo && git init && git status`。git 使用 Dulwich 命令语法，运行 `git` 可查看子命令。这里没有完整发行版、pkg、Node.js 或预装的 bili-agent。完整 B 站工具请按上文使用外部 Termux。
+
+工作目录为 `$HOME`，环境在 `$PREFIX`。工具桥接选择「内置 Python」，按照页面示例配置可信的 MCP stdio 程序，再连接并选择是否授权给聊天。脚本具有应用自身的文件权限。切换环境会断开工具授权。长任务运行时请保留会话。

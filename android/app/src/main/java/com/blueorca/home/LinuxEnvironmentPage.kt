@@ -26,7 +26,7 @@ import com.termux.view.TerminalView
 import com.termux.view.TerminalViewClient
 
 internal enum class LinuxTab(val label: String) {
-    Terminal("命令行"), Termux("Termux"), Bridge("工具桥接"), QQ("QQ"), SnowLuma("SnowLuma"), Other("其他应用")
+    Terminal("命令行"), Termux("外部 Termux"), Bridge("工具桥接"), QQ("QQ"), SnowLuma("SnowLuma"), Other("其他应用")
 }
 
 /**
@@ -64,6 +64,7 @@ internal class LinuxWorkspace(app: Application) : AndroidViewModel(app) {
     val snow = SnowLumaConsole()
 
     init {
+        EmbeddedLinux.refresh(app)
         // Remove credentials written by earlier development builds.
         app.getSharedPreferences("snowluma_native_ui", Context.MODE_PRIVATE).edit().clear().apply()
     }
@@ -80,11 +81,17 @@ internal class TerminalSessions(private val context: Context) : TerminalSessionC
     var attachedView: TerminalView? = null
 
     fun create() {
-        val home = context.filesDir.resolve("linux-home").apply { mkdirs() }
+        val home = EmbeddedLinux.home(context).apply { mkdirs() }
+        val env = EmbeddedLinux.env(context).toMutableMap()
+        if (!EmbeddedLinux.ready(context)) env["PATH"] = "/system/bin:/system/xbin"
+        val lines = when (Performance.current) {
+            Budget.Small -> 500
+            Budget.Medium -> 2000
+            Budget.Full -> 5000
+        }
         val session = TerminalSession(
             "/system/bin/sh", home.absolutePath, arrayOf("/system/bin/sh"),
-            arrayOf("HOME=${home.absolutePath}", "TERM=xterm-256color", "PATH=/system/bin:/system/xbin"),
-            2000, this
+            env.map { "${it.key}=${it.value}" }.toTypedArray(), lines, this
         )
         session.mSessionName = "终端 ${nextNumber++}"
         items += session
@@ -168,6 +175,10 @@ internal fun LinuxEnvironmentPage(workspace: LinuxWorkspace, visible: Boolean) {
 
 @Composable
 private fun TerminalPane(sessions: TerminalSessions) {
+    val app = LocalContext.current.applicationContext
+    val busy by EmbeddedLinux.busy.collectAsState()
+    val status by EmbeddedLinux.status.collectAsState()
+    val installed = EmbeddedLinux.ready(app)
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()),
@@ -185,7 +196,10 @@ private fun TerminalPane(sessions: TerminalSessions) {
         }
         if (sessions.items.isEmpty()) {
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Button(onClick = sessions::create) { Text("新建命令行会话") }
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Button(onClick = sessions::create) { Text(if (installed) "打开内置终端" else "打开基础 Shell") }
+                    if (!installed) Text("初始化后可用 Python 3.11 和 Git 常用命令，无需安装 Termux。", Modifier.padding(12.dp))
+                }
             }
         } else {
             key(sessions.activeId) {
@@ -210,12 +224,18 @@ private fun TerminalPane(sessions: TerminalSessions) {
                 }) { Text("键盘") }
             }
         }
-        Surface(color = MaterialTheme.colorScheme.secondaryContainer, shape = RoundedCornerShape(12.dp)) {
-            Text(
-                "当前使用 Android shell，尚未安装 Linux 系统。",
-                Modifier.fillMaxWidth().padding(12.dp),
-                style = MaterialTheme.typography.bodySmall
-            )
+        if (sessions.items.isNotEmpty()) Row(Modifier.horizontalScroll(rememberScrollState())) {
+            for ((label, code) in listOf("Esc" to "\u001b", "Tab" to "\t", "Ctrl+C" to "\u0003", "↑" to "\u001b[A", "↓" to "\u001b[B", "←" to "\u001b[D", "→" to "\u001b[C")) {
+                TextButton(onClick = { sessions.items.find { it.mHandle == sessions.activeId }?.write(code) }) { Text(label) }
+            }
+        }
+        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if (status.isNotBlank()) Text(status, maxLines = 3, style = MaterialTheme.typography.bodySmall)
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(if (installed) "内置 Python · Git 子集（Dulwich）" else "Maven Central + GitHub · 约 3.7 MiB",
+                Modifier.weight(1f), style = MaterialTheme.typography.bodySmall)
+            if (busy) TextButton(onClick = EmbeddedLinux::cancel) { Text("取消") }
+            else if (!installed) Button(onClick = { EmbeddedLinux.install(app) }) { Text("初始化内置环境") }
         }
     }
 }
