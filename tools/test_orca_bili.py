@@ -30,6 +30,13 @@ class AdapterTests(unittest.TestCase):
         self.assertEqual({tool['name'] for tool in replies[1]['result']['tools']},
                          {'bili_run', 'bili_job', 'bili_catalog'})
 
+    def test_readiness_rejects_missing_cli_schema(self):
+        proc = subprocess.CompletedProcess([], 1, b'', b'internal diagnostics')
+        with patch.object(ADAPTER, 'cli', return_value=proc):
+            with self.assertRaisesRegex(ValueError, 'bili schema') as failure:
+                ADAPTER.installed_schema()
+            self.assertNotIn('internal diagnostics', str(failure.exception))
+
     def test_adapter_schema_is_valid_for_agent_validator(self):
         for tool in ADAPTER.TOOLS:
             schema = tool['inputSchema']
@@ -85,10 +92,10 @@ class AdapterTests(unittest.TestCase):
             root = Path(tmp)
             config = root / '.config/orca-linux-bridge.json'
             config.parent.mkdir()
-            config.write_text(json.dumps({'argv': [sys.executable, str(SCRIPT.resolve()), '--mcp'],
+            config.write_text(json.dumps({'argv': [sys.executable, str(SCRIPT.resolve()), '--mcp', '--check-ready'],
                                           'allow': [t['name'] for t in ADAPTER.TOOLS]}))
             def invoke(script, **req):
-                raw = subprocess.check_output([sys.executable, '-I', str(script)], timeout=26,
+                raw = subprocess.check_output([sys.executable, '-I', str(script), '--check-ready'], timeout=26,
                     input=json.dumps(req).encode() + b'\n', env=dict(os.environ, HOME=tmp, USERPROFILE=tmp,
                     BILI_CLI_HOME=tmp, BILI_CLI_STATE_DIR=tmp))
                 self.assertLessEqual(len(raw), 32768)

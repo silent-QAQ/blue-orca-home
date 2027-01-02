@@ -113,6 +113,7 @@ internal enum class AppPage(val title: String, val icon: String = "") {
     Market("云端市场", "M4 10 V20 H20 V10 M3 7 L5 3 H19 L21 7 V8 A3 3 0 0 1 15 8 A3 3 0 0 1 9 8 A3 3 0 0 1 3 8 Z M9 20 V14 H15 V20"),
     Plugins("插件", "M5 5 H10 V4 A2.5 2.5 0 0 1 15 4 V5 H20 V10 H19 A2.5 2.5 0 0 0 19 15 H20 V20 H15 V19 A2.5 2.5 0 0 0 10 19 V20 H5 V15 H4 A2.5 2.5 0 0 1 4 10 H5 Z"),
     Linux("Linux", "M4 5 H20 V16 H4 Z M8 20 H16 M12 16 V20 M7 9 L10 11 L7 13 M12 13 H16"),
+    Bili("B 站助手", "M4 6 H20 V19 H4 Z M10 9 L15 12.5 L10 16 Z"),
     Channels("渠道"), Backup("备份"),
     Settings("设置", "M3 7 H7 M13 7 H21 M7 7 A3 3 0 1 0 13 7 A3 3 0 1 0 7 7 M3 17 H11 M17 17 H21 M11 17 A3 3 0 1 0 17 17 A3 3 0 1 0 11 17"),
     Sessions("会话与人格"), Personas("会话与人格"), Preferences("对话与工具权限"), Appearance("外观与壁纸"),
@@ -163,6 +164,7 @@ private fun AppPages(home: HomeRuntime, status: CoreStatus.Ready, linux: () -> L
             AppPage.Character -> CharacterPage(home)
             AppPage.Market -> CloudMarketPage(path, ::open)
             AppPage.Plugins -> PluginPage(path, ::back)
+            AppPage.Bili -> BiliPane(home) { open(AppPage.Chat) }
             AppPage.Linux -> LinuxEnvironmentPage(linux(), home.visible)
             AppPage.Channels -> ChannelPage(home, ::back)
             AppPage.Privacy -> PrivacySettings(home, ::back)

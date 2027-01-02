@@ -56,6 +56,21 @@ def envelope(proc):
             'message': 'bili-agent 未安装或未返回 JSON，请在运行环境检查安装。', 'exit_code': proc.returncode}}
 
 
+def installed_schema():
+    try:
+        result = envelope(cli(['schema'], timeout=15))
+        data = result.get('data')
+        if (result['ok'] and isinstance(data, dict)
+                and isinstance(data.get('version'), str)
+                and isinstance(data.get('commands'), list) and data['commands']):
+            return data
+    except subprocess.TimeoutExpired:
+        raise ValueError('bili 命令启动超时，请在对应终端运行 bili schema 检查安装。') from None
+    except OSError:
+        pass
+    raise ValueError('bili 命令无法启动或返回无效目录，请在对应终端运行 bili schema 检查安装。')
+
+
 def release(job):
     lock = ROOT / 'active'
     if (lock / 'job').read_text() == job:
@@ -161,16 +176,13 @@ def call(name, args):
         result = (folder / 'result.json').read_text(encoding='utf-8')
         return {'job': args['job'], 'state': 'finished', 'ok': json.loads(result)['ok'], **page(result, args.get('offset', 0))}
     if name == 'bili_catalog':
-        result = envelope(cli(['schema'], timeout=20))
-        if not result['ok']:
-            return result
+        data = installed_schema()
         prefix = args.get('prefix', '')
         if not isinstance(prefix, str):
             raise ValueError('prefix 必须是字符串')
         prefix = prefix.strip()
         if len(prefix) > 128:
             raise ValueError('prefix 过长')
-        data = result['data']
         commands = [c for c in data['commands'] if c['command'].startswith('bili ' + prefix) and c['command'].split()[1] not in ('skills', 'asr', 'mcp')]
         if not prefix:
             commands = [c['command'][5:] for c in commands]
@@ -211,6 +223,8 @@ def main():
             if not isinstance(req, dict):
                 raise ValueError('请求必须是对象')
             if not mcp:
+                if sys.argv[1:2] == ['--check-ready'] and req.get('method') == 'list_tools':
+                    installed_schema()
                 response = {'result': dispatch(req)}
             else:
                 method = req.get('method')
@@ -220,6 +234,8 @@ def main():
                     result = {'protocolVersion': '2024-11-05', 'capabilities': {'tools': {}},
                               'serverInfo': {'name': 'orca-bili', 'version': '1.0'}}
                 elif method == 'tools/list':
+                    if '--check-ready' in sys.argv[2:]:
+                        installed_schema()
                     result = {'tools': TOOLS}
                 elif method == 'tools/call':
                     params = req['params']

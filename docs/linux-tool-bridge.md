@@ -33,7 +33,7 @@ python -m pip install 'typer==0.24.1' 'bili-agent==1.4.0'
 也可以把 `bili-cli-main` 目录复制到 Termux，再安装该目录：`python -m pip install 'typer==0.24.1' ~/bili-cli-main`。配置已有的 MCP bridge：
 
 ~~~json
-{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp"],"allow":["bili_catalog","bili_run","bili_job"]}
+{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp","--check-ready"],"allow":["bili_catalog","bili_run","bili_job"]}
 ~~~
 
 首次连接后依次调用 `bili_run` 的 `arguments` `["auth","login"]` 和 `["auth","status"]` 完成扫码登录。登录结果、凭据和限频审计沿用 bili-agent 的本地目录。业务命令通过适配器调用；asr 配置、skills 和 mcp 管理请在终端执行；较慢的请求会返回任务号，使用 `bili_job` 轮询，不要重新提交写入任务。`bili_catalog` 查看当前版本的命令名和参数。Agent 每次执行 `bili_run` 都需确认其显示的命令和参数。图片、音频和视频文件路径是在 Termux 中解释的，二维码图片也需在 Termux 中打开。
@@ -83,4 +83,13 @@ ORCA_TEST_GREET="$HOME/plugins/greet.ts" python3 tools/test_linux_bridge.py -v
 
 打开 Bash 后用 apt 管理软件。pkg 是 apt 的兼容入口，支持 install、uninstall、update、upgrade、search、files 等，不使用 Termux 软件仓库。点击安装工具后用 `node -v`、`npm -v`、`git --version`、`bili --help` 检查。安装失败可在 Bash 检查软件源、DNS 及 `dpkg --configure -a`，再重试。依赖由发行版仓库和 PyPI 提供，不保证所有架构都有预编译轮子。
 
-在工具桥接页选对应发行版的 B 站助手并连接；在同一系统的 Bash 使用 `bili auth login`。聊天授权仅本次运行有效。原生包来自 packages.termux.dev 的 proot、libtalloc、libandroid-shmem，版本及摘要见 tools/proot-pins.json，构建配方见 https://github.com/termux/termux-packages 。
+在工具桥接页选对应发行版的 B 站助手并连接。连接时会验证 `bili schema` 能正常运行；若启动失败，在对应 Bash 中运行 `bili schema` 查看原因，或返回发行版页面重新安装工具。在同一系统的 Bash 使用 `bili auth login`。聊天授权仅本次运行有效。原生包来自 packages.termux.dev 的 proot、libtalloc、libandroid-shmem，版本及摘要见 tools/proot-pins.json，构建配方见 https://github.com/termux/termux-packages 。
+
+
+### 手机侧栏「B 站助手」
+
+选择 Debian 或 Ubuntu，点「一键初始化」。这会依次准备内置 Python、下载安装对应架构的 PRoot 系统、安装 B 站命令和 FFmpeg。发行版下载默认并行测速，同一份固定镜像可从 GitHub 官方或其加速线路下载，连接、传输或校验失败会自动换线。发行版页可关闭加速，只用 GitHub。Ubuntu ISO 镜像不能用于这个安装流程。
+
+安装后可生成登录二维码，用哔哩哔哩 App 扫描另一屏幕，或先截图再用相册扫码。确认后点「检查登录状态」。输入 BV/av 号或完整视频链接并选择分 P，可读取字幕、查看弹幕高能时刻，或运行视频理解。视频理解有总览图时会在页面显示。没有可用字幕时，自动转写仍依赖 bili-agent 已配置的转写引擎。
+
+「放入聊天草稿」会加入当前结果及可用的总览图，用户可审阅后再发送。带图分析需要可识图的模型。「允许聊天调用」会接入 B 站工具；模型调用 `bili_run` 仍需逐次确认。

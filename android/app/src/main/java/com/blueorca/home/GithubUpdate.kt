@@ -135,7 +135,7 @@ internal object GithubUpdate {
             "https://github.com/termux/termux-app/releases/download/$tag/$encodedName")
     }
 
-    private suspend fun measure(route: Route, url: String, size: Long): Long {
+    private suspend fun measure(route: Route, url: String, size: Long, magic: ByteArray): Long {
         val count = minOf(size, SAMPLE.toLong()).toInt()
         val start = SystemClock.elapsedRealtime()
         val c = open(route.address(url), size, sample = count, deadline = start + PROBE_MS)
@@ -152,18 +152,18 @@ internal object GithubUpdate {
                     n += got
                 }
             }
-            check(count >= 4 && data[0] == 80.toByte() && data[1] == 75.toByte() && data[2] == 3.toByte() && data[3] == 4.toByte()) { "不是 APK 文件" }
+            check(data.take(magic.size) == magic.toList()) { "下载源返回了错误的文件格式" }
             val elapsed = SystemClock.elapsedRealtime() - start
             return if (elapsed <= PROBE_MS) count * 1000L / elapsed.coerceAtLeast(1) else 0L
         } finally { c.disconnect() }
     }
 
-    private suspend fun probe(url: String, size: Long, version: String, report: (UpdateState) -> Unit): Map<String, Long> = coroutineScope {
+    private suspend fun probe(url: String, size: Long, version: String, magic: ByteArray, report: (UpdateState) -> Unit): Map<String, Long> = coroutineScope {
         val results = mutableMapOf<String, Long>()
         report(UpdateState("正在测速 0/${routes.size}", version, probing = true))
         routes.map { route ->
             async(Dispatchers.IO) {
-                val speed = try { measure(route, url, size) }
+                val speed = try { measure(route, url, size, magic) }
                     catch (e: CancellationException) { throw e }
                     catch (_: Exception) { 0L }
                 synchronized(results) {
@@ -192,11 +192,24 @@ internal object GithubUpdate {
         require(fileName in setOf(APK_NAME, "termux-app.apk"))
         val dir = File(context.filesDir, "updates").apply { mkdirs() }
         require(dir.isDirectory && !dir.isSymbolicLinkCompat()) { "下载目录不可用" }
-        val rates = if (accelerate) probe(url, size, version, report) else emptyMap()
-        val candidates = if (accelerate) orderRoutes(rates, preferred, fileName == "termux-app.apk")
+        return downloadVerified(url, size, hash, version, File(dir, fileName), accelerate,
+            byteArrayOf(80, 75, 3, 4), report, preferred, fileName == "termux-app.apk", verify)
+    }
+
+    internal suspend fun downloadRootfs(url: String, size: Long, hash: String, title: String,
+                                       output: File, accelerate: Boolean, report: (UpdateState) -> Unit) =
+        downloadVerified(url, size, hash, title, output, accelerate,
+            byteArrayOf(0xfd.toByte(), 0x37, 0x7a, 0x58, 0x5a, 0), report, null, true) { }
+
+    private suspend fun downloadVerified(url: String, size: Long, hash: String, version: String,
+                                         output: File, accelerate: Boolean, magic: ByteArray,
+                                         report: (UpdateState) -> Unit, preferred: String?,
+                                         retryUnmeasured: Boolean, verify: (File) -> Unit): File {
+        val rates = if (accelerate) probe(url, size, version, magic, report) else emptyMap()
+        val candidates = if (accelerate) orderRoutes(rates, preferred, retryUnmeasured)
             .map { name -> routes.first { it.name == name } } else listOf(official)
         val failed = mutableListOf<String>()
-        val temp = File.createTempFile("download-", ".part", dir)
+        val temp = File.createTempFile("download-", ".part", output.parentFile)
         try {
             for ((index, route) in candidates.withIndex()) {
                 currentCoroutineContext().ensureActive()
@@ -208,7 +221,7 @@ internal object GithubUpdate {
                         report(active.copy(bytes = bytes, rate = speed))
                     }
                     report(active.copy(message = "正在校验 SHA-256", bytes = size))
-                    require(sha256(temp) == hash) { "APK SHA-256 不匹配" }
+                    require(sha256(temp) == hash) { "文件 SHA-256 不匹配" }
                 } catch (e: CancellationException) { throw e }
                 catch (e: Exception) {
                     currentCoroutineContext().ensureActive()
@@ -218,14 +231,13 @@ internal object GithubUpdate {
                     continue
                 }
                 currentCoroutineContext().ensureActive()
-                report(active.copy(message = "正在核对安装包信息", bytes = size))
+                report(active.copy(message = "正在验证文件", bytes = size))
                 verify(temp)
                 currentCoroutineContext().ensureActive()
-                val apk = File(dir, fileName)
-                check(temp.renameTo(apk)) { "无法保存已验证的更新包" }
-                return apk
+                check(temp.renameTo(output)) { "无法保存已验证的文件" }
+                return output
             }
-            error("下载更新失败")
+            error("下载失败")
         } finally { temp.delete() }
     }
 
@@ -297,11 +309,11 @@ internal object GithubUpdate {
     }
 
     private fun validateResponse(c: HttpURLConnection, expected: Long, sample: Int = 0) {
-        require(c.contentType?.startsWith("text/", ignoreCase = true) != true) { "下载源未返回安装包" }
+        require(c.contentType?.startsWith("text/", ignoreCase = true) != true) { "下载源未返回预期文件" }
         val partial = c.responseCode == 206
         if (partial) require(sample > 0 && c.getHeaderField("Content-Range") == "bytes 0-${sample-1}/$expected") { "测速范围错误" }
         val length = if (partial) sample.toLong() else expected
-        require(c.contentLengthLong == -1L || c.contentLengthLong == length) { "APK 响应大小不匹配" }
+        require(c.contentLengthLong == -1L || c.contentLengthLong == length) { "响应大小不匹配" }
     }
 
     private suspend fun download(address: String, output: File, expected: Long, progress: (Long, Long) -> Unit) {
@@ -319,7 +331,7 @@ internal object GithubUpdate {
                         val count = input.read(buffer)
                         if (count < 0) break
                         total += count
-                        require(total <= expected) { "APK 超过声明大小" }
+                        require(total <= expected) { "下载超过声明大小" }
                         target.write(buffer, 0, count)
                         val now = SystemClock.elapsedRealtime()
                         if (now - last >= 400 || total == expected) {
@@ -328,7 +340,7 @@ internal object GithubUpdate {
                             last = now
                         }
                     }
-                    check(total == expected) { "APK 下载不完整" }
+                    check(total == expected) { "文件下载不完整" }
                 }
             }
         } finally { c.disconnect() }

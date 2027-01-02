@@ -91,7 +91,9 @@ internal fun TermuxBridgePane(visible: Boolean) {
                     else runTermuxBridge(context.applicationContext, request.toString(), method == "install")
                 result = output
                 if (method == "list_tools") {
-                    val data = JSONObject(output).optJSONObject("result") ?: return@task
+                    val response = JSONObject(output)
+                    val data = response.optJSONObject("result")
+                        ?: throw IllegalStateException(response.optString("error", "工具桥接未返回目录"))
                     val items = data.getJSONArray("tools")
                     require(data.getString("revision").matches(Regex("[0-9a-f]{64}"))) { "请更新桥接脚本" }
                     require(items.length() in 1..32) { "未找到允许的工具，请检查配置。" }
@@ -142,7 +144,7 @@ internal fun TermuxBridgePane(visible: Boolean) {
     MCP 示例：
 {"argv":["/绝对路径/服务","--stdio"],"allow":["search"]}
     B 站完整命令（先执行 python -m pip install bili-agent==1.4.0 typer==0.24.1）：
-{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp"],"allow":["bili_catalog","bili_run","bili_job"]}""")
+{"argv":["/data/data/com.termux/files/usr/bin/python","/data/data/com.termux/files/home/.local/bin/orca-bili.py","--mcp","--check-ready"],"allow":["bili_catalog","bili_run","bili_job"]}""")
                 }
                 Text("B 站工具支持扫码登录、视频阅读、消息、评论私信、动态、投稿和数据查询。先查命令目录，再提交任务并查询进度。任务在 Termux 中继续运行，停止等待不会撤销发布。登录二维码和视频画面路径属于 Termux，需在 Termux 中打开。")
                 TextButton(onClick = {
@@ -209,11 +211,22 @@ private suspend fun runTermuxBridge(app: Context, request: String, install: Bool
     }
 }
 
-private suspend fun embeddedBridge(app: Context, request: String, distro: String?): String = withContext(Dispatchers.IO) {
+internal suspend fun embeddedBridge(app: Context, request: String, distro: String?): String = withContext(Dispatchers.IO) {
     val cmd = if (distro != null) {
         check(Distro.tools(app,distro)) { "请先完成发行版工具安装" }
-        ProcessBuilder(Distro.command(app,Distro.root(app,distro),
-            listOf("/opt/bili/bin/python", "-I", "/usr/local/bin/orca-bili.py"))).apply {
+        val root = Distro.root(app, distro)
+        val adapter = "/usr/local/bin/orca-bili.py"
+        val source = app.assets.open("orca-bili.py").use { it.readBytes() }
+        val installed = root.resolve(adapter.removePrefix("/"))
+        if (!installed.isFile || !installed.readBytes().contentEquals(source)) {
+            val staged = java.io.File.createTempFile("orca-bili-", ".py", installed.parentFile)
+            try {
+                staged.writeBytes(source)
+                check(staged.renameTo(installed)) { "无法更新发行版的 B 站桥接脚本" }
+            } finally { staged.delete() }
+        }
+        ProcessBuilder(Distro.command(app, root,
+            listOf("/opt/bili/bin/python", "-I", adapter, "--check-ready"))).apply {
             environment().apply { clear(); putAll(Distro.env(app)) }
             directory(app.filesDir)
         }
@@ -242,7 +255,10 @@ private suspend fun embeddedBridge(app: Context, request: String, distro: String
                         }
                         text.toString()
                     }
-                    check(output.isNotBlank()) { "内置桥接未返回结果" }
+                    check(output.isNotBlank()) {
+                        if (distro == null) "内置桥接未返回结果"
+                        else "B 站助手未能启动。请在对应发行版的 Bash 运行 bili schema，或重新安装工具。"
+                    }
                     output
                 }
                 try {
