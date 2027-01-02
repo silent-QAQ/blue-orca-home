@@ -28,10 +28,10 @@ android {
         minSdk = api
         targetSdk = 36
         testInstrumentationRunner = "com.blueorca.home.BrowserSmoke"
-        versionCode = providers.gradleProperty("orcaVersionCode").orElse("32").get().toInt().also {
+        versionCode = providers.gradleProperty("orcaVersionCode").orElse("33").get().toInt().also {
             require(it in 3..2_100_000_000) { "orcaVersionCode 必须高于已有的 v2 安装包" }
         }
-        versionName = providers.gradleProperty("orcaVersionName").orElse("0.2.0-beta.11").get()
+        versionName = providers.gradleProperty("orcaVersionName").orElse("0.3.21").get()
         ndk { abiFilters += abis }
     }
     packaging.jniLibs.useLegacyPackaging = true
